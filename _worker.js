@@ -252,7 +252,7 @@ const DEFAULT_WALLET_CONFIG = {
     Google: { global: 0.5, country: {} }, Telegram: { global: 0.5, country: {} },
     Instagram: { global: 0.5, country: {} }, Tiktok: { global: 0.5, country: {} },
   },
-  min_withdraw: 10.0, withdraw_enabled: true, referral_percent: 10.0,
+  min_withdraw: 10.0, withdraw_enabled: true, referral_percent: 5.0,
   required_channels: ["@ROXYSMSNEWS"], usd_to_bdt_rate: 128.0, usd_to_bdt_migrated: true,
   oxapay: { api_key: "", currency: "POL", network: "POLYGON", callback_url: "" },
   manual_withdraw: { enabled: true, min_amount: 10.0, instructions: "Send Bkash number to receive manual payment." },
@@ -1289,8 +1289,10 @@ async function formatProfileStatusMessage(db, uid, walletConfig, platforms) {
     `<b>💳 Saved Wallets:</b>\n${wList.length ? wList.join("\n") : "  <i>None configured</i>"}`
   );
 }
-function profileViewKb() {
+function profileViewKb(walletConfig = {}) {
+  const pct = Number(walletConfig?.referral_percent ?? 5);
   return ikb([
+    [btn(`👥 Refer & Earn ${pct}% Commission`, { callback_data: "referral_menu|profile", icon_custom_emoji_id: CUSTOM_EMOJIS.users, style: "success" })],
     [btn("🔄 Refresh Profile", { callback_data: "refresh_profile", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh, style: "primary" })],
     [
       btn("💰 My Wallet", { callback_data: "refresh_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.wallet, style: "primary" }),
@@ -1318,6 +1320,9 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
   }
 
   const buyerId = matched.user_id, displayNum = (matched.number || cleanNum).replace(/^\+/, "");
+  const lockKey = `otp_lock|${buyerId}|${displayNum}|${codeStr}|${String(smsBody || "").slice(0, 40)}`;
+  const lockRes = await db.d1.prepare("INSERT OR IGNORE INTO seen_api_msgs (msg_key, ts) VALUES (?, ?)").bind(lockKey, now).run();
+  if ((lockRes?.meta?.changes || 0) === 0) return false;
   const countryCode = matched.country && matched.country !== "unknown" ? matched.country : extractCountryCode(displayNum)[0];
   const svcName = matched.service && matched.service !== "Unknown" ? matched.service : service;
   const userData = await db.getUser(buyerId);
@@ -1336,11 +1341,11 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
       lb.daily_stats[ck][String(buyerId)] = (lb.daily_stats[ck][String(buyerId)] || 0) + 1;
       const bgOps = [db.saveUser(buyerId, userData), db.saveLeaderboard(lb)];
       if (userData.referred_by && String(userData.referred_by) !== String(buyerId)) {
-        const comm = Number((rate * (Number(walletConfig.referral_percent ?? 10) / 100)).toFixed(4));
+        const comm = Number((rate * (Number(walletConfig.referral_percent ?? 5) / 100)).toFixed(4));
         const refU = await db.getUser(userData.referred_by);
         if (refU && comm > 0) {
-          refU.balance = Number(((refU.balance || 0) + comm).toFixed(2));
-          refU.referral_earnings = Number(((refU.referral_earnings || 0) + comm).toFixed(2));
+          refU.balance = Number(((refU.balance || 0) + comm).toFixed(4));
+          refU.referral_earnings = Number(((refU.referral_earnings || 0) + comm).toFixed(4));
           bgOps.push(db.saveUser(userData.referred_by, refU));
         }
       }
@@ -1526,8 +1531,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.sendMessage(chatId, cnt > 0 ? `✅ Delivered <b>${cnt}</b> new OTP(s) to inbox!` : "⏳ No new OTP received yet. Please try again in a few seconds.");
     } else if (data === "refresh_wallet" || data === "wallet_back") {
       await tg.safeEditMessage(chatId, msgId, await formatWalletMessage(db, uid, walletConfig), walletViewKb(walletConfig));
-    } else if (data === "refresh_profile") {
-      await tg.safeEditMessage(chatId, msgId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), profileViewKb());
+    } else if (data === "refresh_profile" || data === "profile_back") {
+      await tg.safeEditMessage(chatId, msgId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), profileViewKb(walletConfig));
     } else if (data === "set_wallet_menu") {
       const rows = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => [btn(`Set ${m}`, { callback_data: `set_w|${m}`, icon_custom_emoji_id: d.emoji_id || CUSTOM_EMOJIS.set_wallet })]);
       rows.push([btn("Back", { callback_data: "wallet_back", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
@@ -1545,14 +1550,21 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       if (!u?.wallets?.[m]) { await tg.sendMessage(chatId, `⚠️ Set your <b>${escapeHtml(m)}</b> wallet first!`); return new Response("OK"); }
       u.pending_action = { action: "withdraw_amount", method: m }; await db.saveUser(uid, u);
       await tg.sendMessage(chatId, `💸 Enter BDT amount to withdraw via <b>${escapeHtml(m)}</b> (Balance: ৳${Number(u.balance || 0).toFixed(2)}):`);
-    } else if (data === "referral_menu") {
+    } else if (data === "referral_menu" || data.startsWith("referral_menu|")) {
+      const fromProfile = data.endsWith("|profile");
       if (!globalThis._botUsername) {
         const me = await tg.getMe();
         if (me.ok && me.result?.username) globalThis._botUsername = me.result.username;
       }
       const uname = globalThis._botUsername || "bot", u = (await db.getUser(uid)) || {};
+      const pct = Number(walletConfig.referral_percent ?? 5);
       const link = `https://t.me/${uname}?start=ref_${uid}`;
-      await tg.safeEditMessage(chatId, msgId, `<blockquote>👥 <b>Referral Link:</b> <code>${link}</code>\n🎁 Commission: <b>${walletConfig.referral_percent ?? 10}%</b>\n👤 Referrals: ${u.referral_count || 0} • Earned: ৳${Number(u.referral_earnings || 0).toFixed(2)}</blockquote>`, ikb([[btn("📋 Copy Link", { copy_text: link, style: "success" })], [btn("Back", { callback_data: "wallet_back", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(`Join this bot to get virtual numbers & instant OTPs!`)}`;
+      const refText = `<blockquote>👥 <b>Refer &amp; Earn ${pct}% Commission</b></blockquote>\n\n🔗 <b>Your Referral Link:</b>\n<code>${link}</code>\n\n🎁 <b>Commission:</b> <b>${pct}%</b> lifetime on every OTP your referrals receive!\n👤 <b>Total Referrals:</b> <b>${u.referral_count || 0}</b>\n💰 <b>Total Ref Earned:</b> <b>৳${Number(u.referral_earnings || 0).toFixed(2)} BDT</b>`;
+      await tg.safeEditMessage(chatId, msgId, refText, ikb([
+        [btn("📋 Copy Link", { copy_text: link, style: "success" }), btn("📤 Share Link", { url: shareUrl, style: "primary" })],
+        [btn("🔙 Back", { callback_data: fromProfile ? "profile_back" : "wallet_back", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+      ]));
     } else if (data === "refresh_leaderboard") {
       const [txt, pc] = await formatLeaderboardMessage(db, uid);
       await tg.safeEditMessage(chatId, msgId, txt, leaderboardViewKb(pc));
@@ -1782,12 +1794,17 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         }
         await tg.safeEditMessage(chatId, msgId, `🚫 Bulk Number access disabled for user <code>${tUid}</code>.`, ikb([[btn("👤 View User", { callback_data: `adm_view_user|${tUid}` }), btn("🟢 Bulk List", { callback_data: "adm_bulk_users_menu" })]]));
       } else if (data === "adm_reward_menu") {
+        const refPct = Number(walletConfig.referral_percent ?? 5);
         const kb = ikb([
           [btn("🌐 All Users Service Rates", { callback_data: "adm_rate_settings", style: "success" })],
           [btn("👤 Specific User Rewards (VIP List)", { callback_data: "adm_vip_users_menu", style: "primary" })],
+          [btn(`👥 Referral Commission: ${refPct}%`, { callback_data: "adm_set_ref_pct", style: "primary" })],
           [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, "🎁 <b>Reward Management</b>\n\nSet global service rewards for all users, or view/add/remove specific VIP user rewards:", kb);
+        await tg.safeEditMessage(chatId, msgId, "🎁 <b>Reward Management</b>\n\nSet global service rewards, VIP user rewards, or referral commission %:", kb);
+      } else if (data === "adm_set_ref_pct") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_ref_pct" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `👥 Enter new <b>Referral Commission %</b> (current: <b>${Number(walletConfig.referral_percent ?? 5)}%</b>, e.g. <code>5</code>):\n\nSend /cancel to abort.`);
       } else if (data === "adm_vip_users_menu") {
         const { results } = await db.d1.prepare("SELECT uid, name, username, extra FROM users WHERE extra LIKE '%custom_rates%' OR extra LIKE '%custom_global_rate%'").all();
         const vipRows = [];
@@ -2166,14 +2183,18 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     const cmd = text.split(/\s+/)[0].split("@")[0].toLowerCase();
     if (cmd === "/start") {
       const arg = text.split(/\s+/)[1] || "";
-      if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
       let u = await db.getUser(uid);
       const name = [msg.from.first_name, msg.from.last_name].filter(Boolean).join(" ") || msg.from.username || "User";
       if (!u) {
         u = { uid, name, username: msg.from.username || "", joined: nowTs(), last_seen: nowTs(), balance: 0, referred_by: null, referral_count: 0, referral_earnings: 0, referred_users: [], service: "Facebook", country: "", pending_action: null, wallets: {}, otps: {}, auto_withdraw_history: {} };
         if (arg.startsWith("ref_")) {
           const rId = arg.slice(4); const rU = await db.getUser(rId);
-          if (rU && rId !== uid) { u.referred_by = rId; rU.referral_count = (rU.referral_count || 0) + 1; await db.saveUser(rId, rU); }
+          if (rU && rId !== uid) {
+            u.referred_by = rId;
+            rU.referral_count = (rU.referral_count || 0) + 1;
+            await db.saveUser(rId, rU);
+            await tg.sendMessage(rId, `🎉 <b>New Referral Joined!</b>\n👤 ${escapeHtml(name)} joined using your link.\n💰 You will earn <b>${Number(walletConfig.referral_percent ?? 5)}%</b> commission on their OTPs!`).catch(() => {});
+          }
         }
         await db.saveUser(uid, u);
       } else {
@@ -2181,6 +2202,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const p = db.saveUser(uid, u);
         if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
       }
+      if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
       if (arg.startsWith("d_")) {
         const p = arg.slice(2), idx = p.indexOf("_");
         if (idx > 0) { await deliverNumbersToUser(db, tg, chatId, null, uid, normalizeServiceName(p.slice(0, idx)), p.slice(idx + 1), walletConfig, platforms, ctx); return new Response("OK"); }
@@ -2194,7 +2216,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     }
     if (cmd === "/profile" || cmd === "/me") {
       if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
-      await tg.sendMessage(chatId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), { reply_markup: profileViewKb() });
+      await tg.sendMessage(chatId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), { reply_markup: profileViewKb(walletConfig) });
       return new Response("OK");
     }
     if ((cmd === "/testotp" || cmd === "/simotp") && isAdminUser(uid, env, walletConfig)) {
@@ -2231,7 +2253,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   }
   if (text.toUpperCase().includes("PROFILE STATUS") || text === "/profile" || text === "/me") {
     if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
-    await tg.sendMessage(chatId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), { reply_markup: profileViewKb() });
+    await tg.sendMessage(chatId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), { reply_markup: profileViewKb(walletConfig) });
     return new Response("OK");
   }
   if (text.includes("𝐒𝐮𝐩𝐩𝐨𝐫𝐭") || text.toUpperCase().includes("SUPPORT")) {
@@ -2395,6 +2417,16 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       u.pending_action = null; await db.saveUser(uid, u);
       await tg.sendMessage(chatId, `✅ Rate for <b>${escapeHtml(pa.service)}</b> set to ৳${val.toFixed(2)}`);
     }
+  } else if (pa.action === "adm_set_ref_pct" && isAdminUser(uid, env, walletConfig)) {
+    const val = parseFloat(text);
+    if (isNaN(val) || val < 0 || val > 100) {
+      await tg.sendMessage(chatId, "❌ Invalid percentage. Enter a number between <code>0</code> and <code>100</code> (or /cancel).");
+      return new Response("OK");
+    }
+    walletConfig.referral_percent = val;
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ Referral Commission updated to <b>${val}%</b>!`, { reply_markup: ikb([[btn("🎁 Reward Management", { callback_data: "adm_reward_menu" })]]) });
   } else if (pa.action === "adm_set_min_wd" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text);
     if (isNaN(val) || val < 0) { await tg.sendMessage(chatId, "❌ Invalid amount. Enter a valid number (e.g. <code>50</code>) or /cancel."); return new Response("OK"); }
