@@ -1105,6 +1105,18 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
   if (msgId) await tg.safeEditMessage(chatId, msgId, msgHtml, ikb(rows)); else await tg.sendMessage(chatId, msgHtml, { reply_markup: ikb(rows) });
 }
 
+function getBulkCooldownRemaining(user) {
+  const cdMins = Math.max(0, Number(user?.bulk_cooldown_mins || 0));
+  if (!cdMins || !user?.last_bulk_ts) return 0;
+  const rem = Math.ceil(Number(user.last_bulk_ts) + cdMins * 60 - nowTs());
+  return rem > 0 ? rem : 0;
+}
+function formatDurationShort(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60), r = s % 60;
+  return m > 0 ? (r > 0 ? `${m}m ${r}s` : `${m}m`) : `${r}s`;
+}
+
 async function deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, qty, walletConfig, platforms, ctx = null) {
   const user = await db.getUser(uid);
   const limit = Math.floor(Number(user?.bulk_limit || 0));
@@ -1112,6 +1124,12 @@ async function deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, qty, wa
     await tg.sendMessage(chatId, "🔒 <b>Bulk Number Access Required</b>\n\nPlease request approval from Help Desk first.", {
       reply_markup: ikb([[btn("💬 Request Approval (Help Desk)", { callback_data: "start_live_support", style: "success" })]]),
     });
+    return;
+  }
+  const cdRem = getBulkCooldownRemaining(user);
+  if (cdRem > 0) {
+    const cdMins = Math.max(0, Number(user?.bulk_cooldown_mins || 0));
+    await tg.sendMessage(chatId, `⏳ <b>Cooldown Active!</b>\n\nআপনি প্রতি <b>${cdMins} মিনিট</b> পরপর বাল্ক নাম্বার নিতে পারবেন।\nআবার নিতে পারবেন: <b>${formatDurationShort(cdRem)}</b> পর।`);
     return;
   }
   const reqQty = Math.floor(Number(qty));
@@ -1140,7 +1158,7 @@ async function deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, qty, wa
     soldItems.push({ number: fmt, clean_number: fmt.replace(/[^\d]/g, ""), service: svc, country: ccode, user_id: String(uid), ts: now, expires_at: exp });
   }
   await db.addSoldBatch(soldItems);
-  user.service = svc; user.country = ccode; user.last_seen = now;
+  user.service = svc; user.country = ccode; user.last_seen = now; user.last_bulk_ts = now;
   const saveP = db.saveUser(uid, user);
   if (ctx?.waitUntil) ctx.waitUntil(saveP); else await saveP;
   const [dial] = splitCountryProvider(ccode);
@@ -1366,21 +1384,37 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
   return true;
 }
 
-async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false) {
+async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, debugLogs = null) {
   const cfg = walletConfig.otp_inbox_api || {};
   if (!force && !cfg.enabled) return 0;
   let total = 0;
   for (const api of cfg.apis || []) {
-    if (!api.enabled || !api.url) continue;
+    if (!api.enabled || !api.url) {
+      if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name || "API")}:</b> Disabled or missing URL`);
+      continue;
+    }
     try {
       let url = api.url; const headers = { Accept: "application/json" };
       if (api.scheme === "bearer" && api.token) headers.Authorization = `Bearer ${api.token}`;
       else if (api.token && !url.includes("token=")) url += (url.includes("?") ? "&" : "?") + `token=${encodeURIComponent(api.token)}&records=50`;
       const res = await fetch(url, { headers });
-      if (!res.ok) continue;
-      const data = await res.json().catch(() => null);
-      if (data?.status === "error") continue;
+      if (!res.ok) {
+        if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> HTTP ${res.status}`);
+        continue;
+      }
+      const rawTxt = await res.text();
+      let data = null;
+      try { data = JSON.parse(rawTxt); } catch {}
+      if (!data) {
+        if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> Non-JSON response: <code>${escapeHtml(rawTxt.slice(0, 100))}</code>`);
+        continue;
+      }
+      if (data?.status === "error") {
+        if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> API Error: <code>${escapeHtml(data.msg || JSON.stringify(data))}</code>`);
+        continue;
+      }
       const rows = Array.isArray(data) ? data : data?.data || data?.records || data?.messages || data?.aaData || data?.rows || data?.result || [];
+      let apiDelivered = 0, apiNew = 0;
       for (const r of rows) {
         const num = Array.isArray(r) ? String(r[2] || r[1] || "") : String(r.num || r.number || r.phone || r.did || "");
         const svc = Array.isArray(r) ? String(r[3] || "Unknown") : String(r.cli || r.service || r.app || r.sender || "Unknown");
@@ -1389,11 +1423,18 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false) 
         if (!num || !sms) continue;
         const key = `${api.id}|${num}|${dt}|${sms.slice(0, 60)}`;
         if (await db.isApiMsgSeen(key)) continue;
+        apiNew++;
         await db.markApiMsgSeen(key);
         const clean = num.replace(/[^\d]/g, "");
-        if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, clean, normalizeServiceName(svc), extractOtpCode(sms, [clean]) || "N/A", sms)) total++;
+        if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, clean, normalizeServiceName(svc), extractOtpCode(sms, [clean]) || "N/A", sms)) {
+          total++;
+          apiDelivered++;
+        }
       }
-    } catch {}
+      if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> OK | Rows: ${rows.length} | New: ${apiNew} | Delivered: ${apiDelivered}`);
+    } catch (e) {
+      if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> Error: <code>${escapeHtml(e?.message || String(e))}</code>`);
+    }
   }
   return total;
 }
@@ -1475,7 +1516,9 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       else rows.push([btn("No Numbers Available", { callback_data: "noop", icon_custom_emoji_id: CUSTOM_EMOJIS.trash })]);
       rows.push([btn("📩 Request Limit Increase", { callback_data: "bulk_req_start", style: "primary" })]);
       rows.push([btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-      const hdr = `<blockquote><b>🟢 Bulk Number System</b>\n\n• <b>Your Batch Limit:</b> ${limit} numbers\n• <b>Hold Time:</b> ${NUMBER_VALIDITY_SECONDS / 60} minutes\n• <b>Delivery:</b> Instant .txt file</blockquote>\n\n🌍 <b>Select a Country below:</b>`;
+      const cdMins = Math.max(0, Number(u.bulk_cooldown_mins || 0)), cdRem = getBulkCooldownRemaining(u);
+      const cdLine = cdMins > 0 ? `\n• <b>Cooldown:</b> ${cdMins} min(s)${cdRem > 0 ? ` (⏳ Wait <b>${formatDurationShort(cdRem)}</b>)` : " (✅ Ready)"}` : "";
+      const hdr = `<blockquote><b>🟢 Bulk Number System</b>\n\n• <b>Your Batch Limit:</b> ${limit} numbers\n• <b>Hold Time:</b> ${NUMBER_VALIDITY_SECONDS / 60} minutes${cdLine}\n• <b>Delivery:</b> Instant .txt file</blockquote>\n\n🌍 <b>Select a Country below:</b>`;
       await tg.safeEditMessage(chatId, msgId, hdr, ikb(rows));
     } else if (data === "bulk_req_start") {
       const u = await db.getUser(uid);
@@ -1703,7 +1746,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         if (!req || req.status !== "pending") { await tg.safeEditMessage(chatId, msgId, "⚠️ Request already processed."); return new Response("OK"); }
         const u = await db.getUser(uid);
         if (u) { u.pending_action = { action: "adm_set_bulk_limit", target_uid: req.user_id, req_id: req.id }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, `✏️ Enter max Bulk Number limit per batch for user <code>${req.user_id}</code> (${escapeHtml(req.name || "")}):\n\nSend /cancel to abort.`);
+        await tg.sendMessage(chatId, `✏️ Enter max Bulk Number limit &amp; cooldown minutes for user <code>${req.user_id}</code> (${escapeHtml(req.name || "")}):\n\n• <b>Limit + Minutes:</b> <code>30 10</code> (Max 30 numbers every 10 mins)\n• <b>Limit only:</b> <code>30</code>\n\nSend /cancel to abort.`);
       } else if (data.startsWith("adm_bulk_req_reject|")) {
         const reqId = data.split("|")[1];
         const reqs = await db.getBulkRequests();
@@ -1719,7 +1762,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         for (const r of results || []) {
           const ex = JSON.parse(r.extra || "{}");
           if (!ex.bulk_enabled) continue;
-          rows.push([btn(`🟢 ${r.name || r.uid} (Limit: ${ex.bulk_limit || 0})`, { callback_data: `adm_user_bulk|${r.uid}`, style: "primary" })]);
+          rows.push([btn(`🟢 ${r.name || r.uid} (Limit: ${ex.bulk_limit || 0}${ex.bulk_cooldown_mins ? ` | ${ex.bulk_cooldown_mins}m` : ""})`, { callback_data: `adm_user_bulk|${r.uid}`, style: "primary" })]);
         }
         rows.push([btn("🔍 Search & Approve User (ID / @username)", { callback_data: "adm_search_user", style: "success" })]);
         rows.push([btn("🔙 Back", { callback_data: "adm_menu_users", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
@@ -1759,7 +1802,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const customInfo = (tu.custom_global_rate != null || (tu.custom_rates && Object.keys(tu.custom_rates).length))
           ? `\n🎁 <b>VIP Rates:</b> ${tu.custom_global_rate != null ? `Global ৳${Number(tu.custom_global_rate).toFixed(2)} ` : ""}${Object.entries(tu.custom_rates || {}).map(([k, v]) => `${k}: ৳${Number(v).toFixed(2)}`).join(", ")}`
           : "";
-        const bulkInfo = tu.bulk_enabled ? `\n🟢 <b>Bulk Access:</b> Approved (Max ${tu.bulk_limit || 0} numbers)` : `\n🔒 <b>Bulk Access:</b> Not Approved`;
+        const bulkInfo = tu.bulk_enabled ? `\n🟢 <b>Bulk Access:</b> Approved (Max ${tu.bulk_limit || 0} numbers${tu.bulk_cooldown_mins ? ` / ${tu.bulk_cooldown_mins}m` : ""})` : `\n🔒 <b>Bulk Access:</b> Not Approved`;
         const msgTxt = `<blockquote>👤 <b>User Management</b>\n\n🆔 <b>ID:</b> <code>${tu.uid}</code>\n📛 <b>Name:</b> ${escapeHtml(tu.name)}\n🔗 <b>Username:</b> ${tu.username ? "@" + escapeHtml(tu.username) : "N/A"}\n💰 <b>Balance:</b> <b>৳${Number(tu.balance || 0).toFixed(2)} BDT</b>\n📌 <b>Status:</b> ${stTxt}${customInfo}${bulkInfo}</blockquote>`;
         const kb = ikb([
           [btn("➕ Add Balance", { callback_data: `adm_user_bal|add|${tu.uid}`, style: "success" })],
@@ -1774,17 +1817,23 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data.startsWith("adm_user_bulk|")) {
         const tUid = data.split("|")[1], tu = await db.getUser(tUid);
         if (!tu) return new Response("OK");
+        const cdMins = Math.max(0, Number(tu.bulk_cooldown_mins || 0));
         const bRows = [
-          [btn("✏️ Set Bulk Limit (Enable / Update)", { callback_data: `adm_set_bulk_limit|${tUid}`, style: "success" })],
+          [btn("✏️ Set Bulk Limit & Cooldown", { callback_data: `adm_set_bulk_limit|${tUid}`, style: "success" })],
+          [btn(`⏱️ Set Cooldown Only (${cdMins}m)`, { callback_data: `adm_set_bulk_cd|${tUid}`, style: "primary" })],
         ];
         if (tu.bulk_enabled) bRows.push([btn("🚫 Disable Bulk Access", { callback_data: `adm_disable_bulk|${tUid}`, style: "danger" })]);
         bRows.push([btn("🔙 Back to User", { callback_data: `adm_view_user|${tUid}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-        const bTxt = `🟢 <b>Bulk Number Permission</b>\n\n👤 <b>User:</b> ${escapeHtml(tu.name)} (<code>${tUid}</code>)\n📌 <b>Status:</b> ${tu.bulk_enabled ? `🟢 Approved` : `🔴 Disabled`}\n📦 <b>Max Batch Limit:</b> ${tu.bulk_limit || 0} numbers`;
+        const bTxt = `🟢 <b>Bulk Number Permission</b>\n\n👤 <b>User:</b> ${escapeHtml(tu.name)} (<code>${tUid}</code>)\n📌 <b>Status:</b> ${tu.bulk_enabled ? `🟢 Approved` : `🔴 Disabled`}\n📦 <b>Max Batch Limit:</b> ${tu.bulk_limit || 0} numbers\n⏱️ <b>Cooldown Interval:</b> ${cdMins > 0 ? `${cdMins} minute(s)` : "None (0m)"}`;
         await tg.safeEditMessage(chatId, msgId, bTxt, ikb(bRows));
       } else if (data.startsWith("adm_set_bulk_limit|")) {
         const tUid = data.split("|")[1], u = await db.getUser(uid);
         if (u) { u.pending_action = { action: "adm_set_bulk_limit", target_uid: tUid }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, `🟢 Enter max Bulk Number limit per batch for user <code>${tUid}</code> (e.g. <code>30</code>, <code>50</code>, <code>100</code>):\n\nSend /cancel to abort.`);
+        await tg.sendMessage(chatId, `🟢 Enter max Bulk Number limit &amp; cooldown minutes for user <code>${tUid}</code>:\n\n• <b>Limit + Minutes:</b> <code>30 10</code> (Max 30 numbers every 10 mins)\n• <b>Limit only:</b> <code>30</code>\n\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_set_bulk_cd|")) {
+        const tUid = data.split("|")[1], u = await db.getUser(uid);
+        if (u) { u.pending_action = { action: "adm_set_bulk_cd", target_uid: tUid }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `⏱️ Enter cooldown interval (in minutes) between bulk batches for user <code>${tUid}</code> (e.g. <code>10</code>, or <code>0</code> for no cooldown):\n\nSend /cancel to abort.`);
       } else if (data.startsWith("adm_disable_bulk|")) {
         const tUid = data.split("|")[1], tu = await db.getUser(tUid);
         if (tu) {
@@ -2125,8 +2174,9 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_otp_api_add" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, "📥 Send: <code>Name | URL | Token</code>");
       } else if (data === "adm_otp_api_poll") {
-        const cnt = await pollOtpInboxApis(db, tg, walletConfig, platforms, true);
-        await tg.sendMessage(chatId, `🔄 Polled APIs. Delivered: <b>${cnt}</b>`);
+        const logs = [];
+        const cnt = await pollOtpInboxApis(db, tg, walletConfig, platforms, true, logs);
+        await tg.sendMessage(chatId, `🔄 <b>Polled APIs. Delivered: ${cnt}</b>\n\n${logs.length ? logs.join("\n") : "<i>No APIs configured yet.</i>"}`);
       } else if (data === "adm_backup_export") {
         const [allUsers, wdRes, otpRes, providers, leaderboard] = await Promise.all([
           db.getAllUsers(),
@@ -2517,9 +2567,12 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, walletConfig.bulk_request_prompt ? `✅ Bulk Request prompt text updated!` : `✅ Bulk Request prompt text reset to default!`, { reply_markup: ikb([[btn("🟢 Back to Bulk Manage", { callback_data: "adm_bulk_settings_menu" })]]) });
   } else if (pa.action === "adm_set_bulk_limit" && isAdminUser(uid, env, walletConfig)) {
-    const val = parseInt(text.trim(), 10);
+    const parts = text.trim().split(/[\s|,]+/).filter(Boolean);
+    const val = parseInt(parts[0], 10);
+    const hasCd = parts.length >= 2 && !isNaN(parseInt(parts[1], 10));
+    const cdVal = hasCd ? Math.max(0, Math.min(1440, parseInt(parts[1], 10))) : null;
     if (isNaN(val) || val < 1 || val > 5000) {
-      await tg.sendMessage(chatId, "❌ Invalid limit. Enter a positive number (e.g. <code>30</code>) or /cancel.");
+      await tg.sendMessage(chatId, "❌ Invalid limit. Enter <code>30</code> or <code>30 10</code> (limit + minutes), or /cancel.");
       return new Response("OK");
     }
     const tu = await db.getUser(pa.target_uid);
@@ -2528,15 +2581,33 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     if (!tu) { await tg.sendMessage(chatId, "❌ User not found."); return new Response("OK"); }
     tu.bulk_enabled = true;
     tu.bulk_limit = val;
+    if (cdVal !== null) tu.bulk_cooldown_mins = cdVal;
+    const finalCd = Math.max(0, Number(tu.bulk_cooldown_mins || 0));
     await db.saveUser(tu.uid, tu);
     if (pa.req_id) {
       const reqs = await db.getBulkRequests();
       const req = reqs.find((x) => x.id === pa.req_id);
       if (req) { req.status = "approved"; req.approved_limit = val; await db.saveBulkRequests(reqs); }
     }
-    await tg.sendMessage(tu.uid, `🎉 <b>Bulk Number Access Approved!</b>\n\nঅ্যাডমিন আপনার অ্যাকাউন্টে <b>Bulk Number</b> পারমিশন চালু করে দিয়েছেন।\n📦 <b>Max Batch Limit:</b> ${val} numbers\n\nএখন <b>Get Number → 🟢 Bulk Number</b> থেকে নাম্বার নিতে পারবেন!`).catch(() => {});
-    await tg.sendMessage(chatId, `✅ Bulk Number enabled for <code>${tu.uid}</code> (${escapeHtml(tu.name)}) with limit <b>${val}</b> numbers!`, {
+    const cdLineUser = finalCd > 0 ? `\n⏱️ <b>Cooldown:</b> প্রতি ${finalCd} মিনিট পরপর` : "";
+    await tg.sendMessage(tu.uid, `🎉 <b>Bulk Number Access Approved!</b>\n\nঅ্যাডমিন আপনার অ্যাকাউন্টে <b>Bulk Number</b> পারমিশন চালু করে দিয়েছেন।\n📦 <b>Max Batch Limit:</b> ${val} numbers${cdLineUser}\n\nএখন <b>Get Number → 🟢 Bulk Number</b> থেকে নাম্বার নিতে পারবেন!`).catch(() => {});
+    await tg.sendMessage(chatId, `✅ Bulk Number enabled for <code>${tu.uid}</code> (${escapeHtml(tu.name)})!\n📦 <b>Limit:</b> ${val} numbers\n⏱️ <b>Cooldown:</b> ${finalCd > 0 ? `${finalCd} min(s)` : "None (0m)"}`, {
       reply_markup: ikb([[btn("👤 View User", { callback_data: `adm_view_user|${tu.uid}` }), btn("🟢 Bulk Manage", { callback_data: "adm_bulk_settings_menu" })]]),
+    });
+  } else if (pa.action === "adm_set_bulk_cd" && isAdminUser(uid, env, walletConfig)) {
+    const cdVal = parseInt(text.trim(), 10);
+    if (isNaN(cdVal) || cdVal < 0 || cdVal > 1440) {
+      await tg.sendMessage(chatId, "❌ Invalid minutes. Enter a number between <code>0</code> and <code>1440</code> (or /cancel).");
+      return new Response("OK");
+    }
+    const tu = await db.getUser(pa.target_uid);
+    u.pending_action = null;
+    await db.saveUser(uid, u);
+    if (!tu) { await tg.sendMessage(chatId, "❌ User not found."); return new Response("OK"); }
+    tu.bulk_cooldown_mins = cdVal;
+    await db.saveUser(tu.uid, tu);
+    await tg.sendMessage(chatId, `✅ Bulk Cooldown for <code>${tu.uid}</code> set to <b>${cdVal > 0 ? `${cdVal} minute(s)` : "None (0m)"}</b>!`, {
+      reply_markup: ikb([[btn("🟢 Bulk Settings", { callback_data: `adm_user_bulk|${tu.uid}` }), btn("👤 View User", { callback_data: `adm_view_user|${tu.uid}` })]]),
     });
   } else if (pa.action === "adm_search_user" && isAdminUser(uid, env, walletConfig)) {
     const found = await db.findUsers(text); u.pending_action = null; await db.saveUser(uid, u);
