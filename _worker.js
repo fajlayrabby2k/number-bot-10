@@ -1394,9 +1394,9 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
       continue;
     }
     try {
-      let url = api.url; const headers = { Accept: "application/json" };
+      let url = api.url; const headers = { Accept: "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" };
       if (api.scheme === "bearer" && api.token) headers.Authorization = `Bearer ${api.token}`;
-      else if (api.token && !url.includes("token=")) url += (url.includes("?") ? "&" : "?") + `token=${encodeURIComponent(api.token)}&records=50`;
+      else if (api.token && !url.includes("token=")) url += (url.includes("?") ? "&" : "?") + `token=${encodeURIComponent(api.token)}&records=200`;
       const res = await fetch(url, { headers });
       if (!res.ok) {
         if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> HTTP ${res.status}`);
@@ -1414,7 +1414,13 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
         continue;
       }
       const rows = Array.isArray(data) ? data : data?.data || data?.records || data?.messages || data?.aaData || data?.rows || data?.result || [];
-      let apiDelivered = 0, apiNew = 0;
+      let apiDelivered = 0, apiNew = 0, sampleInfo = "";
+      if (rows.length && debugLogs) {
+        const r0 = rows[0];
+        const sNum = Array.isArray(r0) ? String(r0[2] || r0[1] || "") : String(r0.num || r0.number || r0.phone || r0.did || "");
+        const sDt = Array.isArray(r0) ? String(r0[0] || "") : String(r0.dt || r0.time || r0.date || "");
+        sampleInfo = ` | Top: <code>${escapeHtml(sNum)}</code> (${escapeHtml(sDt)})`;
+      }
       for (const r of rows) {
         const num = Array.isArray(r) ? String(r[2] || r[1] || "") : String(r.num || r.number || r.phone || r.did || "");
         const svc = Array.isArray(r) ? String(r[3] || "Unknown") : String(r.cli || r.service || r.app || r.sender || "Unknown");
@@ -1431,7 +1437,7 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
           apiDelivered++;
         }
       }
-      if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> OK | Rows: ${rows.length} | New: ${apiNew} | Delivered: ${apiDelivered}`);
+      if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> OK | Rows: ${rows.length} | New: ${apiNew} | Delivered: ${apiDelivered}${sampleInfo}`);
     } catch (e) {
       if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> Error: <code>${escapeHtml(e?.message || String(e))}</code>`);
     }
