@@ -6,7 +6,11 @@
 // ============ 1. CONFIGURATION & CONSTANTS ============
 const USD_TO_BDT = 128.0;
 const NUMBERS_PER_REQUEST = 3;
-const NUMBER_VALIDITY_SECONDS = 600;
+const NUMBER_VALIDITY_SECONDS = 1800;
+function getHoldSeconds(walletConfig) {
+  const m = Number(walletConfig?.number_hold_minutes);
+  return (!isNaN(m) && m >= 1) ? Math.round(m * 60) : NUMBER_VALIDITY_SECONDS;
+}
 const DEFAULT_REQUIRED_CHANNELS = ["@ROXYSMSNEWS"];
 
 const ADMIN_PERMISSIONS = {
@@ -1075,7 +1079,8 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
     if (msgId) await tg.safeEditMessage(chatId, msgId, m, kb); else await tg.sendMessage(chatId, m, { reply_markup: kb });
     return;
   }
-  const now = nowTs(), exp = now + NUMBER_VALIDITY_SECONDS, fullNums = [], soldItems = [];
+  const holdSec = getHoldSeconds(walletConfig);
+  const now = nowTs(), exp = now + holdSec, fullNums = [], soldItems = [];
   for (const raw of popped) {
     const fmt = formatNumber(raw, ccode);
     fullNums.push(fmt);
@@ -1091,7 +1096,7 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
     if (ctx?.waitUntil) ctx.waitUntil(saveP); else await saveP;
   }
   const [dial] = splitCountryProvider(ccode);
-  const msgHtml = `<blockquote><b>╭──────── ⋆⋅☆⋅⋆ ────────╮</b>\n<b>  ${getCountryFlagEmoji(dial)} ${getCountryDisplayName(ccode)} Fresh Number</b>\n<b>   ${getPlatformEmojiHtml(svc, platforms)} ${svc} • <tg-emoji emoji-id="5978841844673416652">⏳</tg-emoji> ${NUMBER_VALIDITY_SECONDS / 60}M</b>\n<b>   <tg-emoji emoji-id="6282702779341346176">🔄</tg-emoji> Refreshed: ${new Date().toLocaleTimeString("en-US", { hour12: true })}</b>\n<b>╰──────── ⋆⋅☆⋅⋆ ────────╯</b></blockquote>`;
+  const msgHtml = `<blockquote><b>╭──────── ⋆⋅☆⋅⋆ ────────╮</b>\n<b>  ${getCountryFlagEmoji(dial)} ${getCountryDisplayName(ccode)} Fresh Number</b>\n<b>   ${getPlatformEmojiHtml(svc, platforms)} ${svc} • <tg-emoji emoji-id="5978841844673416652">⏳</tg-emoji> ${Math.round(holdSec / 60)}M</b>\n<b>   <tg-emoji emoji-id="6282702779341346176">🔄</tg-emoji> Refreshed: ${new Date().toLocaleTimeString("en-US", { hour12: true })}</b>\n<b>╰──────── ⋆⋅☆⋅⋆ ────────╯</b></blockquote>`;
   const rows = fullNums.map((n) => [btn(n, { copy_text: n, icon_custom_emoji_id: CUSTOM_EMOJIS.number_copy, style: "success" })]);
   const rowB = [];
   if (rem.length) rowB.push(btn("🔄 Change", { callback_data: `refresh|${svc}|${ccode}`, icon_custom_emoji_id: "6282702779341346176" }));
@@ -1151,7 +1156,8 @@ async function deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, qty, wa
     });
     return;
   }
-  const now = nowTs(), exp = now + NUMBER_VALIDITY_SECONDS, fullNums = [], soldItems = [];
+  const holdSec = getHoldSeconds(walletConfig);
+  const now = nowTs(), exp = now + holdSec, fullNums = [], soldItems = [];
   for (const raw of popped) {
     const fmt = formatNumber(raw, ccode);
     fullNums.push(fmt);
@@ -1164,7 +1170,7 @@ async function deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, qty, wa
   const [dial] = splitCountryProvider(ccode);
   const bytes = new TextEncoder().encode(fullNums.join("\n"));
   const otpGroupUrl = walletConfig?.channel_logs?.otp_group?.channel_url || "";
-  const caption = `<blockquote><b>🟢 Bulk Numbers Delivered</b>\n\n${getPlatformEmojiHtml(svc, platforms)} <b>Service:</b> ${escapeHtml(svc)}\n${getCountryFlagEmoji(dial)} <b>Country:</b> ${escapeHtml(getCountryDisplayName(ccode))}\n📦 <b>Quantity:</b> ${fullNums.length} numbers\n⏳ <b>Hold Time:</b> ${NUMBER_VALIDITY_SECONDS / 60} minutes</blockquote>`;
+  const caption = `<blockquote><b>🟢 Bulk Numbers Delivered</b>\n\n${getPlatformEmojiHtml(svc, platforms)} <b>Service:</b> ${escapeHtml(svc)}\n${getCountryFlagEmoji(dial)} <b>Country:</b> ${escapeHtml(getCountryDisplayName(ccode))}\n📦 <b>Quantity:</b> ${fullNums.length} numbers\n⏳ <b>Hold Time:</b> ${Math.round(holdSec / 60)} minutes</blockquote>`;
   const bulkBtns = [];
   if (walletConfig?.show_check_otp_btn !== false && walletConfig?.otp_inbox_api?.enabled && (walletConfig.otp_inbox_api.apis || []).some((a) => a.enabled)) {
     bulkBtns.push([btn("📩 Check OTP", { callback_data: "user_check_otp", style: "primary" })]);
@@ -1524,7 +1530,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       rows.push([btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
       const cdMins = Math.max(0, Number(u.bulk_cooldown_mins || 0)), cdRem = getBulkCooldownRemaining(u);
       const cdLine = cdMins > 0 ? `\n• <b>Cooldown:</b> ${cdMins} min(s)${cdRem > 0 ? ` (⏳ Wait <b>${formatDurationShort(cdRem)}</b>)` : " (✅ Ready)"}` : "";
-      const hdr = `<blockquote><b>🟢 Bulk Number System</b>\n\n• <b>Your Batch Limit:</b> ${limit} numbers\n• <b>Hold Time:</b> ${NUMBER_VALIDITY_SECONDS / 60} minutes${cdLine}\n• <b>Delivery:</b> Instant .txt file</blockquote>\n\n🌍 <b>Select a Country below:</b>`;
+      const hdr = `<blockquote><b>🟢 Bulk Number System</b>\n\n• <b>Your Batch Limit:</b> ${limit} numbers\n• <b>Hold Time:</b> ${Math.round(getHoldSeconds(walletConfig) / 60)} minutes${cdLine}\n• <b>Delivery:</b> Instant .txt file</blockquote>\n\n🌍 <b>Select a Country below:</b>`;
       await tg.safeEditMessage(chatId, msgId, hdr, ikb(rows));
     } else if (data === "bulk_req_start") {
       const u = await db.getUser(uid);
@@ -1557,7 +1563,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       rows.push([btn("💬 Increase Limit (Live Chat)", { callback_data: "start_live_support", style: "primary" })]);
       rows.push([btn("🔙 Back to Countries", { callback_data: "bulk_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
       const [dial] = splitCountryProvider(ccode);
-      const hdr = `<blockquote><b>${getCountryFlagEmoji(dial)} ${escapeHtml(getCountryDisplayName(ccode))}</b> (${escapeHtml(svc)})\n\n• <b>Available Stock:</b> ${stock}\n• <b>Your Limit:</b> ${limit} numbers\n• <b>Hold Time:</b> ${NUMBER_VALIDITY_SECONDS / 60} minutes</blockquote>\n\nHow many numbers do you want?`;
+      const hdr = `<blockquote><b>${getCountryFlagEmoji(dial)} ${escapeHtml(getCountryDisplayName(ccode))}</b> (${escapeHtml(svc)})\n\n• <b>Available Stock:</b> ${stock}\n• <b>Your Limit:</b> ${limit} numbers\n• <b>Hold Time:</b> ${Math.round(getHoldSeconds(walletConfig) / 60)} minutes</blockquote>\n\nHow many numbers do you want?`;
       await tg.safeEditMessage(chatId, msgId, hdr, ikb(rows));
     } else if (data.startsWith("bulk_get|")) {
       const [, svc, ccode, qtyStr] = data.split("|");
@@ -1934,7 +1940,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           await db.saveUser(tUid, tu);
           await tg.safeEditMessage(chatId, msgId, `${tu.banned ? "🚫 Banned" : "✅ Unbanned"} user <code>${tUid}</code>.`, ikb([[btn("👤 View User", { callback_data: `adm_view_user|${tUid}` })]]));
         }
-      } else if (data === "adm_menu_numbers") await tg.safeEditMessage(chatId, msgId, "📱 <b>Numbers Management</b>", ikb([[btn("Add Numbers", { callback_data: "adm_add", style: "success" }), btn("Remove Numbers", { callback_data: "adm_remove", style: "danger" })], [btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" }), btn("Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })], [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data === "adm_menu_numbers") {
+        const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
+        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)`, ikb([[btn("Add Numbers", { callback_data: "adm_add", style: "success" }), btn("Remove Numbers", { callback_data: "adm_remove", style: "danger" })], [btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })], [btn("Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })], [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data === "adm_set_hold_time") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_hold_time" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `⏳ Enter new <b>Number Hold Time</b> in minutes (current: <b>${Math.round(getHoldSeconds(walletConfig) / 60)}M</b>, e.g. <code>30</code> or <code>60</code>):\n\nSend /cancel to abort.`);
+      }
       else if (data === "adm_countries_menu") {
         const saved = walletConfig.custom_countries || [];
         const rows = saved.map((c) => {
@@ -2483,6 +2495,16 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Referral Commission updated to <b>${val}%</b>!`, { reply_markup: ikb([[btn("🎁 Reward Management", { callback_data: "adm_reward_menu" })]]) });
+  } else if (pa.action === "adm_set_hold_time" && isAdminUser(uid, env, walletConfig)) {
+    const val = parseInt(text.trim(), 10);
+    if (isNaN(val) || val < 1 || val > 1440) {
+      await tg.sendMessage(chatId, "❌ Invalid minutes. Enter a number between <code>1</code> and <code>1440</code> (or /cancel).");
+      return new Response("OK");
+    }
+    walletConfig.number_hold_minutes = val;
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ Number Hold Time updated to <b>${val} minute(s)</b>!`, { reply_markup: ikb([[btn("📱 Numbers Management", { callback_data: "adm_menu_numbers" })]]) });
   } else if (pa.action === "adm_set_min_wd" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text);
     if (isNaN(val) || val < 0) { await tg.sendMessage(chatId, "❌ Invalid amount. Enter a valid number (e.g. <code>50</code>) or /cancel."); return new Response("OK"); }
