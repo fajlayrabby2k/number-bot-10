@@ -367,8 +367,9 @@ function formatNumber(number, countryCode) {
   const clean = String(number || "").trim();
   if (clean.startsWith("+")) return clean;
   if (clean.startsWith("00")) return `+${clean.slice(2)}`;
+  if (dialCode && /^\d+$/.test(dialCode) && !clean.startsWith(dialCode)) return `+${dialCode}${clean}`;
   if (dialCode && clean.startsWith(dialCode)) return `+${clean}`;
-  return `+${dialCode}${clean}`;
+  return `+${clean}`;
 }
 function getRewardRate(walletConfig, service, countryCode, userData = null) {
   const sClean = String(service || "").trim().toLowerCase();
@@ -1991,7 +1992,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, txt, ikb(rows));
       } else if (data === "adm_add_country") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_add_country" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, "🌍 Send country code (and optional name):\n\n• <code>880</code> (auto-names from map)\n• <code>880 | 🇧🇩 Bangladesh</code>\n\nSend /cancel to abort.");
+        await tg.sendMessage(chatId, "🌍 Send a <b>Country Name</b> (with optional icon) or <b>Country Code</b>:\n\n• <code>🇮🇹 Italy</code> (Name + Icon only)\n• <code>Italy VIP</code> (Name only)\n• <code>324 | 🇮🇹 Italy</code> (Code + Name)\n• <code>880</code> (Code only)\n\nSend /cancel to abort.");
       } else if (data.startsWith("adm_del_country|")) {
         const code = data.split("|")[1];
         walletConfig.custom_countries = (walletConfig.custom_countries || []).filter((c) => String(c.code) !== String(code));
@@ -2160,13 +2161,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         for (let i = 0; i < merged.length; i += 2) {
           rows.push(merged.slice(i, i + 2).map((c) => btn(`${c.label} (+${c.code})`, { callback_data: `adm_add_cty|${svc}|${prov || ""}|${c.code}` })));
         }
-        rows.push([btn("✏️ Type Country Code", { callback_data: `adm_add_cty_type|${svc}|${prov || ""}`, style: "success" })]);
+        rows.push([btn("✏️ Type Country Name / Code", { callback_data: `adm_add_cty_type|${svc}|${prov || ""}`, style: "success" })]);
         rows.push([btn("Back", { callback_data: `adm_add_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(chatId, msgId, `🌍 <b>Select Country for ${escapeHtml(svc)}</b>${prov ? ` (${escapeHtml(prov)})` : ""}:`, ikb(rows));
       } else if (data.startsWith("adm_add_cty_type|")) {
         const [, svc, prov] = data.split("|"), u = await db.getUser(uid);
         if (u) { u.pending_action = { action: "adm_add_cty_type", service: svc, provider: prov || "" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, `✏️ Type country code (e.g. <code>880</code> or <code>880 | Bangladesh</code>) for <b>${escapeHtml(svc)}</b>:\nSend /cancel to abort.`);
+        await tg.sendMessage(chatId, `✏️ Type a <b>Country Name</b> or <b>Code</b> for <b>${escapeHtml(svc)}</b>:\n\n• <code>🇮🇹 Italy</code>\n• <code>Italy VIP</code>\n• <code>324 | 🇮🇹 Italy</code>\n• <code>880</code>\n\nSend /cancel to abort.`);
       } else if (data.startsWith("adm_add_cty|")) {
         const [, svc, prov, ccode] = data.split("|"), u = await db.getUser(uid);
         if (u) { u.pending_action = { action: "add_numbers_upload", service: svc, provider: prov || "", country: ccode || "AUTO" }; await db.saveUser(uid, u); }
@@ -2467,32 +2468,36 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     for (const [ck, list] of Object.entries(grouped)) added += await db.addNumbers(pa.service, ck, list);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Added <b>${added}</b> numbers to <b>${escapeHtml(pa.service)}</b>!`);
-  } else if (pa.action === "adm_add_country" && isAdminUser(uid, env, walletConfig)) {
-    const [rawCode, rawName] = text.split("|").map((s) => s.trim());
-    const code = rawCode.replace(/[^\d]/g, "");
-    if (!code) { await tg.sendMessage(chatId, "❌ Invalid country code."); return new Response("OK"); }
-    const name = rawName || getCountryDisplayName(code);
+  } else if ((pa.action === "adm_add_country" || pa.action === "adm_add_cty_type") && isAdminUser(uid, env, walletConfig)) {
+    const hasPipe = text.includes("|");
+    let code = "", name = "";
+    if (hasPipe) {
+      const [rawCode, rawName] = text.split("|").map((s) => s.trim());
+      const digits = rawCode.replace(/[^\d]/g, "");
+      code = digits && /^\+?\d+$/.test(rawCode) ? digits : rawCode.replace(/[^a-zA-Z0-9#_-]/g, "_").replace(/^_+|_+$/g, "").slice(0, 32);
+      name = rawName || getCountryDisplayName(code);
+    } else if (/^\+?\d+$/.test(text.trim())) {
+      code = text.trim().replace(/[^\d]/g, "");
+      name = getCountryDisplayName(code);
+    } else {
+      name = text.trim();
+      code = name.replace(/[^a-zA-Z0-9#_-]/g, "_").replace(/^_+|_+$/g, "").slice(0, 32) || `cty_${nowTs()}`;
+    }
+    if (!code) { await tg.sendMessage(chatId, "❌ Invalid country name or code. Try again or /cancel."); return new Response("OK"); }
     if (!Array.isArray(walletConfig.custom_countries)) walletConfig.custom_countries = [];
     const existingC = walletConfig.custom_countries.find((c) => String(c.code) === code);
     if (existingC) existingC.name = name;
     else walletConfig.custom_countries.push({ code, name });
     COUNTRY_MAP[code] = name;
     await db.saveWalletConfig(walletConfig);
-    u.pending_action = null; await db.saveUser(uid, u);
-    await tg.sendMessage(chatId, `✅ Saved country: <b>${escapeHtml(name)}</b> (<code>+${code}</code>)`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
-  } else if (pa.action === "adm_add_cty_type" && isAdminUser(uid, env, walletConfig)) {
-    const [rawCode, rawName] = text.split("|").map((s) => s.trim());
-    const code = rawCode.replace(/[^\d]/g, "");
-    if (!code) { await tg.sendMessage(chatId, "❌ Invalid country code. Try again or /cancel."); return new Response("OK"); }
-    const name = rawName || getCountryDisplayName(code);
-    if (!Array.isArray(walletConfig.custom_countries)) walletConfig.custom_countries = [];
-    if (!walletConfig.custom_countries.some((c) => String(c.code) === code)) {
-      walletConfig.custom_countries.push({ code, name });
-      await db.saveWalletConfig(walletConfig);
+    if (pa.action === "adm_add_country") {
+      u.pending_action = null; await db.saveUser(uid, u);
+      await tg.sendMessage(chatId, `✅ Saved country: <b>${escapeHtml(name)}</b>`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
+    } else {
+      u.pending_action = { action: "add_numbers_upload", service: pa.service, provider: pa.provider || "", country: code };
+      await db.saveUser(uid, u);
+      await tg.sendMessage(chatId, `✅ Country set to <b>${escapeHtml(name)}</b>.\n\n📤 Now upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(pa.service)}</b>:`);
     }
-    u.pending_action = { action: "add_numbers_upload", service: pa.service, provider: pa.provider || "", country: code };
-    await db.saveUser(uid, u);
-    await tg.sendMessage(chatId, `✅ Country set to <b>${escapeHtml(name)} (+${code})</b>.\n\n📤 Now upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(pa.service)}</b>:`);
   } else if (pa.action === "live_support") {
     const fwd = await tg.sendMessage(adminId, `📩 <b>Support</b> from ${escapeHtml(u.name)} (<code>${uid}</code>):\n\n${escapeHtml(text || "[Media]")}`);
     if (fwd.ok) await db.setSupportMap(fwd.result.message_id, uid);
