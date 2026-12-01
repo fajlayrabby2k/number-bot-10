@@ -1423,15 +1423,37 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
       let apiDelivered = 0, apiNew = 0, sampleInfo = "";
       if (rows.length && debugLogs) {
         const r0 = rows[0];
-        const sNum = Array.isArray(r0) ? String(r0[2] || r0[1] || "") : String(r0.num || r0.number || r0.phone || r0.did || "");
-        const sDt = Array.isArray(r0) ? String(r0[0] || "") : String(r0.dt || r0.time || r0.date || "");
+        let sNum = "", sDt = "";
+        if (Array.isArray(r0)) {
+          const isNexor = r0.length === 4 && /^\d{7,16}$/.test(String(r0[1] || "").replace(/[^\d]/g, "")) && !/^\d{4}-\d{2}-\d{2}/.test(String(r0[0] || ""));
+          sNum = isNexor ? String(r0[1] || "") : String(r0[2] || r0[1] || "");
+          sDt = isNexor ? String(r0[3] || "") : String(r0[0] || "");
+        } else if (r0 && typeof r0 === "object") {
+          sNum = String(r0.num || r0.number || r0.phone || r0.did || "");
+          sDt = String(r0.dt || r0.time || r0.date || "");
+        }
         sampleInfo = ` | Top: <code>${escapeHtml(sNum)}</code> (${escapeHtml(sDt)})`;
       }
       for (const r of rows) {
-        const num = Array.isArray(r) ? String(r[2] || r[1] || "") : String(r.num || r.number || r.phone || r.did || "");
-        const svc = Array.isArray(r) ? String(r[3] || "Unknown") : String(r.cli || r.service || r.app || r.sender || "Unknown");
-        const sms = Array.isArray(r) ? String(r[4] || "") : String(r.message || r.sms || r.text || r.msg || r.body || "");
-        const dt = Array.isArray(r) ? String(r[0] || "") : String(r.dt || r.time || r.date || "");
+        let num = "", svc = "Unknown", sms = "", dt = "";
+        if (Array.isArray(r)) {
+          if (r.length === 4 && /^\d{7,16}$/.test(String(r[1] || "").replace(/[^\d]/g, "")) && !/^\d{4}-\d{2}-\d{2}/.test(String(r[0] || ""))) {
+            svc = String(r[0] || "Unknown");
+            num = String(r[1] || "");
+            sms = String(r[2] || "");
+            dt = String(r[3] || "");
+          } else {
+            dt = String(r[0] || "");
+            num = String(r[2] || r[1] || "");
+            svc = String(r[3] || "Unknown");
+            sms = String(r[4] || "");
+          }
+        } else if (r && typeof r === "object") {
+          num = String(r.num || r.number || r.phone || r.did || "");
+          svc = String(r.cli || r.service || r.app || r.sender || "Unknown");
+          sms = String(r.message || r.sms || r.text || r.msg || r.body || "");
+          dt = String(r.dt || r.time || r.date || "");
+        }
         if (!num || !sms) continue;
         const key = `${api.id}|${num}|${dt}|${sms.slice(0, 60)}`;
         if (await db.isApiMsgSeen(key)) continue;
