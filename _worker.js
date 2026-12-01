@@ -701,9 +701,17 @@ class BotDB {
   async getWalletConfig() {
     const cfg = await this.getKV("wallet_config", DEFAULT_WALLET_CONFIG);
     for (const [k, v] of Object.entries(DEFAULT_WALLET_CONFIG)) if (cfg[k] === undefined) cfg[k] = JSON.parse(JSON.stringify(v));
+    if (Array.isArray(cfg.custom_countries)) {
+      for (const c of cfg.custom_countries) if (c?.code && c?.name) COUNTRY_MAP[String(c.code)] = c.name;
+    }
     return cfg;
   }
-  saveWalletConfig(cfg) { return this.setKV("wallet_config", cfg); }
+  saveWalletConfig(cfg) {
+    if (Array.isArray(cfg?.custom_countries)) {
+      for (const c of cfg.custom_countries) if (c?.code && c?.name) COUNTRY_MAP[String(c.code)] = c.name;
+    }
+    return this.setKV("wallet_config", cfg);
+  }
   getPlatforms() { return this.getKV("platforms", DEFAULT_PLATFORMS); }
   savePlatforms(p) { return this.setKV("platforms", p); }
   getProviders() { return this.getKV("providers", ["RX SMS"]); }
@@ -1540,8 +1548,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           const cnt = sum[svc][c] || 0;
           if (isServiceCountryHidden(walletConfig, svc, c) || cnt <= 0) continue;
           const [dial] = splitCountryProvider(c);
+          const hasFlagEid = Boolean(FLAG_CUSTOM_EMOJIS[DIAL_TO_ISO[String(dial)] || String(dial).toUpperCase()]);
           const flagEid = FLAG_CUSTOM_EMOJIS[DIAL_TO_ISO[String(dial)] || String(dial).toUpperCase()] || CUSTOM_EMOJIS.globe;
-          const lbl = multiSvc ? `${getCountryDisplayName(c)} (${svc} • ${cnt})` : `${getCountryDisplayName(c)} (${cnt})`;
+          const baseName = hasFlagEid ? getCountryDisplayName(c) : getCountryButtonLabel(c);
+          const lbl = multiSvc ? `${baseName} (${svc} • ${cnt})` : `${baseName} (${cnt})`;
           buttons.push(btn(lbl, { callback_data: `bulk_cty|${svc}|${c}`, icon_custom_emoji_id: flagEid, style: "primary" }));
         }
       }
@@ -2463,9 +2473,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     if (!code) { await tg.sendMessage(chatId, "❌ Invalid country code."); return new Response("OK"); }
     const name = rawName || getCountryDisplayName(code);
     if (!Array.isArray(walletConfig.custom_countries)) walletConfig.custom_countries = [];
-    if (!walletConfig.custom_countries.some((c) => String(c.code) === code)) {
-      walletConfig.custom_countries.push({ code, name });
-    }
+    const existingC = walletConfig.custom_countries.find((c) => String(c.code) === code);
+    if (existingC) existingC.name = name;
+    else walletConfig.custom_countries.push({ code, name });
+    COUNTRY_MAP[code] = name;
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Saved country: <b>${escapeHtml(name)}</b> (<code>+${code}</code>)`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
