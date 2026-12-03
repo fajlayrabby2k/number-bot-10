@@ -322,22 +322,49 @@ function makeCountryProviderKey(ccode, provider = "") {
 function getCountryDisplayName(key) {
   const [ccode, prov] = splitCountryProvider(key);
   const cname = COUNTRY_MAP[ccode] || ccode;
-  const clean = cname.split("/")[0].replace(/[^a-zA-Z\s/]/g, "").trim() || ccode;
+  const clean = cname.split("/")[0].replace(/[^a-zA-Z0-9\s/]/g, "").trim() || ccode;
   return prov ? `${clean} ${prov}` : clean;
 }
 function getCountryFlagUnicode(key) {
   const [ccode] = splitCountryProvider(key);
   const cname = COUNTRY_MAP[String(ccode)] || "";
-  const tok = cname.split(" ")[0];
-  return tok && /[^\x00-\x7F]/.test(tok) ? tok : "🏳️";
+  const m = cname.match(/^([^\x00-\x7F]+(?:\u200d[^\x00-\x7F]+)*)/);
+  if (m) return m[1];
+  const low = cname.toLowerCase();
+  if (low) {
+    for (const [k, v] of Object.entries(COUNTRY_MAP)) {
+      if (!/^\d+$/.test(k)) continue;
+      const vn = v.replace(/[^\x00-\x7F]/g, "").split("/")[0].trim().toLowerCase();
+      if (vn && (low.startsWith(vn) || low.includes(vn))) {
+        const vm = v.match(/^([^\x00-\x7F]+)/);
+        if (vm) return vm[1];
+      }
+    }
+  }
+  return "🏳️";
 }
 function getCountryButtonLabel(key) {
   return `${getCountryFlagUnicode(key)} ${getCountryDisplayName(key)}`;
 }
-function getCountryFlagEmoji(countryCode) {
+function resolveCountryFlagEid(countryCode, walletConfig = null) {
   const [dialCode] = splitCountryProvider(countryCode);
+  const custom = (walletConfig?.custom_countries || []).find((c) => String(c.code) === String(countryCode) || String(c.code) === String(dialCode));
+  if (custom?.icon_id) return custom.icon_id;
   const iso = DIAL_TO_ISO[String(dialCode)] || String(dialCode).toUpperCase();
-  const eid = FLAG_CUSTOM_EMOJIS[iso];
+  if (FLAG_CUSTOM_EMOJIS[iso]) return FLAG_CUSTOM_EMOJIS[iso];
+  const cname = (COUNTRY_MAP[String(dialCode)] || String(countryCode)).replace(/[^\x00-\x7F]/g, "").toLowerCase();
+  for (const [d, codeIso] of Object.entries(DIAL_TO_ISO)) {
+    const mapName = (COUNTRY_MAP[d] || "").replace(/[^\x00-\x7F]/g, "").split("/")[0].trim().toLowerCase();
+    if (mapName && (cname.startsWith(mapName) || cname.includes(mapName)) && FLAG_CUSTOM_EMOJIS[codeIso]) {
+      return FLAG_CUSTOM_EMOJIS[codeIso];
+    }
+  }
+  if (/\buk\b/.test(cname) && FLAG_CUSTOM_EMOJIS.GB) return FLAG_CUSTOM_EMOJIS.GB;
+  if (/\busa?\b/.test(cname) && FLAG_CUSTOM_EMOJIS.US) return FLAG_CUSTOM_EMOJIS.US;
+  return null;
+}
+function getCountryFlagEmoji(countryCode, walletConfig = null) {
+  const eid = resolveCountryFlagEid(countryCode, walletConfig);
   return eid ? `<tg-emoji emoji-id="${eid}">🇺🇳</tg-emoji>` : `<tg-emoji emoji-id="${CUSTOM_EMOJIS.globe}">🌐</tg-emoji>`;
 }
 function normalizeServiceName(svcName) {
@@ -824,10 +851,12 @@ class BotDB {
   async addSoldBatch(items) {
     if (!items?.length) return;
     const stmt = this.d1.prepare("INSERT INTO sold (number, clean_number, service, country, user_id, ts, expires_at, last_6, last_4, last_3) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-    await this.d1.batch(items.map((item) => {
-      const clean = item.clean_number || String(item.number).replace(/[^\d]/g, "");
-      return stmt.bind(item.number, clean, item.service || "Facebook", item.country || "", String(item.user_id), item.ts, item.expires_at || null, clean.slice(-6), clean.slice(-4), clean.slice(-3));
-    }));
+    for (let i = 0; i < items.length; i += 80) {
+      await this.d1.batch(items.slice(i, i + 80).map((item) => {
+        const clean = item.clean_number || String(item.number).replace(/[^\d]/g, "");
+        return stmt.bind(item.number, clean, item.service || "Facebook", item.country || "", String(item.user_id), item.ts, item.expires_at || null, clean.slice(-6), clean.slice(-4), clean.slice(-3));
+      }));
+    }
   }
   async expireUserNumbers(uid) {
     const now = nowTs();
@@ -903,6 +932,47 @@ class BotDB {
 
   async isApiMsgSeen(key) { return !!(await this.d1.prepare("SELECT msg_key FROM seen_api_msgs WHERE msg_key = ?").bind(key).first()); }
   markApiMsgSeen(key) { return this.d1.prepare("INSERT OR IGNORE INTO seen_api_msgs (msg_key, ts) VALUES (?, ?)").bind(key, nowTs()).run(); }
+  async getSeenApiKeysSet(keys) {
+    if (!keys?.length) return new Set();
+    if (!globalThis._seenApiMem) globalThis._seenApiMem = new Set();
+    const seen = new Set(), missing = [];
+    for (const k of keys) {
+      if (globalThis._seenApiMem.has(k)) seen.add(k);
+      else missing.push(k);
+    }
+    if (missing.length) {
+      const queries = [];
+      for (let i = 0; i < missing.length; i += 80) {
+        const ch = missing.slice(i, i + 80);
+        queries.push(this.d1.prepare(`SELECT msg_key FROM seen_api_msgs WHERE msg_key IN (${ch.map(() => "?").join(",")})`).bind(...ch).all());
+      }
+      const resList = await Promise.all(queries);
+      for (const r of resList) {
+        for (const row of r?.results || []) {
+          seen.add(row.msg_key);
+          globalThis._seenApiMem.add(row.msg_key);
+        }
+      }
+    }
+    if (globalThis._seenApiMem.size > 5000) globalThis._seenApiMem = new Set([...globalThis._seenApiMem].slice(-2500));
+    return seen;
+  }
+  async markApiMsgSeenBatch(keys) {
+    if (!keys?.length) return;
+    if (!globalThis._seenApiMem) globalThis._seenApiMem = new Set();
+    const ts = nowTs(), stmt = this.d1.prepare("INSERT OR IGNORE INTO seen_api_msgs (msg_key, ts) VALUES (?, ?)");
+    const batches = [];
+    for (let i = 0; i < keys.length; i += 80) {
+      const ch = keys.slice(i, i + 80);
+      for (const k of ch) globalThis._seenApiMem.add(k);
+      batches.push(this.d1.batch(ch.map((k) => stmt.bind(k, ts))));
+    }
+    await Promise.all(batches);
+  }
+  async getActiveSoldLast4Set(now) {
+    const { results } = await this.d1.prepare("SELECT DISTINCT last_4 FROM sold WHERE expires_at IS NULL OR expires_at > ?").bind(now).all();
+    return new Set((results || []).map((r) => String(r.last_4 || "")).filter(Boolean));
+  }
   cleanupSeenApiMsgs() { return this.d1.prepare("DELETE FROM seen_api_msgs WHERE ts < ?").bind(nowTs() - 86400).run(); }
 
   setSupportMap(msgId, uid) { return this.d1.prepare("INSERT INTO support_map (msg_id, user_id, ts) VALUES (?, ?, ?) ON CONFLICT(msg_id) DO UPDATE SET user_id=excluded.user_id, ts=excluded.ts").bind(String(msgId), String(uid), nowTs()).run(); }
@@ -961,9 +1031,9 @@ function countriesKb(svc, cmap, walletConfig) {
   const buttons = [];
   for (const c of Object.keys(cmap || {}).sort()) {
     if (isServiceCountryHidden(walletConfig, svc, c) || !(cmap[c] > 0)) continue;
-    const [dial] = splitCountryProvider(c);
-    const flagEid = FLAG_CUSTOM_EMOJIS[DIAL_TO_ISO[String(dial)] || String(dial).toUpperCase()] || CUSTOM_EMOJIS.globe;
-    buttons.push(btn(getCountryButtonLabel(c), { callback_data: `cty|${svc}|${c}`, icon_custom_emoji_id: flagEid }));
+    const flagEid = resolveCountryFlagEid(c, walletConfig);
+    const label = flagEid ? getCountryDisplayName(c) : getCountryButtonLabel(c);
+    buttons.push(btn(label, { callback_data: `cty|${svc}|${c}`, ...(flagEid ? { icon_custom_emoji_id: flagEid } : {}) }));
   }
   const rows = [];
   for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
@@ -1077,9 +1147,8 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
     if (msgId) await tg.safeEditMessage(chatId, msgId, notice, kb); else await tg.sendMessage(chatId, notice, { reply_markup: kb });
     return;
   }
-  const [popped, , user] = await Promise.all([
+  const [popped, user] = await Promise.all([
     db.popNumbers(svc, ccode, getCountryNumberLimit(walletConfig, ccode)),
-    db.expireUserNumbers(uid),
     db.getUser(uid),
   ]);
   if (!popped.length) {
@@ -1155,10 +1224,7 @@ async function deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, qty, wa
     await tg.sendMessage(chatId, `🚫 Numbers for <b>${escapeHtml(svc)}</b> (${escapeHtml(getCountryDisplayName(ccode))}) are temporarily unavailable.`);
     return;
   }
-  const [popped] = await Promise.all([
-    db.popNumbers(svc, ccode, reqQty),
-    db.expireUserNumbers(uid),
-  ]);
+  const popped = await db.popNumbers(svc, ccode, reqQty);
   if (!popped.length) {
     await tg.sendMessage(chatId, `❌ No numbers left in stock for <b>${escapeHtml(svc)}</b> (${escapeHtml(getCountryDisplayName(ccode))}).`, {
       reply_markup: ikb([[btn("🔙 Back to Bulk Countries", { callback_data: "bulk_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]),
@@ -1402,34 +1468,38 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
 async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, debugLogs = null) {
   const cfg = walletConfig.otp_inbox_api || {};
   if (!force && !cfg.enabled) return 0;
+  const apis = cfg.apis || [];
+  if (!apis.length) return 0;
+  const activeLast4 = await db.getActiveSoldLast4Set(nowTs());
   let total = 0;
-  for (const api of cfg.apis || []) {
+  await Promise.all(apis.map(async (api) => {
     if (!api.enabled || !api.url) {
       if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name || "API")}:</b> Disabled or missing URL`);
-      continue;
+      return;
     }
     try {
       let url = api.url; const headers = { Accept: "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" };
       if (api.scheme === "bearer" && api.token) headers.Authorization = `Bearer ${api.token}`;
-      else if (api.token && !url.includes("token=")) url += (url.includes("?") ? "&" : "?") + `token=${encodeURIComponent(api.token)}&records=200`;
+      else if (api.token && !url.includes("token=")) url += (url.includes("?") ? "&" : "?") + `token=${encodeURIComponent(api.token)}`;
+      if (!url.includes("records=") && api.scheme !== "bearer") url += (url.includes("?") ? "&" : "?") + "records=200";
       const res = await fetch(url, { headers });
       if (!res.ok) {
         if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> HTTP ${res.status}`);
-        continue;
+        return;
       }
       const rawTxt = await res.text();
       let data = null;
       try { data = JSON.parse(rawTxt); } catch {}
       if (!data) {
         if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> Non-JSON response: <code>${escapeHtml(rawTxt.slice(0, 100))}</code>`);
-        continue;
+        return;
       }
       if (data?.status === "error") {
         if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> API Error: <code>${escapeHtml(data.msg || JSON.stringify(data))}</code>`);
-        continue;
+        return;
       }
       const rows = Array.isArray(data) ? data : data?.data || data?.records || data?.messages || data?.aaData || data?.rows || data?.result || [];
-      let apiDelivered = 0, apiNew = 0, sampleInfo = "";
+      let sampleInfo = "";
       if (rows.length && debugLogs) {
         const r0 = rows[0];
         let sNum = "", sDt = "";
@@ -1443,6 +1513,7 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
         }
         sampleInfo = ` | Top: <code>${escapeHtml(sNum)}</code> (${escapeHtml(sDt)})`;
       }
+      const parsed = [];
       for (const r of rows) {
         let num = "", svc = "Unknown", sms = "", dt = "";
         if (Array.isArray(r)) {
@@ -1464,21 +1535,34 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
           dt = String(r.dt || r.time || r.date || "");
         }
         if (!num || !sms) continue;
-        const key = `${api.id}|${num}|${dt}|${sms.slice(0, 60)}`;
-        if (await db.isApiMsgSeen(key)) continue;
-        apiNew++;
-        await db.markApiMsgSeen(key);
-        const clean = num.replace(/[^\d]/g, "");
-        if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, clean, normalizeServiceName(svc), extractOtpCode(sms, [clean]) || "N/A", sms)) {
-          total++;
-          apiDelivered++;
-        }
+        parsed.push({ num, svc, sms, dt, clean: num.replace(/[^\d]/g, ""), key: `${api.id}|${num}|${dt}|${sms.slice(0, 60)}` });
       }
-      if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> OK | Rows: ${rows.length} | New: ${apiNew} | Delivered: ${apiDelivered}${sampleInfo}`);
+      const seenSet = await db.getSeenApiKeysSet(parsed.map((p) => p.key));
+      const unseen = parsed.filter((p) => !seenSet.has(p.key));
+      const toDeliver = [], nonMatchingKeys = [], deliveredKeys = [];
+      for (const p of unseen) {
+        if (activeLast4.has(p.clean.slice(-4))) toDeliver.push(p);
+        else nonMatchingKeys.push(p.key);
+      }
+      let apiDelivered = 0;
+      if (toDeliver.length) {
+        await Promise.all(toDeliver.map(async (p) => {
+          try {
+            if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, p.clean, normalizeServiceName(p.svc), extractOtpCode(p.sms, [p.clean]) || "N/A", p.sms)) {
+              total++;
+              apiDelivered++;
+            }
+            deliveredKeys.push(p.key);
+          } catch {}
+        }));
+      }
+      const allDoneKeys = [...nonMatchingKeys, ...deliveredKeys];
+      if (allDoneKeys.length) await db.markApiMsgSeenBatch(allDoneKeys);
+      if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> OK | Rows: ${rows.length} | New: ${unseen.length} | Delivered: ${apiDelivered}${sampleInfo}`);
     } catch (e) {
       if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> Error: <code>${escapeHtml(e?.message || String(e))}</code>`);
     }
-  }
+  }));
   return total;
 }
 
@@ -1548,12 +1632,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         for (const c of Object.keys(sum[svc] || {}).sort()) {
           const cnt = sum[svc][c] || 0;
           if (isServiceCountryHidden(walletConfig, svc, c) || cnt <= 0) continue;
-          const [dial] = splitCountryProvider(c);
-          const hasFlagEid = Boolean(FLAG_CUSTOM_EMOJIS[DIAL_TO_ISO[String(dial)] || String(dial).toUpperCase()]);
-          const flagEid = FLAG_CUSTOM_EMOJIS[DIAL_TO_ISO[String(dial)] || String(dial).toUpperCase()] || CUSTOM_EMOJIS.globe;
-          const baseName = hasFlagEid ? getCountryDisplayName(c) : getCountryButtonLabel(c);
+          const flagEid = resolveCountryFlagEid(c, walletConfig);
+          const baseName = flagEid ? getCountryDisplayName(c) : getCountryButtonLabel(c);
           const lbl = multiSvc ? `${baseName} (${svc} • ${cnt})` : `${baseName} (${cnt})`;
-          buttons.push(btn(lbl, { callback_data: `bulk_cty|${svc}|${c}`, icon_custom_emoji_id: flagEid, style: "primary" }));
+          buttons.push(btn(lbl, { callback_data: `bulk_cty|${svc}|${c}`, ...(flagEid ? { icon_custom_emoji_id: flagEid } : {}), style: "primary" }));
         }
       }
       const rows = [];
@@ -1984,20 +2066,36 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const saved = walletConfig.custom_countries || [];
         const rows = saved.map((c) => {
           const lbl = c.name && /[^\x00-\x7F]/.test(c.name) ? c.name : getCountryButtonLabel(c.code);
-          return [btn(`❌ ${lbl} (+${c.code})`, { callback_data: `adm_del_country|${c.code}`, style: "danger" })];
+          const suffix = /^\d+$/.test(String(c.code)) ? ` (+${c.code})` : "";
+          return [btn(`${lbl}${suffix}`, { callback_data: `adm_cty_manage|${c.code}`, style: "primary" })];
         });
         rows.push([btn("➕ Add Country", { callback_data: "adm_add_country", style: "success" })]);
         rows.push([btn("Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-        const txt = saved.length ? `🌍 <b>Saved Countries (${saved.length})</b>\nSelect to remove or add a new country:` : "🌍 <b>Saved Countries</b>\n<i>No custom countries saved yet. Add one below!</i>";
+        const txt = saved.length ? `🌍 <b>Saved Countries (${saved.length})</b>\nTap any country to edit or delete:` : "🌍 <b>Saved Countries</b>\n<i>No custom countries saved yet. Add one below!</i>";
         await tg.safeEditMessage(chatId, msgId, txt, ikb(rows));
+      } else if (data.startsWith("adm_cty_manage|")) {
+        const code = data.slice("adm_cty_manage|".length);
+        const cObj = (walletConfig.custom_countries || []).find((c) => String(c.code) === String(code));
+        const curName = cObj?.name || getCountryButtonLabel(code);
+        const kb = ikb([
+          [btn("✏️ Edit Name & Icon", { callback_data: `adm_edit_cty|${code}`, style: "success" })],
+          [btn("🗑️ Delete Country", { callback_data: `adm_del_country|${code}`, style: "danger" })],
+          [btn("🔙 Back", { callback_data: "adm_countries_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+        ]);
+        await tg.safeEditMessage(chatId, msgId, `🌍 <b>Manage Country</b>\n\n• <b>Display Name:</b> ${escapeHtml(curName)}\n• <b>Key:</b> <code>${escapeHtml(code)}</code>`, kb);
+      } else if (data.startsWith("adm_edit_cty|")) {
+        const code = data.slice("adm_edit_cty|".length);
+        const u = await db.getUser(uid);
+        if (u) { u.pending_action = { action: "adm_edit_cty", code }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `✏️ Send new <b>Name &amp; Icon</b> for <code>${escapeHtml(code)}</code> (e.g. <code>🇮🇹 Italy Milan V1</code>):\n\nSend /cancel to abort.`);
       } else if (data === "adm_add_country") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_add_country" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, "🌍 Send a <b>Country Name</b> (with optional icon) or <b>Country Code</b>:\n\n• <code>🇮🇹 Italy</code> (Name + Icon only)\n• <code>Italy VIP</code> (Name only)\n• <code>324 | 🇮🇹 Italy</code> (Code + Name)\n• <code>880</code> (Code only)\n\nSend /cancel to abort.");
       } else if (data.startsWith("adm_del_country|")) {
-        const code = data.split("|")[1];
+        const code = data.slice("adm_del_country|".length);
         walletConfig.custom_countries = (walletConfig.custom_countries || []).filter((c) => String(c.code) !== String(code));
         await db.saveWalletConfig(walletConfig);
-        await tg.safeEditMessage(chatId, msgId, `✅ Removed country <code>+${escapeHtml(code)}</code>.`, adminPanelKb(uid, env, walletConfig));
+        await tg.safeEditMessage(chatId, msgId, `✅ Removed country <code>${escapeHtml(code)}</code>.`, ikb([[btn("🌍 Saved Countries", { callback_data: "adm_countries_menu" })]]));
       }
       else if (data === "adm_menu_stats") await tg.safeEditMessage(chatId, msgId, "📊 <b>Traffic & Stats</b>", ikb([[btn("📊 Stats", { callback_data: "adm_stats" }), btn("🔍 Search User", { callback_data: "adm_search_user" })], [btn("🏆 Leaderboard Settings", { callback_data: "adm_lb_settings_menu", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       else if (data === "adm_lb_settings_menu") {
@@ -2484,10 +2582,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       code = name.replace(/[^a-zA-Z0-9#_-]/g, "_").replace(/^_+|_+$/g, "").slice(0, 32) || `cty_${nowTs()}`;
     }
     if (!code) { await tg.sendMessage(chatId, "❌ Invalid country name or code. Try again or /cancel."); return new Response("OK"); }
+    const iconId = (msg.entities || []).find((e) => e.type === "custom_emoji")?.custom_emoji_id || "";
     if (!Array.isArray(walletConfig.custom_countries)) walletConfig.custom_countries = [];
     const existingC = walletConfig.custom_countries.find((c) => String(c.code) === code);
-    if (existingC) existingC.name = name;
-    else walletConfig.custom_countries.push({ code, name });
+    if (existingC) { existingC.name = name; if (iconId) existingC.icon_id = iconId; }
+    else walletConfig.custom_countries.push({ code, name, ...(iconId ? { icon_id: iconId } : {}) });
     COUNTRY_MAP[code] = name;
     await db.saveWalletConfig(walletConfig);
     if (pa.action === "adm_add_country") {
@@ -2498,6 +2597,18 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await db.saveUser(uid, u);
       await tg.sendMessage(chatId, `✅ Country set to <b>${escapeHtml(name)}</b>.\n\n📤 Now upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(pa.service)}</b>:`);
     }
+  } else if (pa.action === "adm_edit_cty" && isAdminUser(uid, env, walletConfig)) {
+    const newName = text.trim();
+    if (!newName) { await tg.sendMessage(chatId, "❌ Send a valid name or /cancel."); return new Response("OK"); }
+    const iconId = (msg.entities || []).find((e) => e.type === "custom_emoji")?.custom_emoji_id || "";
+    if (!Array.isArray(walletConfig.custom_countries)) walletConfig.custom_countries = [];
+    const existingC = walletConfig.custom_countries.find((c) => String(c.code) === String(pa.code));
+    if (existingC) { existingC.name = newName; if (iconId) existingC.icon_id = iconId; else delete existingC.icon_id; }
+    else walletConfig.custom_countries.push({ code: String(pa.code), name: newName, ...(iconId ? { icon_id: iconId } : {}) });
+    COUNTRY_MAP[String(pa.code)] = newName;
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ Updated country name to <b>${escapeHtml(newName)}</b>!`, { reply_markup: ikb([[btn("🌍 Saved Countries", { callback_data: "adm_countries_menu" })]]) });
   } else if (pa.action === "live_support") {
     const fwd = await tg.sendMessage(adminId, `📩 <b>Support</b> from ${escapeHtml(u.name)} (<code>${uid}</code>):\n\n${escapeHtml(text || "[Media]")}`);
     if (fwd.ok) await db.setSupportMap(fwd.result.message_id, uid);
