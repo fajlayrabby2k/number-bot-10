@@ -997,17 +997,19 @@ class BotDB {
 }
 
 // ============ 5. KEYBOARDS ============
-function mainMenuKb(isAdmin = false, showClaimBonus = true) {
+function mainMenuKb(isAdmin = false, showClaimBonus = true, appOrigin = "") {
+  const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
+  const origin = raw.replace(/\/+$/, "");
   const row2 = [{ text: "💰 My Wallet", style: "primary" }];
   if (showClaimBonus) row2.push({ text: "💎 Claim Bonus", style: "primary" });
   const rows = [
     [
       { text: "📞 Get Number", style: "primary" },
-      { text: "📊 Live Traffic", style: "primary" },
+      { text: "📊 Live Traffic", web_app: { url: `${origin}/traffic-app` }, style: "primary" },
     ],
     row2,
     [
-      { text: "🏆 Leaderboard", style: "primary" },
+      { text: "🏆 Leaderboard", web_app: { url: `${origin}/leaderboard-app` }, style: "primary" },
       { text: "👤 Profile Status", style: "primary" },
     ],
     [
@@ -1429,7 +1431,7 @@ async function formatLeaderboardMessage(db, uid, tg = null) {
   if (!data.top10.length) lines.push("<i>No OTP activity today yet.</i>");
   const myOtps = data.me?.otps || 0;
   const rankStr = data.me?.rank ? `#${data.me.rank}` : "Unranked";
-  lines.push(`\n<blockquote>👤 <b>YOUR STATS (${rankStr}):</b> <b>${myOtps} OTPs</b>\n<i>Tap "Open Leaderboard App" below for the live dashboard!</i></blockquote>`);
+  lines.push(`\n<blockquote>👤 <b>YOUR STATS (${rankStr}):</b> <b>${myOtps} OTPs</b>\n<i>Tap "🏆 Leaderboard" below to view the live dashboard!</i></blockquote>`);
   return [premiumizeText(lines.join("\n")), []];
 }
 function leaderboardViewKb(appOrigin = "", plain = false) {
@@ -1437,12 +1439,12 @@ function leaderboardViewKb(appOrigin = "", plain = false) {
   const origin = raw.replace(/\/+$/, "");
   if (plain) {
     return ikb([
-      [{ text: "🏆 Open Leaderboard App", web_app: { url: `${origin}/leaderboard-app` } }],
+      [{ text: "🏆 Leaderboard", web_app: { url: `${origin}/leaderboard-app` } }],
       [{ text: "🔄 Refresh", callback_data: "refresh_leaderboard" }],
     ]);
   }
   return ikb([
-    [btn("🏆 Open Leaderboard App", { web_app: { url: `${origin}/leaderboard-app` }, style: "success" })],
+    [btn("🏆 Leaderboard", { web_app: { url: `${origin}/leaderboard-app` }, style: "success" })],
     [btn("🔄 Refresh", { callback_data: "refresh_leaderboard", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh, style: "primary" })],
   ]);
 }
@@ -1701,6 +1703,436 @@ async function getTrafficStats(db, walletConfig) {
   return lines.join("\n");
 }
 
+function formatBdClock(ts) {
+  if (!ts) return "—";
+  const d = new Date((Number(ts) + 6 * 3600) * 1000);
+  let h = d.getUTCHours();
+  const m = String(d.getUTCMinutes()).padStart(2, "0");
+  const ap = h >= 12 ? "PM" : "AM";
+  h = h % 12 || 12;
+  return `${h}:${m} ${ap}`;
+}
+
+function trafficViewKb(appOrigin = "", plain = false) {
+  const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
+  const origin = raw.replace(/\/+$/, "");
+  if (plain) {
+    return ikb([
+      [{ text: "📊 Live Traffic", web_app: { url: `${origin}/traffic-app` } }],
+      [{ text: "🔄 Refresh Traffic", callback_data: "refresh_traffic" }],
+    ]);
+  }
+  return ikb([
+    [btn("📊 Live Traffic", { web_app: { url: `${origin}/traffic-app` }, style: "success" })],
+    [btn("🔄 Refresh Traffic", { callback_data: "refresh_traffic", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh, style: "primary" })],
+  ]);
+}
+
+async function getTrafficAppData(db, walletConfig, platforms) {
+  const now = nowTs();
+  const bdDate = new Date((now + 6 * 3600) * 1000);
+  const todayStartBdMs = Date.UTC(bdDate.getUTCFullYear(), bdDate.getUTCMonth(), bdDate.getUTCDate());
+  const todayStartUtc = Math.floor(todayStartBdMs / 1000) - 6 * 3600;
+  const liveCutoff = now - 600; // Last 10 minutes = working right now
+
+  const [evRes, lastRow, summary] = await Promise.all([
+    db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE ts >= ? AND inbox = 1 ORDER BY ts DESC LIMIT 3000").bind(todayStartUtc).all(),
+    db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE inbox = 1 ORDER BY id DESC LIMIT 1").first(),
+    db.getAllNumbersSummary(),
+  ]);
+  const events = evRes?.results || [];
+  const groups = new Map();
+  const svcSet = new Set(Object.keys(platforms || {}));
+  let latestEv = null;
+
+  for (const ev of events) {
+    const cRaw = String(ev.country || "unknown");
+    const svc = normalizeServiceName(ev.service || "Unknown");
+    if (isServiceCountryHidden(walletConfig, svc, cRaw) || isCountryHidden(walletConfig, cRaw)) continue;
+    if (!latestEv || Number(ev.ts || 0) >= Number(latestEv.ts || 0)) latestEv = ev;
+    svcSet.add(svc);
+    const [dial] = splitCountryProvider(cRaw);
+    const baseCountry = dial || cRaw;
+    const gKey = `${baseCountry}|${svc}`;
+    let row = groups.get(gKey);
+    const ts = Number(ev.ts || 0);
+    if (!row) {
+      let stockKey = cRaw;
+      const sMap = summary?.[svc] || {};
+      if (!(Number(sMap[stockKey] || 0) > 0)) {
+        const matchStock = Object.entries(sMap).find(([k, cnt]) => cnt > 0 && splitCountryProvider(k)[0] === baseCountry);
+        if (matchStock) stockKey = matchStock[0];
+      }
+      const iso = (DIAL_TO_ISO[String(dial)] || "").toLowerCase();
+      row = {
+        country: stockKey,
+        dial: baseCountry,
+        iso,
+        flag: getCountryFlagUnicode(baseCountry),
+        name: getCountryDisplayName(baseCountry),
+        service: svc,
+        count: 0,
+        live_count: 0,
+        first_ts: ts,
+        latest_ts: ts,
+        has_stock: Number(summary?.[svc]?.[stockKey] || 0) > 0,
+      };
+      groups.set(gKey, row);
+    }
+    row.count++;
+    if (ts >= liveCutoff) row.live_count++;
+    if (ts < row.first_ts) row.first_ts = ts;
+    if (ts > row.latest_ts) row.latest_ts = ts;
+  }
+
+  const allRows = [...groups.values()];
+  const maxCount = Math.max(1, ...allRows.map((r) => r.count));
+  const formatted = allRows.map((r) => ({
+    ...r,
+    is_live: r.latest_ts >= liveCutoff,
+    start_time: formatBdClock(r.first_ts),
+    latest_time: formatBdClock(r.latest_ts),
+    bar_pct: Math.max(16, Math.min(100, Math.round((r.count / maxCount) * 100))),
+  }));
+  const liveList = formatted.filter((r) => r.is_live).sort((a, b) => b.live_count - a.live_count || b.latest_ts - a.latest_ts);
+  const todayList = formatted.sort((a, b) => (b.is_live ? 1 : 0) - (a.is_live ? 1 : 0) || b.count - a.count || b.latest_ts - a.latest_ts);
+
+  const liveCountries = new Set(liveList.map((r) => r.dial)).size;
+  const todayCountries = new Set(todayList.map((r) => r.dial)).size;
+
+  const refEv = latestEv || lastRow;
+  let latestPayload = null;
+  if (refEv) {
+    const [d] = splitCountryProvider(refEv.country || "");
+    const rawNum = String(refEv.number || "").replace(/[^\d]/g, "");
+    const masked = rawNum.length >= 6 ? `+${rawNum.slice(0, 3)}***${rawNum.slice(-3)}` : rawNum;
+    latestPayload = {
+      id: Number(refEv.id || refEv.ts || 0),
+      ts: Number(refEv.ts || 0),
+      time: formatBdClock(refEv.ts),
+      country_name: getCountryDisplayName(d || refEv.country || ""),
+      flag: getCountryFlagUnicode(d || refEv.country || ""),
+      iso: (DIAL_TO_ISO[String(d)] || "").toLowerCase(),
+      service: normalizeServiceName(refEv.service || "Unknown"),
+      masked_num: masked,
+    };
+  }
+
+  return {
+    ok: true,
+    now,
+    live_countries: liveCountries,
+    today_countries: todayCountries,
+    last_otp_time: latestPayload ? latestPayload.time : "—",
+    latest_event: latestPayload,
+    platforms: [...svcSet],
+    live_list: liveList,
+    today_list: todayList,
+  };
+}
+
+function renderTrafficAppHtml() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Live Traffic</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#ebf1f9;color:#0f172a;min-height:100vh;padding:12px 12px 28px}
+  .wrap{max-width:480px;margin:0 auto}
+  .hero{background:linear-gradient(145deg,#1d4ed8,#1e3a8a 60%,#172554);border-radius:20px;padding:14px;color:#fff;box-shadow:0 10px 28px rgba(30,58,138,.28);margin-bottom:12px}
+  .hero-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+  .hero-l{display:flex;align-items:center;gap:10px}
+  .icon-btn{width:34px;height:34px;border-radius:10px;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.18);color:#fff;font-size:16px;display:flex;align-items:center;justify-content:center;cursor:pointer}
+  .brand-ring{width:40px;height:40px;border-radius:50%;background:#0f172a;border:2.5px solid #fbbf24;display:flex;align-items:center;justify-content:center;font-size:19px;box-shadow:0 0 12px rgba(251,191,36,.35)}
+  .brand-title{font-size:17px;font-weight:800;letter-spacing:-.2px}
+  .brand-title span{color:#fbbf24}
+  .hero-r{display:flex;align-items:center;gap:8px}
+  .crown{font-size:22px;filter:drop-shadow(0 2px 4px rgba(0,0,0,.3))}
+  .bell-btn{width:34px;height:34px;border-radius:50%;background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);color:#fff;font-size:16px;display:flex;align-items:center;justify-content:center;cursor:pointer}
+  .bell-btn.muted{opacity:.55}
+  .ticker{background:linear-gradient(180deg,rgba(15,23,42,.55),rgba(15,23,42,.72));background-image:linear-gradient(rgba(255,255,255,.04) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.04) 1px,transparent 1px);background-size:24px 24px;border:1px solid rgba(255,255,255,.14);border-radius:14px;padding:12px 14px;margin-bottom:12px;min-height:66px;display:flex;flex-direction:column;justify-content:center}
+  .tk-lbl{display:flex;align-items:center;gap:6px;font-size:10.5px;font-weight:700;letter-spacing:.7px;color:#93c5fd;margin-bottom:4px}
+  .tk-dot{width:7px;height:7px;border-radius:50%;background:#22c55e;box-shadow:0 0 8px #22c55e;animation:pulse 1.5s infinite}
+  @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.8)}}
+  .tk-txt{text-align:center;font-size:13.5px;font-weight:600;color:#dbeafe;padding:2px 0}
+  .vol-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .vol-btn{background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.18);color:#e2e8f0;font-size:11.5px;font-weight:700;padding:6px 12px;border-radius:99px;cursor:pointer;display:flex;align-items:center;gap:4px}
+  .vol-btn:active{transform:scale(.95)}
+  .eq{display:flex;align-items:center;gap:4px;height:20px}
+  .eq i{display:block;width:3.5px;border-radius:4px;background:rgba(147,197,253,.45);transition:height .25s,background .25s}
+  .eq i.on{background:#60a5fa}
+  .stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
+  .st-card{border-radius:16px;padding:12px;display:flex;align-items:center;gap:10px;position:relative;box-shadow:0 2px 10px rgba(15,23,42,.05)}
+  .st-green{background:linear-gradient(135deg,#ecfdf5,#dcfce7);border:1px solid #bbf7d0}
+  .st-purple{background:linear-gradient(135deg,#faf5ff,#f3e8ff);border:1px solid #e9d5ff}
+  .st-ico{width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:19px;color:#fff;flex-shrink:0}
+  .st-green .st-ico{background:linear-gradient(135deg,#10b981,#059669)}
+  .st-purple .st-ico{background:linear-gradient(135deg,#8b5cf6,#6d28d9)}
+  .st-val{font-size:16px;font-weight:800;color:#0f172a;line-height:1.15}
+  .st-sub{font-size:11px;color:#475569;margin-top:2px;font-weight:500}
+  .st-dot{position:absolute;top:9px;right:9px;width:8px;height:8px;border-radius:50%;background:#4ade80}
+  .pills{display:flex;gap:7px;overflow-x:auto;padding-bottom:6px;margin-bottom:12px;scrollbar-width:none}
+  .pills::-webkit-scrollbar{display:none}
+  .pill{flex-shrink:0;background:#fff;border:1px solid #e2e8f0;color:#1e293b;border-radius:99px;padding:7px 13px;font-size:12.5px;font-weight:700;display:flex;align-items:center;gap:6px;cursor:pointer;box-shadow:0 1px 4px rgba(15,23,42,.04)}
+  .pill.active{background:linear-gradient(135deg,#2563eb,#1d4ed8);color:#fff;border-color:#2563eb;box-shadow:0 4px 12px rgba(37,99,235,.28)}
+  .svc-dot{width:18px;height:18px;border-radius:5px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:800;color:#fff;flex-shrink:0}
+  .sec-hdr{display:flex;align-items:center;justify-content:space-between;margin:12px 2px 8px}
+  .sec-l{display:flex;align-items:center;gap:7px;font-size:15px;font-weight:800;color:#0f172a}
+  .sec-r{font-size:12px;color:#64748b;font-weight:600}
+  .sec-r.blue{color:#2563eb;font-weight:700}
+  .card{background:#fff;border-radius:18px;border:1px solid #e2e8f0;box-shadow:0 2px 12px rgba(15,23,42,.04);overflow:hidden}
+  .empty-box{padding:18px 14px;text-align:center;color:#475569;font-size:13px;line-height:1.45;font-weight:500}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 13px;border-bottom:1px solid #f1f5f9}
+  .row:last-child{border-bottom:0}
+  .row-l{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
+  .flag-box{width:32px;height:24px;border-radius:6px;background:#f1f5f9;border:1px solid #e2e8f0;display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0;font-size:17px}
+  .flag-box img{width:100%;height:100%;object-fit:cover;display:block}
+  .c-info{min-width:0}
+  .c-name{font-size:14px;font-weight:700;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .c-svc{display:flex;align-items:center;gap:5px;font-size:12px;color:#334155;font-weight:600;margin-top:2px}
+  .mid-bar{width:62px;height:3.5px;border-radius:99px;background:#e2e8f0;overflow:hidden;flex-shrink:0}
+  .mid-fill{height:100%;background:#2563eb;border-radius:99px}
+  .row-r{text-align:right;flex-shrink:0}
+  .start-t{font-size:11.5px;font-weight:700;color:#16a34a;margin-bottom:4px;white-space:nowrap}
+  .try-btn{background:#fff;border:1.5px solid #3b82f6;color:#2563eb;font-size:12px;font-weight:700;padding:4px 12px;border-radius:99px;cursor:pointer;white-space:nowrap}
+  .try-btn:active{background:#eff6ff;transform:scale(.96)}
+  .try-btn:disabled{opacity:.55}
+  .toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#0f172a;color:#fff;padding:8px 16px;border-radius:99px;font-size:12.5px;font-weight:600;display:none;z-index:50;box-shadow:0 6px 20px rgba(0,0,0,.25)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div class="hero-top">
+      <div class="hero-l">
+        <button class="icon-btn" onclick="loadTraffic(true)" title="Refresh">🔄</button>
+        <div class="brand-ring">📊</div>
+        <div class="brand-title">ROXY <span>Traffic</span></div>
+      </div>
+      <div class="hero-r">
+        <span class="crown">👑</span>
+        <button class="bell-btn" id="bellBtn" onclick="toggleMute()" title="Sound">🔔</button>
+      </div>
+    </div>
+    <div class="ticker">
+      <div class="tk-lbl"><span class="tk-dot"></span> LIVE OTP</div>
+      <div class="tk-txt" id="tickerTxt">Waiting for the next OTP...</div>
+    </div>
+    <div class="vol-row">
+      <button class="vol-btn" onclick="chgVol(-1)">🔉 Vol &minus;</button>
+      <div class="eq" id="eqBars"></div>
+      <button class="vol-btn" onclick="chgVol(1)">🔊 Vol +</button>
+    </div>
+  </div>
+
+  <div class="stats">
+    <div class="st-card st-green">
+      <div class="st-ico">📶</div>
+      <div>
+        <div class="st-val" id="liveCountries">0 countries</div>
+        <div class="st-sub">working right now</div>
+      </div>
+    </div>
+    <div class="st-card st-purple">
+      <div class="st-dot"></div>
+      <div class="st-ico">🕒</div>
+      <div>
+        <div class="st-val" id="lastTime">—</div>
+        <div class="st-sub">last OTP received</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="pills" id="platPills"></div>
+
+  <div class="sec-hdr">
+    <div class="sec-l"><span class="tk-dot" style="width:10px;height:10px"></span> Live now</div>
+    <div class="sec-r">tap Try now to start</div>
+  </div>
+  <div class="card" id="liveBox">
+    <div class="empty-box">No country is giving OTPs right now.<br>The moment one starts, it shows up here.</div>
+  </div>
+
+  <div class="sec-hdr">
+    <div class="sec-l">🕒 Today's traffic</div>
+    <div class="sec-r blue" id="todayCnt">0 countries today</div>
+  </div>
+  <div class="card" id="todayBox">
+    <div class="empty-box">Loading today's traffic...</div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+const urlParams = new URLSearchParams(location.search);
+const uid = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) || urlParams.get("uid") || "";
+let activePlat = "ALL", volLevel = 5, muted = false, lastEventId = 0, cachedData = null;
+
+const svcMeta = {
+  WhatsApp: { bg: "#16a34a", ch: "W" },
+  Facebook: { bg: "#1877f2", ch: "f" },
+  Telegram: { bg: "#0284c7", ch: "T" },
+  TikTok: { bg: "#0f172a", ch: "♪" },
+  Tiktok: { bg: "#0f172a", ch: "♪" },
+  Instagram: { bg: "#e11d48", ch: "I" },
+  Google: { bg: "#ea4335", ch: "G" },
+  IMO: { bg: "#2563eb", ch: "i" },
+  rednote: { bg: "#ef4444", ch: "R" }
+};
+function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/'/g,"&#39;").replace(/"/g,"&quot;");}
+function svcBadge(s){
+  const m = svcMeta[s] || { bg: "#4f46e5", ch: String(s||"S")[0].toUpperCase() };
+  return '<span class="svc-dot" style="background:'+m.bg+'">'+esc(m.ch)+'</span>';
+}
+function flagHtml(r){
+  if (r.iso) return '<div class="flag-box"><img src="https://flagcdn.com/w40/'+esc(r.iso)+'.png" data-f="'+esc(r.flag||'🏳️')+'" alt="" onerror="this.replaceWith(document.createTextNode(this.dataset.f))"></div>';
+  return '<div class="flag-box">'+esc(r.flag||'🏳️')+'</div>';
+}
+function showToast(msg){
+  const el = document.getElementById("toast");
+  el.textContent = msg; el.style.display = "block";
+  clearTimeout(el._t); el._t = setTimeout(() => { el.style.display = "none"; }, 2200);
+}
+function renderEq(){
+  const eq = document.getElementById("eqBars");
+  const heights = [7,11,15,9,17,13,18,12,16,9,14,10,7];
+  const activeCnt = muted ? 0 : Math.round((volLevel / 10) * heights.length);
+  eq.innerHTML = heights.map((h, i) => '<i class="'+(i<activeCnt?'on':'')+'" style="height:'+h+'px"></i>').join("");
+}
+function chgVol(d){
+  volLevel = Math.max(0, Math.min(10, volLevel + d * 2));
+  if (volLevel > 0 && muted) muted = false;
+  if (volLevel === 0) muted = true;
+  document.getElementById("bellBtn").classList.toggle("muted", muted);
+  renderEq();
+  playBeep(true);
+  showToast(muted ? "Sound muted" : "Volume: " + (volLevel * 10) + "%");
+}
+function toggleMute(){
+  muted = !muted;
+  document.getElementById("bellBtn").classList.toggle("muted", muted);
+  renderEq();
+  if (!muted) playBeep(true);
+}
+function playBeep(forceTest){
+  if (muted || volLevel <= 0) return;
+  try{
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const ctx = new AC();
+    const osc = ctx.createOscillator(), g = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.value = forceTest ? 740 : 880;
+    g.gain.value = (volLevel / 10) * 0.08;
+    osc.connect(g); g.connect(ctx.destination);
+    osc.start(); osc.stop(ctx.currentTime + 0.12);
+  }catch(e){}
+}
+function setPlat(p){
+  activePlat = p;
+  if (cachedData) renderView(cachedData);
+}
+function rowHtml(r){
+  const actTxt = r.is_live ? ("🔥 Live (" + r.live_count + ")") : ("▶ Start " + esc(r.start_time));
+  return '<div class="row">'
+    + '<div class="row-l">' + flagHtml(r)
+    + '<div class="c-info"><div class="c-name">' + esc(r.name) + '</div>'
+    + '<div class="c-svc">' + svcBadge(r.service) + '<span>' + esc(r.service) + '</span></div></div></div>'
+    + '<div class="mid-bar"><div class="mid-fill" style="width:' + r.bar_pct + '%"></div></div>'
+    + '<div class="row-r"><div class="start-t">' + actTxt + '</div>'
+    + '<button class="try-btn" data-svc="' + esc(r.service) + '" data-country="' + esc(r.country) + '">Try now &rarr;</button></div>'
+    + '</div>';
+}
+function renderView(data){
+  const plats = data.platforms || [];
+  document.getElementById("platPills").innerHTML =
+    '<button class="pill '+(activePlat==="ALL"?"active":"")+'" data-plat="ALL">⊞ All Platforms</button>'
+    + plats.map((p) => '<button class="pill '+(activePlat===p?"active":"")+'" data-plat="'+esc(p)+'">'+svcBadge(p)+' '+esc(p)+'</button>').join("");
+
+  const filterFn = (r) => activePlat === "ALL" || r.service === activePlat;
+  const liveRows = (data.live_list || []).filter(filterFn);
+  const todayRows = (data.today_list || []).filter(filterFn);
+
+  document.getElementById("liveCountries").textContent = (data.live_countries || 0) + (data.live_countries === 1 ? " country" : " countries");
+  document.getElementById("lastTime").textContent = data.last_otp_time || "—";
+  document.getElementById("todayCnt").textContent = (data.today_countries || 0) + (data.today_countries === 1 ? " country today" : " countries today");
+
+  const liveEl = document.getElementById("liveBox");
+  liveEl.innerHTML = liveRows.length
+    ? liveRows.map(rowHtml).join("")
+    : '<div class="empty-box">No country is giving OTPs right now.<br>The moment one starts, it shows up here.</div>';
+
+  const todayEl = document.getElementById("todayBox");
+  todayEl.innerHTML = todayRows.length
+    ? todayRows.map(rowHtml).join("")
+    : '<div class="empty-box">No OTP traffic recorded today yet.</div>';
+}
+async function tryNow(btnEl, svc, country){
+  btnEl.disabled = true; btnEl.textContent = "Sending...";
+  try{
+    if (!uid) {
+      showToast("Open inside Telegram bot to get numbers");
+      btnEl.disabled = false; btnEl.innerHTML = "Try now &rarr;";
+      return;
+    }
+    const res = await fetch("/api/traffic-try", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ uid, service: svc, country })
+    });
+    const out = await res.json().catch(() => ({ ok: false }));
+    if (out.ok) {
+      showToast("Sent " + svc + " to your chat!");
+      if (tg) setTimeout(() => { try { tg.close(); } catch(e){} }, 350);
+    } else {
+      showToast(out.error || "Check bot chat");
+      btnEl.disabled = false; btnEl.innerHTML = "Try now &rarr;";
+    }
+  }catch(e){
+    btnEl.disabled = false; btnEl.innerHTML = "Try now &rarr;";
+  }
+}
+async function loadTraffic(manual){
+  try{
+    const res = await fetch("/api/traffic");
+    const data = await res.json();
+    if (!data.ok) return;
+    cachedData = data;
+    if (data.latest_event) {
+      const ev = data.latest_event;
+      const age = (data.now || 0) - (ev.ts || 0);
+      if (lastEventId && ev.id !== lastEventId) {
+        playBeep(false);
+      }
+      lastEventId = ev.id;
+      document.getElementById("tickerTxt").textContent = age <= 900
+        ? (ev.flag + " " + ev.country_name + " • " + ev.service + " (" + ev.masked_num + ") • " + ev.time)
+        : "Waiting for the next OTP...";
+    }
+    renderView(data);
+    if (manual) showToast("Traffic refreshed");
+  }catch(e){}
+}
+document.addEventListener("click", function(ev){
+  const pBtn = ev.target.closest("[data-plat]");
+  if (pBtn) { setPlat(pBtn.getAttribute("data-plat") || "ALL"); return; }
+  const tBtn = ev.target.closest(".try-btn[data-svc]");
+  if (tBtn) { tryNow(tBtn, tBtn.getAttribute("data-svc") || "", tBtn.getAttribute("data-country") || ""); }
+});
+renderEq();
+loadTraffic(false);
+setInterval(() => loadTraffic(false), 10000);
+</script>
+</body>
+</html>`;
+}
+
 async function formatWalletMessage(db, uid, walletConfig) {
   const user = (await db.getUser(uid)) || {}, bal = Number(user.balance || 0), rate = Number(walletConfig.usd_to_bdt_rate || USD_TO_BDT);
   const wList = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => `${tgEmoji(d.emoji_id || CUSTOM_EMOJIS.set_wallet, "📱")} <b>${escapeHtml(m)}:</b> ${user.wallets?.[m] ? `<code>${escapeHtml(user.wallets[m])}</code> ✅` : "<i>Not Set</i> ⚠️"}`);
@@ -1821,6 +2253,16 @@ function profileViewKb(walletConfig = {}) {
   ]);
 }
 
+function fnvHash(str) {
+  let h = 2166136261;
+  const s = String(str || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
 async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, service, otpCode, smsBody = "") {
   const cleanNum = String(number || "").replace(/[^\d]/g, "");
   if (!cleanNum) return false;
@@ -1840,47 +2282,54 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
   }
 
   const buyerId = matched.user_id, displayNum = (matched.number || cleanNum).replace(/^\+/, "");
-  const lockKey = `otp_lock|${buyerId}|${displayNum}|${codeStr}|${String(smsBody || "").slice(0, 40)}`;
+  const dedupePart = codeStr !== "N/A" ? `code|${codeStr}` : `sms|${fnvHash(smsBody)}`;
+  const lockKey = `otp_lock|${buyerId}|${displayNum}|${dedupePart}`;
   const lockRes = await db.d1.prepare("INSERT OR IGNORE INTO seen_api_msgs (msg_key, ts) VALUES (?, ?)").bind(lockKey, now).run();
   if ((lockRes?.meta?.changes || 0) === 0) return false;
+
   const countryCode = matched.country && matched.country !== "unknown" ? matched.country : extractCountryCode(displayNum)[0];
   const svcName = matched.service && matched.service !== "Unknown" ? matched.service : service;
   const userData = await db.getUser(buyerId);
-  let dup = false;
   if (userData) {
     if (!userData.otps || Array.isArray(userData.otps)) userData.otps = {};
     const ex = userData.otps[displayNum];
-    dup = codeStr === "N/A" ? Boolean(ex && ex.code === "N/A" && ex.sms === smsBody) : Boolean(ex && ex.code === codeStr);
-    if (dup && ex?.sms === smsBody) return false;
-    if (!dup) {
-      userData.otps[displayNum] = { code: codeStr, sms: smsBody, time: now };
-      const rate = getRewardRate(walletConfig, svcName, countryCode, userData);
-      userData.balance = Number(((userData.balance || 0) + rate).toFixed(2));
-      const lb = await db.getLeaderboard(), ck = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
-      if (!lb.daily_stats[ck]) lb.daily_stats[ck] = {};
-      lb.daily_stats[ck][String(buyerId)] = (lb.daily_stats[ck][String(buyerId)] || 0) + 1;
-      const bgOps = [db.saveUser(buyerId, userData), db.saveLeaderboard(lb)];
-      if (userData.referred_by && String(userData.referred_by) !== String(buyerId)) {
-        const comm = Number((rate * (Number(walletConfig.referral_percent ?? 5) / 100)).toFixed(4));
-        const refU = await db.getUser(userData.referred_by);
-        if (refU && comm > 0) {
-          refU.balance = Number(((refU.balance || 0) + comm).toFixed(4));
-          refU.referral_earnings = Number(((refU.referral_earnings || 0) + comm).toFixed(4));
-          bgOps.push(db.saveUser(userData.referred_by, refU));
-        }
+    const prevCodes = Array.isArray(ex?.codes) ? [...ex.codes] : (ex?.code && ex.code !== "N/A" ? [ex.code] : []);
+    const prevSms = Array.isArray(ex?.sms_list) ? [...ex.sms_list] : (ex?.sms ? [ex.sms] : []);
+    if (codeStr !== "N/A" ? prevCodes.includes(codeStr) : prevSms.includes(smsBody)) return false;
+
+    if (codeStr !== "N/A") prevCodes.push(codeStr);
+    if (smsBody) prevSms.push(smsBody);
+    userData.otps[displayNum] = {
+      code: codeStr,
+      sms: smsBody,
+      time: now,
+      codes: prevCodes.slice(-30),
+      sms_list: prevSms.slice(-15),
+    };
+    const rate = getRewardRate(walletConfig, svcName, countryCode, userData);
+    userData.balance = Number(((userData.balance || 0) + rate).toFixed(2));
+    const lb = await db.getLeaderboard(), ck = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+    if (!lb.daily_stats[ck]) lb.daily_stats[ck] = {};
+    lb.daily_stats[ck][String(buyerId)] = (lb.daily_stats[ck][String(buyerId)] || 0) + 1;
+    const bgOps = [db.saveUser(buyerId, userData), db.saveLeaderboard(lb)];
+    if (userData.referred_by && String(userData.referred_by) !== String(buyerId)) {
+      const comm = Number((rate * (Number(walletConfig.referral_percent ?? 5) / 100)).toFixed(4));
+      const refU = await db.getUser(userData.referred_by);
+      if (refU && comm > 0) {
+        refU.balance = Number(((refU.balance || 0) + comm).toFixed(4));
+        refU.referral_earnings = Number(((refU.referral_earnings || 0) + comm).toFixed(4));
+        bgOps.push(db.saveUser(userData.referred_by, refU));
       }
-      await Promise.all(bgOps);
     }
+    await Promise.all(bgOps);
   }
   const rate = getRewardRate(walletConfig, svcName, countryCode, userData), [dial] = splitCountryProvider(countryCode);
-  const otpMsg = dup
-    ? `${getCountryFlagEmoji(dial)} <b>${getCountryDisplayName(countryCode)} - ${escapeHtml(svcName)}</b>\n📱 <code>${displayNum}</code>\n<i>⚠️ Duplicate OTP</i>`
-    : `${getCountryFlagEmoji(dial)} <b>${getCountryDisplayName(countryCode)} - ${escapeHtml(svcName)}</b>\n📱 <code>${displayNum}</code>\n${tgEmoji(CUSTOM_EMOJIS.money, "💰")} <b>Earned:</b> +৳${rate.toFixed(2)} BDT`;
+  const otpMsg = `${getCountryFlagEmoji(dial)} <b>${getCountryDisplayName(countryCode)} - ${escapeHtml(svcName)}</b>\n📱 <code>${displayNum}</code>\n${tgEmoji(CUSTOM_EMOJIS.money, "💰")} <b>Earned:</b> +৳${rate.toFixed(2)} BDT`;
   const btns = [];
   if (codeStr !== "N/A") btns.push(btn(codeStr, { copy_text: codeStr, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_copy }));
   if (smsBody) btns.push(btn("Full SMS", { copy_text: smsBody.slice(0, 256), icon_custom_emoji_id: CUSTOM_EMOJIS.clipboard }));
   await Promise.all([
-    db.addOtpEvent({ ts: now, country: countryCode, service: svcName, user_id: buyerId, inbox: 1, number: displayNum, code: codeStr, sms: smsBody, duplicate: dup }),
+    db.addOtpEvent({ ts: now, country: countryCode, service: svcName, user_id: buyerId, inbox: 1, number: displayNum, code: codeStr, sms: smsBody, duplicate: false }),
     tg.sendMessage(buyerId, otpMsg, { reply_markup: btns.length ? ikb([btns]) : null }).catch(() => {}),
   ]);
   return true;
@@ -1991,7 +2440,9 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
           dt = String(r.dt || r.time || r.date || "");
         }
         if (!num || !sms) continue;
-        parsed.push({ num, svc, sms, dt, clean: num.replace(/[^\d]/g, ""), key: `${api.id}|${num}|${dt}|${sms.slice(0, 60)}` });
+        const clean = num.replace(/[^\d]/g, "");
+        const extractedCode = extractOtpCode(sms, [clean]) || "N/A";
+        parsed.push({ num, svc, sms, dt, clean, extractedCode, key: `${api.id}|${clean}|${dt}|${extractedCode}|${fnvHash(sms)}` });
       }
       const seenSet = await db.getSeenApiKeysSet(parsed.map((p) => p.key));
       const unseen = parsed.filter((p) => !seenSet.has(p.key));
@@ -2002,14 +2453,23 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
       }
       let apiDelivered = 0;
       if (toDeliver.length) {
-        await Promise.all(toDeliver.map(async (p) => {
-          try {
-            if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, p.clean, normalizeServiceName(p.svc), extractOtpCode(p.sms, [p.clean]) || "N/A", p.sms)) {
-              total++;
-              apiDelivered++;
-            }
-            deliveredKeys.push(p.key);
-          } catch {}
+        // Group by last4 and process chronologically so multiple OTPs for the same number never race user/leaderboard writes
+        const groups = new Map();
+        for (const p of [...toDeliver].reverse()) {
+          const gKey = p.clean.slice(-4);
+          if (!groups.has(gKey)) groups.set(gKey, []);
+          groups.get(gKey).push(p);
+        }
+        await Promise.all([...groups.values()].map(async (grp) => {
+          for (const p of grp) {
+            try {
+              if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, p.clean, normalizeServiceName(p.svc), p.extractedCode, p.sms)) {
+                total++;
+                apiDelivered++;
+              }
+              deliveredKeys.push(p.key);
+            } catch {}
+          }
         }));
       }
       const allDoneKeys = [...nonMatchingKeys, ...deliveredKeys];
@@ -2152,7 +2612,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await db.saveUser(uid, u);
       await tg.sendMessage(chatId, `📱 ✏️ Enter how many numbers you want (<b>1 - ${limit}</b>):\n\nSend /cancel to abort.`);
     } else if (data === "refresh_traffic") {
-      await tg.safeEditMessage(chatId, msgId, await getTrafficStats(db, walletConfig), ikb([[btn("🔄 Refresh Traffic", { callback_data: "refresh_traffic" })], [btn("📱 Get Number", { callback_data: "get_number", style: "success" })]]));
+      const tStats = await getTrafficStats(db, walletConfig);
+      const r = await tg.safeEditMessage(chatId, msgId, tStats, trafficViewKb(globalThis._appOrigin));
+      if (!r?.ok && !(r?.description || "").toLowerCase().includes("not modified")) {
+        await tg.safeEditMessage(chatId, msgId, tStats, trafficViewKb(globalThis._appOrigin, true));
+      }
     } else if (data === "user_check_otp") {
       const cnt = await pollOtpInboxApis(db, tg, walletConfig, platforms, true);
       await tg.sendMessage(chatId, cnt > 0 ? `✅ Delivered <b>${cnt}</b> new OTP(s) to inbox!` : "⏳ No new OTP received yet. Please try again in a few seconds.");
@@ -2960,8 +3424,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await tg.sendMessage(chatId, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, { reply_markup: servicesKbAvailable(await db.getAllNumbersSummary(), walletConfig, platforms) });
     return new Response("OK");
   }
-  if (text.includes("𝐋𝐢𝐯𝐞 𝐓𝐫𝐚𝐟𝐟𝐢𝐜") || text.toUpperCase().includes("LIVE TRAFFIC")) {
-    await tg.sendMessage(chatId, await getTrafficStats(db, walletConfig), { reply_markup: ikb([[btn("🔄 Refresh Traffic", { callback_data: "refresh_traffic" })]]) });
+  if (text.includes("𝐋𝐢𝐯𝐞 𝐓𝐫𝐚𝐟𝐟𝐢𝐜") || text.toUpperCase().includes("LIVE TRAFFIC") || text.toLowerCase() === "/traffic") {
+    const tStats = await getTrafficStats(db, walletConfig);
+    let res = await tg.sendMessage(chatId, tStats, { reply_markup: trafficViewKb(globalThis._appOrigin) });
+    if (!res?.ok) res = await tg.sendMessage(chatId, tStats, { reply_markup: trafficViewKb(globalThis._appOrigin, true) });
+    if (!res?.ok) await tg.sendMessage(chatId, tStats);
     return new Response("OK");
   }
   if (text.includes("𝐖𝐚𝐥𝐥𝐞𝐭") || text.toUpperCase().includes("WALLET")) {
@@ -3489,6 +3956,53 @@ export default {
       return new Response(JSON.stringify({ ok: true, mode: "single-file-pages-d1" }), { headers: { "Content-Type": "application/json" } });
     }
 
+    if (path === "/traffic-app") {
+      return new Response(renderTrafficAppHtml(), { headers: { "Content-Type": "text/html; charset=utf-8" } });
+    }
+
+    if (path === "/api/traffic") {
+      if (!env.DB) return new Response(JSON.stringify({ ok: false, error: "Missing DB" }), { status: 500, headers: { "Content-Type": "application/json" } });
+      const db = new BotDB(env.DB);
+      await db.preloadCore();
+      const data = await getTrafficAppData(db, await db.getWalletConfig(), await db.getPlatforms());
+      return new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+    }
+
+    if (request.method === "POST" && path === "/api/traffic-try") {
+      if (!env.DB || !env.BOT_TOKEN) return new Response(JSON.stringify({ ok: false, error: "Missing config" }), { status: 500, headers: { "Content-Type": "application/json" } });
+      try {
+        const body = await request.json().catch(() => ({}));
+        const sUid = String(body.uid || "").trim();
+        const svc = normalizeServiceName(body.service || "Facebook");
+        const ccode = String(body.country || "").trim();
+        if (!sUid) return new Response(JSON.stringify({ ok: false, error: "Missing user ID" }), { status: 400, headers: { "Content-Type": "application/json" } });
+        const db = new BotDB(env.DB), tg = new TelegramAPI(env.BOT_TOKEN);
+        await db.preloadCore(sUid);
+        const walletConfig = await db.getWalletConfig(), platforms = await db.getPlatforms();
+        if (!(await ensureMembership(sUid, sUid, null, db, tg, env, walletConfig))) {
+          return new Response(JSON.stringify({ ok: true, joined_required: true }), { headers: { "Content-Type": "application/json" } });
+        }
+        const summary = await db.getAllNumbersSummary();
+        const svcMap = summary?.[svc] || {};
+        const [dial] = splitCountryProvider(ccode);
+        let targetCountry = Number(svcMap[ccode] || 0) > 0 ? ccode : "";
+        if (!targetCountry && dial) {
+          const match = Object.entries(svcMap).find(([k, cnt]) => cnt > 0 && splitCountryProvider(k)[0] === dial);
+          if (match) targetCountry = match[0];
+        }
+        if (targetCountry) {
+          await deliverNumbersToUser(db, tg, sUid, null, sUid, svc, targetCountry, walletConfig, platforms, ctx);
+        } else if (Object.keys(svcMap).some((k) => svcMap[k] > 0 && !isServiceCountryHidden(walletConfig, svc, k))) {
+          await tg.sendMessage(sUid, `⚠️ <b>${escapeHtml(svc)}</b> numbers for <b>${escapeHtml(getCountryDisplayName(ccode))}</b> are out of stock right now.\n\nSelect another available country:`, { reply_markup: countriesKb(svc, svcMap, walletConfig) });
+        } else {
+          await tg.sendMessage(sUid, `⚠️ <b>${escapeHtml(svc)}</b> is currently out of stock. Select an available service:`, { reply_markup: servicesKbAvailable(summary, walletConfig, platforms) });
+        }
+        return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+      } catch (e) {
+        return new Response(JSON.stringify({ ok: false, error: e?.message || "Failed" }), { status: 500, headers: { "Content-Type": "application/json" } });
+      }
+    }
+
     if (path === "/leaderboard-app") {
       return new Response(renderLeaderboardAppHtml(), { headers: { "Content-Type": "text/html; charset=utf-8" } });
     }
@@ -3544,7 +4058,7 @@ export default {
         const walletConfig = await db.getWalletConfig(), platforms = await db.getPlatforms();
         if (Array.isArray(body.items) && body.items.length) {
           let deliveredCount = 0;
-          await Promise.all(body.items.map(async (item) => {
+          for (const item of body.items) {
             const iNum = String(item.number || item.phone || item.num || item.did || "").trim();
             const iSms = String(item.sms || item.message || item.text || item.msg || item.body || "");
             const iSvc = normalizeServiceName(item.service || item.cli || item.app || item.sender || "Unknown");
@@ -3552,7 +4066,7 @@ export default {
             if (iNum && iSms && (await deliverVerifiedOtp(db, tg, walletConfig, platforms, iNum, iSvc, iCode, iSms))) {
               deliveredCount++;
             }
-          }));
+          }
           return new Response(JSON.stringify({ ok: true, delivered: deliveredCount, total: body.items.length }), { headers: { "Content-Type": "application/json" } });
         }
         const rawNum = String(body.number || body.phone || body.num || body.did || url.searchParams.get("number") || url.searchParams.get("phone") || url.searchParams.get("num") || "").trim();
