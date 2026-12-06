@@ -284,10 +284,12 @@ const DEFAULT_LEADERBOARD = {
   daily_stats: {}, history: {}, claims: {},
   settings: {
     enabled: true, cycle_type: "weekly", cycle_hours: 168,
-    reward_text: "🥇 #1: ৳500 BDT\n🥈 #2: ৳300 BDT\n🥉 #3: ৳200 BDT\n🏅 #4 - #5: ৳100 BDT",
+    bonus_pool: 500,
+    rank_percents: [40, 30, 20, 6, 4],
+    reward_text: "",
     rates: { diamond: 0.3, gold: 0.25, silver: 0.15, none: 0.1 },
     requirements: { diamond_min: 31, gold_min: 10, silver_min: 5, streak_days: 7 },
-    top_winners_count: 5, claim_duration_hours: 24,
+    top_display_count: 10, top_winners_count: 5, claim_duration_hours: 24,
   },
 };
 
@@ -994,23 +996,25 @@ class BotDB {
 }
 
 // ============ 5. KEYBOARDS ============
-function mainMenuKb(isAdmin = false) {
+function mainMenuKb(isAdmin = false, showClaimBonus = true) {
+  const row2 = [{ text: "💰 My Wallet", style: "primary" }];
+  if (showClaimBonus) row2.push({ text: "💎 Claim Bonus", style: "primary" });
   const rows = [
     [
       { text: "📞 Get Number", style: "primary" },
       { text: "📊 Live Traffic", style: "primary" },
     ],
+    row2,
     [
-      { text: "💰 My Wallet", style: "primary" },
       { text: "🏆 Leaderboard", style: "primary" },
+      { text: "👤 Profile Status", style: "primary" },
     ],
     [
-      { text: "👤 Profile Status", style: "primary" },
       { text: "💬 Support", style: "primary" },
     ],
   ];
   if (isAdmin) {
-    rows.push([{ text: "👑 Admin Panel", style: "primary" }]);
+    rows[3].push({ text: "👑 Admin Panel", style: "primary" });
   }
   return rkb(rows);
 }
@@ -1269,10 +1273,75 @@ function getCycleInfo(ts = null, st = {}) {
   return {
     cycle_key: `week_${dayKeys[0]}`,
     day_keys: dayKeys,
+    week_end_ts: weekEndUtcSec,
+    rem_sec: rem,
     days_left: Math.floor(rem / 86400),
     hours_left: Math.floor((rem % 86400) / 3600),
     mins_left: Math.floor((rem % 3600) / 60),
     label: "Weekly (7 Days • Sat–Fri)",
+  };
+}
+function getLeaderboardConfig(lb) {
+  const st = lb?.settings || {};
+  const bonusPool = Math.max(0, Number(st.bonus_pool ?? 500));
+  const rawPcts = Array.isArray(st.rank_percents) && st.rank_percents.length >= 5 ? st.rank_percents : [40, 30, 20, 6, 4];
+  const rankPercents = rawPcts.slice(0, 5).map((x) => Math.max(0, Number(x || 0)));
+  return {
+    enabled: st.enabled !== false,
+    bonus_pool: bonusPool,
+    rank_percents: rankPercents,
+    top_display_count: 10,
+    top_winners_count: 5,
+    reward_text: st.reward_text || "",
+    requirements: st.requirements || DEFAULT_LEADERBOARD.settings.requirements,
+  };
+}
+async function getLeaderboardAppData(db, uid) {
+  const lb = await db.getLeaderboard();
+  const cfg = getLeaderboardConfig(lb);
+  const now = nowTs();
+  const ci = getCycleInfo(now, lb.settings || {});
+  const aggStats = {};
+  for (const dk of ci.day_keys || []) {
+    const ds = lb.daily_stats?.[dk] || {};
+    for (const [uId, c] of Object.entries(ds)) aggStats[uId] = (aggStats[uId] || 0) + Number(c || 0);
+  }
+  const sorted = Object.entries(aggStats).filter(([, c]) => c > 0).sort((a, b) => b[1] - a[1]);
+  const topSlice = sorted.slice(0, cfg.top_display_count);
+  const topUsers = await Promise.all(topSlice.map(([uId]) => db.getUser(uId)));
+  const top10 = topSlice.map(([uId, cnt], i) => {
+    const u = topUsers[i];
+    const pct = i < 5 ? Number(cfg.rank_percents[i] || 0) : 0;
+    const bonus = Number(((cfg.bonus_pool * pct) / 100).toFixed(2));
+    return {
+      rank: i + 1,
+      uid: String(uId),
+      name: u?.name || `User_${String(uId).slice(-4)}`,
+      otps: cnt,
+      pct,
+      bonus,
+      balance: Number(u?.balance || 0),
+      tier: calculateUserLevel(lb, uId, ci.cycle_key),
+    };
+  });
+  const meUser = uid ? await db.getUser(uid) : null;
+  const myRankIdx = uid ? sorted.findIndex(([uId]) => String(uId) === String(uid)) : -1;
+  return {
+    ok: true,
+    enabled: cfg.enabled,
+    bonus_pool: cfg.bonus_pool,
+    rank_percents: cfg.rank_percents,
+    cycle: ci,
+    requirements: cfg.requirements,
+    top10,
+    me: uid ? {
+      uid: String(uid),
+      name: meUser?.name || "User",
+      balance: Number(meUser?.balance || 0),
+      otps: aggStats[String(uid)] || 0,
+      rank: myRankIdx >= 0 ? myRankIdx + 1 : null,
+      tier: calculateUserLevel(lb, uid, ci.cycle_key),
+    } : null,
   };
 }
 function calculateUserLevel(lb, uid, dateStr) {
@@ -1286,43 +1355,260 @@ function calculateUserLevel(lb, uid, dateStr) {
   return "none";
 }
 async function formatLeaderboardMessage(db, uid) {
-  const lb = await db.getLeaderboard(), st = lb.settings || {};
-  const now = nowTs();
-  if (st.enabled === false) return ["<blockquote>🏆 <b>TOP OTP LEADERBOARD</b>\n\n⚠️ <i>Paused by Admin.</i></blockquote>", []];
-  const ci = getCycleInfo(now, st);
-  const aggStats = {};
-  if (Array.isArray(ci.day_keys)) {
-    for (const dk of ci.day_keys) {
-      const ds = lb.daily_stats?.[dk] || {};
-      for (const [uId, c] of Object.entries(ds)) aggStats[uId] = (aggStats[uId] || 0) + Number(c || 0);
-    }
-  } else {
-    Object.assign(aggStats, lb.daily_stats?.[ci.cycle_key] || {});
-  }
-  const sorted = Object.entries(aggStats).filter(([, c]) => c > 0).sort((a, b) => b[1] - a[1]);
-  const topN = Number(st.top_winners_count || 5);
+  const data = await getLeaderboardAppData(db, uid);
+  if (!data.enabled) return ["<blockquote>🏆 <b>TOP OTP LEADERBOARD</b>\n\n⚠️ <i>Paused by Admin.</i></blockquote>", []];
+  const ci = data.cycle;
   const resetStr = ci.days_left > 0 ? `${ci.days_left}d ${String(ci.hours_left).padStart(2, "0")}h ${String(ci.mins_left).padStart(2, "0")}m` : `${String(ci.hours_left).padStart(2, "0")}h ${String(ci.mins_left).padStart(2, "0")}m`;
-  const rewardText = st.reward_text || DEFAULT_LEADERBOARD.settings.reward_text;
-  const rankIcons = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"];
-
+  const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
+  const rewardLines = data.rank_percents.map((pct, i) => {
+    const amt = ((data.bonus_pool * pct) / 100).toFixed(2);
+    return `${medals[i]} <b>#${i + 1}:</b> ৳${amt} (${pct}%)`;
+  }).join("\n");
   const lines = [
-    `<blockquote>🎁 <b>WEEKLY LEADERBOARD REWARD</b>\n${escapeHtml(rewardText)}</blockquote>\n`,
-    `<blockquote>🏆 <b>TOP ${topN} OTP LEADERBOARD</b>\n⏳ <b>New Week In:</b> <code>${resetStr}</code> • <i>${ci.label}</i></blockquote>\n`,
+    `<blockquote>🎁 <b>WEEKLY BONUS POOL: ৳${data.bonus_pool.toFixed(2)} BDT</b>\n${rewardLines}</blockquote>\n`,
+    `<blockquote>🏆 <b>TOP 10 OTP LEADERBOARD</b>\n⏳ <b>New Week In:</b> <code>${resetStr}</code> • <i>${ci.label}</i></blockquote>\n`,
   ];
-  for (let i = 0; i < Math.min(topN, sorted.length); i++) {
-    const [uId, cnt] = sorted[i], u = await db.getUser(uId);
-    const badge = rankIcons[i] || `#${i + 1}`;
-    lines.push(`${badge} <b>#${i + 1} ${escapeHtml(u?.name || `User_${uId.slice(-4)}`)}</b> — <b>${cnt} OTPs</b>`);
+  for (const row of data.top10) {
+    const bTag = row.bonus > 0 ? ` • 🎁 ৳${row.bonus.toFixed(2)}` : "";
+    lines.push(`${medals[row.rank - 1] || `#${row.rank}`} <b>#${row.rank} ${escapeHtml(row.name)}</b> — <b>${row.otps} OTPs</b>${bTag}`);
   }
-  if (!sorted.length) lines.push("<i>No OTP activity in this week yet.</i>");
-  const myOtps = aggStats[String(uid)] || 0;
-  const myRank = sorted.findIndex(([uId]) => String(uId) === String(uid));
-  const rankStr = myRank >= 0 ? `#${myRank + 1}` : "Unranked";
-  lines.push(`\n<blockquote>👤 <b>YOUR STATS (${rankStr}):</b> <b>${myOtps} OTPs</b>\n<i>Top 5 are selected automatically every Saturday. Rewards are provided by Admin.</i></blockquote>`);
+  if (!data.top10.length) lines.push("<i>No OTP activity in this week yet.</i>");
+  const myOtps = data.me?.otps || 0;
+  const rankStr = data.me?.rank ? `#${data.me.rank}` : "Unranked";
+  lines.push(`\n<blockquote>👤 <b>YOUR STATS (${rankStr}):</b> <b>${myOtps} OTPs</b>\n<i>Tap "Open Leaderboard App" below for the live dashboard!</i></blockquote>`);
   return [premiumizeText(lines.join("\n")), []];
 }
-function leaderboardViewKb() {
-  return ikb([[btn("🔄 Refresh", { callback_data: "refresh_leaderboard", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh, style: "primary" })]]);
+function leaderboardViewKb(appOrigin = "") {
+  const origin = appOrigin || globalThis._appOrigin || "https://number-bot-10.pages.dev";
+  return ikb([
+    [btn("🏆 Open Leaderboard App", { web_app: { url: `${origin}/leaderboard-app` }, style: "success" })],
+    [btn("🔄 Refresh", { callback_data: "refresh_leaderboard", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh, style: "primary" })],
+  ]);
+}
+function renderLeaderboardAppHtml() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Weekly Leaderboard</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:radial-gradient(circle at top,#172554 0%,#0b1120 45%,#050814 100%);color:#f1f5f9;min-height:100vh;padding:12px 12px 92px}
+  .wrap{max-width:480px;margin:0 auto}
+  .hdr{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+  .hdr-l{display:flex;align-items:center;gap:10px}
+  .logo-box{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,#f59e0b,#d97706);display:flex;align-items:center;justify-content:center;font-size:22px;box-shadow:0 4px 16px rgba(245,158,11,.35)}
+  .title-row{display:flex;align-items:center;gap:7px}
+  .title{font-size:17px;font-weight:700;color:#fff}
+  .live-pill{background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.45);color:#f87171;font-size:10px;font-weight:700;padding:2px 7px;border-radius:99px;letter-spacing:.4px}
+  .sub{font-size:11px;color:#94a3b8;margin-top:2px}
+  .ref-btn{width:38px;height:38px;border-radius:11px;background:rgba(30,41,59,.85);border:1px solid rgba(148,163,184,.2);color:#38bdf8;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center}
+  .me-card{background:linear-gradient(135deg,rgba(30,58,138,.45),rgba(15,23,42,.85));border:1px solid rgba(59,130,246,.35);border-radius:16px;padding:11px 13px;display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+  .me-l{display:flex;align-items:center;gap:10px;min-width:0}
+  .av{width:38px;height:38px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;color:#fff;flex-shrink:0;background:linear-gradient(135deg,#3b82f6,#1d4ed8)}
+  .me-name{font-size:14px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .me-sub{font-size:11px;color:#93c5fd;margin-top:2px}
+  .bal-pill{background:rgba(16,185,129,.14);border:1px solid rgba(16,185,129,.4);color:#34d399;font-weight:700;font-size:13px;padding:6px 11px;border-radius:99px;flex-shrink:0}
+  .tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:rgba(15,23,42,.8);border:1px solid rgba(148,163,184,.15);padding:4px;border-radius:14px;margin-bottom:12px}
+  .tab{padding:8px;border-radius:10px;border:0;background:transparent;color:#94a3b8;font-size:12.5px;font-weight:600;cursor:pointer}
+  .tab.active{background:linear-gradient(135deg,#2563eb,#1d4ed8);color:#fff;box-shadow:0 2px 10px rgba(37,99,235,.4)}
+  .pool-bar{background:rgba(30,41,59,.75);border:1px solid rgba(245,158,11,.28);border-radius:14px;padding:9px 12px;display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+  .pool-txt{font-size:12.5px;font-weight:700;color:#fbbf24}
+  .cd-wrap{display:flex;gap:4px}
+  .cd-box{background:rgba(15,23,42,.9);border:1px solid rgba(148,163,184,.2);border-radius:7px;padding:3px 6px;font-size:11px;font-weight:700;color:#e2e8f0}
+  .podium{display:grid;grid-template-columns:1fr 1.12fr 1fr;gap:8px;align-items:end;margin-bottom:14px}
+  .pod{background:rgba(15,23,42,.82);border:1px solid rgba(148,163,184,.18);border-radius:16px;padding:12px 7px;text-align:center;position:relative}
+  .pod.p1{background:linear-gradient(180deg,rgba(245,158,11,.18),rgba(15,23,42,.92));border-color:rgba(245,158,11,.55);padding-top:16px;padding-bottom:14px;box-shadow:0 8px 26px rgba(245,158,11,.15)}
+  .pod-crown{font-size:20px;line-height:1;margin-bottom:4px}
+  .pod .av{width:46px;height:46px;margin:0 auto 7px;font-size:17px;border:2px solid rgba(255,255,255,.2)}
+  .pod.p1 .av{width:54px;height:54px;border-color:#fbbf24;box-shadow:0 0 18px rgba(251,191,36,.35);background:linear-gradient(135deg,#0f172a,#334155)}
+  .pod.p2 .av{background:linear-gradient(135deg,#4f46e5,#2563eb);border-color:#94a3b8}
+  .pod.p3 .av{background:linear-gradient(135deg,#ea580c,#b45309);border-color:#fb923c}
+  .rk-badge{display:inline-block;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:800;margin-bottom:5px}
+  .p1 .rk-badge{background:#fbbf24;color:#0f172a}
+  .p2 .rk-badge{background:#cbd5e1;color:#0f172a}
+  .p3 .rk-badge{background:#fb923c;color:#0f172a}
+  .pod-name{font-size:12.5px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:4px}
+  .pod-otp{font-size:11.5px;font-weight:700;color:#38bdf8;margin-bottom:2px}
+  .pod-bonus{font-size:11.5px;font-weight:700;color:#34d399;margin-bottom:2px}
+  .pod-bal{font-size:11px;color:#fbbf24;font-weight:600}
+  .list{display:flex;flex-direction:column;gap:8px}
+  .item{background:rgba(15,23,42,.8);border:1px solid rgba(148,163,184,.14);border-radius:14px;padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .item-l{display:flex;align-items:center;gap:10px;min-width:0}
+  .rk-pill{width:34px;height:28px;border-radius:8px;background:rgba(30,41,59,.95);border:1px solid rgba(148,163,184,.18);display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:#cbd5e1;flex-shrink:0}
+  .item-info{min-width:0}
+  .item-name{font-size:13.5px;font-weight:700;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .item-tier{font-size:11px;color:#94a3b8;margin-top:2px}
+  .item-r{text-align:right;flex-shrink:0}
+  .item-otp{font-size:13px;font-weight:700;color:#38bdf8}
+  .item-sub{font-size:11px;margin-top:2px;color:#fbbf24;font-weight:600}
+  .item-sub .b-amt{color:#34d399}
+  .rules-card{background:rgba(15,23,42,.85);border:1px solid rgba(148,163,184,.18);border-radius:16px;padding:14px;margin-bottom:12px}
+  .rules-card h3{font-size:14px;color:#fbbf24;margin-bottom:10px}
+  .rule-row{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(148,163,184,.1);font-size:13px}
+  .rule-row:last-child{border-bottom:0}
+  .sticky-me{position:fixed;left:0;right:0;bottom:0;background:rgba(9,14,29,.96);backdrop-filter:blur(10px);border-top:1px solid rgba(59,130,246,.3);padding:10px 14px;z-index:20}
+  .sticky-in{max-width:480px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .sticky-l{display:flex;align-items:center;gap:10px;min-width:0}
+  .my-rk{text-align:center;min-width:34px}
+  .my-rk b{display:block;font-size:15px;color:#fff}
+  .my-rk span{font-size:9px;color:#94a3b8;letter-spacing:.5px}
+  .sticky-r{display:flex;align-items:center;gap:10px;flex-shrink:0}
+  .my-otp{text-align:right}
+  .my-otp b{display:block;font-size:15px;color:#fff}
+  .my-otp span{font-size:9px;color:#94a3b8}
+  .gift-sq{width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,#f59e0b,#ea580c);display:flex;align-items:center;justify-content:center;font-size:19px}
+  .empty{text-align:center;padding:32px 12px;color:#94a3b8;font-size:13px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <div class="hdr-l">
+      <div class="logo-box">🏆</div>
+      <div>
+        <div class="title-row"><span class="title">Weekly Leaderboard</span><span class="live-pill">• LIVE</span></div>
+        <div class="sub">7-Day Cycle • Resets Sat 00:00 BD Time</div>
+      </div>
+    </div>
+    <button class="ref-btn" onclick="loadBoard()">🔄</button>
+  </div>
+  <div class="me-card">
+    <div class="me-l">
+      <div class="av" id="meAv">U</div>
+      <div style="min-width:0">
+        <div class="me-name" id="meName">Loading...</div>
+        <div class="me-sub" id="meSub">Tier: Regular</div>
+      </div>
+    </div>
+    <div class="bal-pill" id="meBal">৳0.00</div>
+  </div>
+  <div class="tabs">
+    <button class="tab active" id="tabBoard" onclick="switchTab('board')">🏆 Top 10 Board</button>
+    <button class="tab" id="tabRules" onclick="switchTab('rules')">📜 Rules &amp; Split</button>
+  </div>
+  <div class="pool-bar">
+    <div class="pool-txt">🏆 BONUS POOL: <span id="poolVal">৳0.00</span></div>
+    <div class="cd-wrap" id="cdBoxes"><span class="cd-box">0d</span><span class="cd-box">00h</span><span class="cd-box">00m</span><span class="cd-box">00s</span></div>
+  </div>
+  <div id="viewBoard">
+    <div class="podium" id="podium"></div>
+    <div class="list" id="rankList"></div>
+  </div>
+  <div id="viewRules" style="display:none"></div>
+</div>
+<div class="sticky-me">
+  <div class="sticky-in">
+    <div class="sticky-l">
+      <div class="my-rk"><b id="stRank">—</b><span>RANK</span></div>
+      <div class="av" id="stAv">U</div>
+      <div style="min-width:0">
+        <div class="me-name" id="stName">User</div>
+        <div class="me-sub" id="stHint">Get OTPs to climb the board</div>
+      </div>
+    </div>
+    <div class="sticky-r">
+      <div class="my-otp"><b id="stOtp">0</b><span>OTP</span></div>
+      <div class="gift-sq" onclick="switchTab('rules')">🎁</div>
+    </div>
+  </div>
+</div>
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+const urlParams = new URLSearchParams(location.search);
+const uid = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) || urlParams.get("uid") || "";
+let weekEndTs = 0, cdTimer = null, currentTab = "board";
+const tierLabels = { diamond: "💎 Diamond", gold: "🥇 Gold", silver: "🥈 Silver", none: "🎖 Regular" };
+const avColors = ["#2563eb","#7c3aed","#db2777","#059669","#d97706","#0891b2","#4f46e5"];
+function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+function ini(n){return (String(n||"U").trim()[0]||"U").toUpperCase();}
+function col(n){let h=0;for(let i=0;i<String(n).length;i++)h=(h*31+String(n).charCodeAt(i))%avColors.length;return avColors[h];}
+function switchTab(t){
+  currentTab = t;
+  document.getElementById("tabBoard").classList.toggle("active", t==="board");
+  document.getElementById("tabRules").classList.toggle("active", t==="rules");
+  document.getElementById("viewBoard").style.display = t==="board" ? "" : "none";
+  document.getElementById("viewRules").style.display = t==="rules" ? "" : "none";
+}
+function tickCd(){
+  if (!weekEndTs) return;
+  const rem = Math.max(0, weekEndTs - Math.floor(Date.now()/1000));
+  const d = Math.floor(rem/86400), h = Math.floor((rem%86400)/3600), m = Math.floor((rem%3600)/60), s = rem%60;
+  document.getElementById("cdBoxes").innerHTML =
+    '<span class="cd-box">'+d+'d</span><span class="cd-box">'+String(h).padStart(2,"0")+'h</span><span class="cd-box">'+String(m).padStart(2,"0")+'m</span><span class="cd-box">'+String(s).padStart(2,"0")+'s</span>';
+}
+async function loadBoard(){
+  try{
+    const res = await fetch("/api/leaderboard?uid=" + encodeURIComponent(uid));
+    const data = await res.json();
+    if (!data.ok) return;
+    document.getElementById("poolVal").textContent = "৳" + Number(data.bonus_pool||0).toFixed(2);
+    weekEndTs = data.cycle ? data.cycle.week_end_ts : 0;
+    tickCd();
+    if (!cdTimer) cdTimer = setInterval(tickCd, 1000);
+    if (data.me){
+      document.getElementById("meAv").textContent = ini(data.me.name);
+      document.getElementById("meName").textContent = data.me.name;
+      document.getElementById("meSub").textContent = "Tier: " + (tierLabels[data.me.tier]||"Regular").replace(/^[^ ]+ /,"") + " • ID: " + data.me.uid;
+      document.getElementById("meBal").textContent = "৳" + Number(data.me.balance||0).toFixed(2);
+      document.getElementById("stAv").textContent = ini(data.me.name);
+      document.getElementById("stName").textContent = data.me.name;
+      document.getElementById("stRank").textContent = data.me.rank ? ("#"+data.me.rank) : "—";
+      document.getElementById("stOtp").textContent = data.me.otps || 0;
+      document.getElementById("stHint").textContent = data.me.rank ? ("Currently ranked #"+data.me.rank+" this week") : "Get 1 OTP to join the board";
+    }
+    const top10 = data.top10 || [];
+    const podEl = document.getElementById("podium");
+    const listEl = document.getElementById("rankList");
+    if (!top10.length){
+      podEl.innerHTML = "";
+      listEl.innerHTML = '<div class="empty">No OTP activity in this week yet.</div>';
+    } else {
+      const order = [top10[1]||null, top10[0]||null, top10[2]||null];
+      const cls = ["p2","p1","p3"];
+      const crowns = ["🥈","👑","🥉"];
+      podEl.innerHTML = order.map((u, idx) => {
+        if (!u) return '<div class="pod '+cls[idx]+'" style="opacity:.35"><div class="pod-crown">'+crowns[idx]+'</div><div class="av">—</div><div class="rk-badge">#'+(idx===1?1:(idx===0?2:3))+'</div><div class="pod-name">Empty</div><div class="pod-otp">⚡ 0 OTP</div></div>';
+        return '<div class="pod '+cls[idx]+'">'
+          +'<div class="pod-crown">'+crowns[idx]+'</div>'
+          +'<div class="av">'+esc(ini(u.name))+'</div>'
+          +'<div class="rk-badge">#'+u.rank+'</div>'
+          +'<div class="pod-name">'+esc(u.name)+'</div>'
+          +'<div class="pod-otp">⚡ '+u.otps+' OTP</div>'
+          +(u.bonus>0 ? '<div class="pod-bonus">🎁 ৳'+u.bonus.toFixed(2)+'</div>' : '')
+          +'<div class="pod-bal">💰 ৳'+u.balance.toFixed(2)+'</div>'
+          +'</div>';
+      }).join("");
+      const rest = top10.slice(3);
+      listEl.innerHTML = rest.map((u) => {
+        const bonusTxt = u.bonus > 0 ? '<span class="b-amt">🎁 ৳'+u.bonus.toFixed(2)+'</span> • ' : '';
+        return '<div class="item">'
+          +'<div class="item-l"><div class="rk-pill">#'+u.rank+'</div><div class="av" style="background:'+col(u.name)+'">'+esc(ini(u.name))+'</div>'
+          +'<div class="item-info"><div class="item-name">'+esc(u.name)+'</div><div class="item-tier">'+(tierLabels[u.tier]||"Regular")+'</div></div></div>'
+          +'<div class="item-r"><div class="item-otp">'+u.otps+' OTP</div><div class="item-sub">'+bonusTxt+'💰 ৳'+u.balance.toFixed(2)+'</div></div>'
+          +'</div>';
+      }).join("");
+    }
+    const pcts = data.rank_percents || [40,30,20,6,4];
+    const reqs = data.requirements || {};
+    document.getElementById("viewRules").innerHTML =
+      '<div class="rules-card"><h3>🏆 Top 5 Bonus Distribution (Pool: ৳'+Number(data.bonus_pool||0).toFixed(2)+')</h3>'
+      + pcts.map((p, i) => '<div class="rule-row"><span>Rank #'+(i+1)+' ('+p+'%)</span><b style="color:#34d399">৳'+((Number(data.bonus_pool||0)*p)/100).toFixed(2)+' BDT</b></div>').join("")
+      + '<div class="rule-row"><span>Ranks #6 - #10</span><span style="color:#94a3b8">Displayed on Board</span></div></div>'
+      + '<div class="rules-card"><h3>🎖 Tier Requirements (7-Day Streak)</h3>'
+      + '<div class="rule-row"><span>💎 Diamond</span><b>'+(reqs.diamond_min||31)+'+ OTPs/day</b></div>'
+      + '<div class="rule-row"><span>🥇 Gold</span><b>'+(reqs.gold_min||10)+'+ OTPs/day</b></div>'
+      + '<div class="rule-row"><span>🥈 Silver</span><b>'+(reqs.silver_min||5)+'+ OTPs/day</b></div>'
+      + '<div class="rule-row"><span>⏰ Cycle</span><b>Every Saturday 00:00 BD</b></div></div>';
+  }catch(e){}
+}
+loadBoard();
+</script>
+</body>
+</html>`;
 }
 
 async function getTrafficStats(db, walletConfig) {
@@ -1388,6 +1674,70 @@ async function formatProfileStatusMessage(db, uid, walletConfig, platforms) {
     `<b>💳 Saved Wallets:</b>\n${wList.length ? wList.join("\n") : "  <i>None configured</i>"}`
   );
 }
+const DEFAULT_BONUS_TIERS = [
+  { required_otps: 200, reward_bdt: 10 },
+  { required_otps: 400, reward_bdt: 20 },
+  { required_otps: 1000, reward_bdt: 80 },
+];
+function getClaimBonusConfig(walletConfig) {
+  const cfg = walletConfig?.claim_bonus || {};
+  const rawTiers = Array.isArray(cfg.tiers) && cfg.tiers.length === 3 ? cfg.tiers : DEFAULT_BONUS_TIERS;
+  const tiers = rawTiers.map((t, i) => ({
+    required_otps: Math.max(1, Math.floor(Number(t?.required_otps || DEFAULT_BONUS_TIERS[i].required_otps))),
+    reward_bdt: Math.max(0, Number(t?.reward_bdt ?? DEFAULT_BONUS_TIERS[i].reward_bdt)),
+  }));
+  return { enabled: cfg.enabled !== false, tiers };
+}
+function getUserBonusTier(user) {
+  if (user?.bonus_tier !== undefined && user?.bonus_tier !== null) return Math.max(0, Math.floor(Number(user.bonus_tier)));
+  return Number(user?.bonus_claimed_otps || 0) > 0 ? 1 : 0;
+}
+function canShowClaimBonus(user, walletConfig) {
+  const cfg = getClaimBonusConfig(walletConfig);
+  return cfg.enabled && getUserBonusTier(user) < cfg.tiers.length;
+}
+async function formatClaimBonusMessage(db, uid, walletConfig) {
+  const cfg = getClaimBonusConfig(walletConfig);
+  if (!cfg.enabled) {
+    return "💎 <b>Claim Bonus</b>\n\n🔴 <i>Claim Bonus is currently disabled by Admin.</i>";
+  }
+  const [user, stats] = await Promise.all([db.getUser(uid), db.getUserProfileStats(uid)]);
+  const tierIdx = getUserBonusTier(user);
+  if (tierIdx >= cfg.tiers.length) {
+    return "🏆 <b>All Bonus Milestones Completed!</b>\n\nআপনি ৩টি টার্গেটই সম্পন্ন করে সবগুলো বোনাস ক্লেইম করেছেন।";
+  }
+  const cur = cfg.tiers[tierIdx];
+  const totalOtps = Math.max(0, Number(stats?.totalOtps || 0));
+  const pct = Math.min(100, Math.floor((totalOtps / cur.required_otps) * 100));
+  const filled = Math.floor(pct / 10);
+  const bar = "🟩".repeat(filled) + "⬜".repeat(10 - filled);
+  const rem = Math.max(0, cur.required_otps - totalOtps);
+  const tierLines = cfg.tiers.map((t, i) => {
+    const icon = i < tierIdx ? "✅" : (i === tierIdx ? "🎯" : "🔒");
+    return `${icon} <b>Target ${i + 1}:</b> ${t.required_otps} OTPs → <b>৳${t.reward_bdt.toFixed(2)}</b>`;
+  }).join("\n");
+  const footer = totalOtps >= cur.required_otps
+    ? "✅ <i>Target completed! Press Confirm below to claim.</i>"
+    : `<i>Receive <b>${rem}</b> more OTP, then press Confirm.</i>`;
+  return (
+    `<blockquote>💎 <b>Claim Bonus — Target ${tierIdx + 1}/3</b></blockquote>\n` +
+    `────────────────────\n\n` +
+    `🔑 <b>OTP Received:</b> <b>${totalOtps}</b>\n` +
+    `🎯 <b>Required:</b> <b>${cur.required_otps}</b>\n` +
+    `💰 <b>Reward:</b> <b>৳${cur.reward_bdt.toFixed(2)} BDT</b>\n\n` +
+    `${bar} <b>${pct}%</b>\n\n` +
+    `${footer}\n\n` +
+    `<b>📋 Bonus Targets:</b>\n${tierLines}`
+  );
+}
+function claimBonusKb(user, walletConfig = {}) {
+  if (!canShowClaimBonus(user, walletConfig)) return null;
+  return ikb([
+    [btn("✅ Confirm", { callback_data: "claim_bonus_confirm", style: "success" })],
+    [btn("🔄 Refresh", { callback_data: "refresh_claim_bonus", style: "primary" })],
+  ]);
+}
+
 function profileViewKb(walletConfig = {}) {
   const pct = Number(walletConfig?.referral_percent ?? 5);
   return ikb([
@@ -1595,7 +1945,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       const un = await getUnjoinedChannels(uid, db, tg, env, walletConfig, true);
       if (un.length) { await ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig); return new Response("OK"); }
       await tg.deleteMessage(chatId, msgId).catch(() => {});
-      await tg.sendMessage(chatId, "✅ <b>Verified!</b> Welcome to the bot.", { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig)) });
+      const jUser = await db.getUser(uid);
+      await tg.sendMessage(chatId, "✅ <b>Verified!</b> Welcome to the bot.", { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), canShowClaimBonus(jUser, walletConfig)) });
       return new Response("OK");
     }
     if (!(await ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig))) return new Response("OK");
@@ -1745,6 +2096,40 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const u = await db.getUser(uid); if (u) { u.balance = Number(((u.balance || 0) + Number(cl.amount || 0)).toFixed(2)); await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `🎉 Claimed <b>৳${Number(cl.amount).toFixed(2)} BDT</b>!`);
       } else await tg.sendMessage(chatId, "⚠️ Claim unavailable or expired.");
+    } else if (data === "refresh_claim_bonus") {
+      const u = await db.getUser(uid);
+      await tg.safeEditMessage(chatId, msgId, await formatClaimBonusMessage(db, uid, walletConfig), claimBonusKb(u, walletConfig));
+    } else if (data === "claim_bonus_confirm") {
+      const cfg = getClaimBonusConfig(walletConfig);
+      if (!cfg.enabled) {
+        await tg.sendMessage(chatId, "🔴 Claim Bonus is currently disabled.");
+        return new Response("OK");
+      }
+      const [u, stats] = await Promise.all([db.getUser(uid), db.getUserProfileStats(uid)]);
+      if (!u) return new Response("OK");
+      const tierIdx = getUserBonusTier(u);
+      if (tierIdx >= cfg.tiers.length) {
+        await tg.safeEditMessage(chatId, msgId, "🏆 <b>All Bonus Milestones Completed!</b>\n\nআপনি ৩টি টার্গেটই সম্পন্ন করে সবগুলো বোনাস ক্লেইম করেছেন।");
+        await tg.sendMessage(chatId, "💎 Bonus feature completed for your account!", { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), false) });
+        return new Response("OK");
+      }
+      const cur = cfg.tiers[tierIdx];
+      const totalOtps = Math.max(0, Number(stats?.totalOtps || 0));
+      if (totalOtps < cur.required_otps) {
+        await tg.sendMessage(chatId, `⏳ You need <b>${cur.required_otps - totalOtps}</b> more OTP(s) to claim Target ${tierIdx + 1} (<b>৳${cur.reward_bdt.toFixed(2)} BDT</b>)!`);
+        return new Response("OK");
+      }
+      u.bonus_tier = tierIdx + 1;
+      u.bonus_claimed_otps = cur.required_otps;
+      u.balance = Number(((u.balance || 0) + cur.reward_bdt).toFixed(4));
+      u.bonus_total_earned = Number(((u.bonus_total_earned || 0) + cur.reward_bdt).toFixed(2));
+      await db.saveUser(uid, u);
+      if (u.bonus_tier >= cfg.tiers.length) {
+        await tg.safeEditMessage(chatId, msgId, `🎉 <b>Final Bonus Claimed (Target 3/3)!</b>\n\n💰 <b>Added:</b> +৳${cur.reward_bdt.toFixed(2)} BDT\n💵 <b>New Balance:</b> <b>৳${u.balance.toFixed(2)} BDT</b>\n\n🏆 <i>All 3 targets completed!</i>`);
+        await tg.sendMessage(chatId, "🏆 অভিনন্দন! আপনি ৩টি টার্গেটই কমপ্লিট করেছেন!", { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), false) });
+      } else {
+        await tg.safeEditMessage(chatId, msgId, `🎉 <b>Bonus Claimed (Target ${tierIdx + 1}/3)!</b>\n\n💰 <b>Added:</b> +৳${cur.reward_bdt.toFixed(2)} BDT\n💵 <b>New Balance:</b> <b>৳${u.balance.toFixed(2)} BDT</b>`, ikb([[btn(`🎯 Next Target (${u.bonus_tier + 1}/3)`, { callback_data: "refresh_claim_bonus", style: "success" })]]));
+      }
     } else if (data === "start_live_support") {
       const u = await db.getUser(uid); if (u) { u.pending_action = { action: "live_support" }; await db.saveUser(uid, u); }
       await tg.sendMessage(chatId, "💬 Send your message for Admin Support (or /cancel):");
@@ -1974,10 +2359,31 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const kb = ikb([
           [btn("🌐 All Users Service Rates", { callback_data: "adm_rate_settings", style: "success" })],
           [btn("👤 Specific User Rewards (VIP List)", { callback_data: "adm_vip_users_menu", style: "primary" })],
+          [btn("💎 Claim Bonus Settings", { callback_data: "adm_bonus_menu", style: "primary" })],
           [btn(`👥 Referral Commission: ${refPct}%`, { callback_data: "adm_set_ref_pct", style: "primary" })],
           [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, "🎁 <b>Reward Management</b>\n\nSet global service rewards, VIP user rewards, or referral commission %:", kb);
+        await tg.safeEditMessage(chatId, msgId, "🎁 <b>Reward Management</b>\n\nSet global service rewards, VIP user rewards, Claim Bonus, or referral commission %:", kb);
+      } else if (data === "adm_bonus_menu") {
+        const cfg = getClaimBonusConfig(walletConfig);
+        const icons = ["🥇 Target 1", "🥈 Target 2", "🥉 Target 3"];
+        const kb = ikb([
+          [btn(cfg.enabled ? "🟢 Claim Bonus: ON" : "🔴 Claim Bonus: OFF", { callback_data: "adm_bonus_toggle", style: cfg.enabled ? "success" : "danger" })],
+          ...cfg.tiers.map((t, i) => [btn(`${icons[i]}: ${t.required_otps} OTPs → ৳${t.reward_bdt.toFixed(2)}`, { callback_data: `adm_bonus_edit_tier|${i}`, style: "primary" })]),
+          [btn("🔙 Back", { callback_data: "adm_reward_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+        ]);
+        const tierTxt = cfg.tiers.map((t, i) => `• <b>${icons[i]}:</b> ${t.required_otps} OTPs → <b>৳${t.reward_bdt.toFixed(2)} BDT</b>`).join("\n");
+        await tg.safeEditMessage(chatId, msgId, `💎 <b>Claim Bonus Settings (3 Targets)</b>\n\n• <b>Status:</b> ${cfg.enabled ? "🟢 ON" : "🔴 OFF"}\n${tierTxt}\n\n<i>Tap any target below to change its OTPs &amp; BDT reward:</i>`, kb);
+      } else if (data === "adm_bonus_toggle") {
+        const cfg = getClaimBonusConfig(walletConfig);
+        walletConfig.claim_bonus = { enabled: !cfg.enabled, tiers: cfg.tiers };
+        await db.saveWalletConfig(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, `✅ Claim Bonus is now <b>${walletConfig.claim_bonus.enabled ? "ON" : "OFF"}</b>.`, ikb([[btn("💎 Bonus Settings", { callback_data: "adm_bonus_menu" })]]));
+      } else if (data.startsWith("adm_bonus_edit_tier|")) {
+        const idx = parseInt(data.split("|")[1], 10);
+        const u = await db.getUser(uid);
+        if (u) { u.pending_action = { action: "adm_bonus_edit_tier", tier_idx: idx }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `🎯 Send <b>Required OTPs</b> and <b>Reward (BDT)</b> for <b>Target ${idx + 1}</b> (separated by space):\n\nExample: <code>200 10</code> or <code>400 20</code> or <code>1000 80</code>\n\nSend /cancel to abort.`);
       } else if (data === "adm_set_ref_pct") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_ref_pct" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `👥 Enter new <b>Referral Commission %</b> (current: <b>${Number(walletConfig.referral_percent ?? 5)}%</b>, e.g. <code>5</code>):\n\nSend /cancel to abort.`);
@@ -2099,15 +2505,22 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       }
       else if (data === "adm_menu_stats") await tg.safeEditMessage(chatId, msgId, "📊 <b>Traffic & Stats</b>", ikb([[btn("📊 Stats", { callback_data: "adm_stats" }), btn("🔍 Search User", { callback_data: "adm_search_user" })], [btn("🏆 Leaderboard Settings", { callback_data: "adm_lb_settings_menu", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       else if (data === "adm_lb_settings_menu") {
-        const lb = await db.getLeaderboard(), st = lb.settings || {};
-        const enabled = st.enabled !== false;
-        const rTxt = st.reward_text || DEFAULT_LEADERBOARD.settings.reward_text;
+        const lb = await db.getLeaderboard();
+        const cfg = getLeaderboardConfig(lb);
+        const splitLines = cfg.rank_percents.map((p, i) => `  • Top #${i + 1}: <b>${p}%</b> (৳${((cfg.bonus_pool * p) / 100).toFixed(2)})`).join("\n");
         const kb = ikb([
-          [btn(enabled ? "🟢 Leaderboard: ON" : "🔴 Leaderboard: OFF", { callback_data: "adm_lb_toggle", style: enabled ? "success" : "danger" })],
-          [btn("🎁 Set Leaderboard Reward", { callback_data: "adm_lb_set_reward", style: "success" })],
+          [btn(cfg.enabled ? "🟢 Leaderboard: ON" : "🔴 Leaderboard: OFF", { callback_data: "adm_lb_toggle", style: cfg.enabled ? "success" : "danger" })],
+          [btn(`💰 Set Bonus Pool (৳${cfg.bonus_pool.toFixed(0)})`, { callback_data: "adm_lb_set_pool", style: "success" })],
+          [btn(`📊 Set Top 5 % (${cfg.rank_percents.join("/")})`, { callback_data: "adm_lb_set_pcts", style: "primary" })],
           [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, `🏆 <b>Leaderboard Manage</b>\n\n• <b>Status:</b> ${enabled ? "🟢 ON" : "🔴 OFF"}\n• <b>Cycle:</b> Fixed 7 Days (Resets every Saturday)\n• <b>Top Winners:</b> ${st.top_winners_count || 5}\n\n<b>🎁 Current Reward Display:</b>\n<code>${escapeHtml(rTxt)}</code>`, kb);
+        await tg.safeEditMessage(chatId, msgId, `🏆 <b>Leaderboard Manage</b>\n\n• <b>Status:</b> ${cfg.enabled ? "🟢 ON" : "🔴 OFF"}\n• <b>Cycle:</b> Fixed 7 Days (Resets every Saturday)\n• <b>Display:</b> Top 10 (Top 5 get Bonus)\n• <b>Total Bonus Pool:</b> <b>৳${cfg.bonus_pool.toFixed(2)} BDT</b>\n\n<b>📊 Top 5 Split:</b>\n${splitLines}`, kb);
+      } else if (data === "adm_lb_set_pool") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_pool" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `💰 Enter total <b>Weekly Bonus Pool (BDT)</b> (e.g. <code>500</code> or <code>1000</code>):\n\nSend /cancel to abort.`);
+      } else if (data === "adm_lb_set_pcts") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_pcts" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `📊 Enter <b>5 percentages</b> separated by space for Top 1 to Top 5:\n\nDefault: <code>40 30 20 6 4</code>\n<i>(Top 1=40%, Top 2=30%, Top 3=20%, Top 4=6%, Top 5=4%)</i>\n\nSend /cancel to abort.`);
       } else if (data === "adm_lb_set_reward") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_reward" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `🎁 <b>Set Leaderboard Reward</b>\n\nখুব সহজে ২ভাবেই সেট করতে পারবেন:\n\n<b>১. শুধু ৫ জন বিজয়ীর টাকার পরিমাণ লিখুন (স্পেস দিয়ে):</b>\n<code>500 300 200 100 100</code>\n<i>(বট নিজেই ১ থেকে ৫ নম্বর সাজিয়ে নেবে)</i>\n\n<b>২. অথবা নিজের মতো যেকোনো লেখা পাঠান:</b>\n<code>🥇 ১ম: ৳500\n🥈 ২য়: ৳300\n🥉 ৩য়: ৳200\n🏅 ৪র্থ-৫ম: ৳100</code>\n\nবাতিল করতে /cancel লিখুন।`);
@@ -2406,7 +2819,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const p = arg.slice(2), idx = p.indexOf("_");
         if (idx > 0) { await deliverNumbersToUser(db, tg, chatId, null, uid, normalizeServiceName(p.slice(0, idx)), p.slice(idx + 1), walletConfig, platforms, ctx); return new Response("OK"); }
       }
-      await tg.sendMessage(chatId, `${tgEmoji("4918354603281482671", "👋")}ʜᴇʟʟᴏ &amp; ᴡᴇʟᴄᴏᴍᴇ <b>${escapeHtml(name)}</b>${tgEmoji("6192529992501437323", "💌")}\n${tgEmoji("6190485871536384315", "📞")}ɢᴇᴛ ꜰʀᴇᴇ ᴠɪʀᴛᴜᴀʟ ɴᴜᴍʙᴇʀꜱ\n${tgEmoji("6190482250878952084", "⚡️")}ꜰᴀꜱᴛ &amp; ꜱɪᴍᴘʟᴇ ꜱᴍꜱ ꜱᴇʀᴠɪᴄᴇ${tgEmoji("6190447113751504647", "✅")}`, { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig)) });
+      await tg.sendMessage(chatId, `${tgEmoji("4918354603281482671", "👋")}ʜᴇʟʟᴏ &amp; ᴡᴇʟᴄᴏᴍᴇ <b>${escapeHtml(name)}</b>${tgEmoji("6192529992501437323", "💌")}\n${tgEmoji("6190485871536384315", "📞")}ɢᴇᴛ ꜰʀᴇᴇ ᴠɪʀᴛᴜᴀʟ ɴᴜᴍʙᴇʀꜱ\n${tgEmoji("6190482250878952084", "⚡️")}ꜰᴀꜱᴛ &amp; ꜱɪᴍᴘʟᴇ ꜱᴍꜱ ꜱᴇʀᴠɪᴄᴇ${tgEmoji("6190447113751504647", "✅")}`, { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), canShowClaimBonus(u, walletConfig)) });
       return new Response("OK");
     }
     if (cmd === "/admin" && isAdminUser(uid, env, walletConfig)) {
@@ -2443,6 +2856,16 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   }
   if (text.includes("𝐖𝐚𝐥𝐥𝐞𝐭") || text.toUpperCase().includes("WALLET")) {
     await tg.sendMessage(chatId, await formatWalletMessage(db, uid, walletConfig), { reply_markup: walletViewKb(walletConfig) });
+    return new Response("OK");
+  }
+  if (text.toUpperCase().includes("CLAIM BONUS") || text === "/bonus") {
+    if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
+    const bu = await db.getUser(uid);
+    if (!canShowClaimBonus(bu, walletConfig)) {
+      await tg.sendMessage(chatId, "🏆 <b>All Bonus Milestones Completed!</b>\n\nআপনি সবগুলো বোনাস টার্গেট সম্পন্ন করেছেন।", { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), false) });
+      return new Response("OK");
+    }
+    await tg.sendMessage(chatId, await formatClaimBonusMessage(db, uid, walletConfig), { reply_markup: claimBonusKb(bu, walletConfig) });
     return new Response("OK");
   }
   if (text.includes("𝐋𝐞𝐚𝐝𝐞𝐫𝐛𝐨𝐚𝐫𝐝") || text.toUpperCase().includes("LEADERBOARD")) {
@@ -2644,6 +3067,21 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Referral Commission updated to <b>${val}%</b>!`, { reply_markup: ikb([[btn("🎁 Reward Management", { callback_data: "adm_reward_menu" })]]) });
+  } else if (pa.action === "adm_bonus_edit_tier" && isAdminUser(uid, env, walletConfig)) {
+    const parts = text.trim().split(/[\s|,]+/).filter(Boolean);
+    const reqOtps = parseInt(parts[0], 10);
+    const rewardBdt = parseFloat(parts[1]);
+    const idx = Math.max(0, Math.min(2, Number(pa.tier_idx || 0)));
+    if (isNaN(reqOtps) || reqOtps < 1 || isNaN(rewardBdt) || rewardBdt < 0) {
+      await tg.sendMessage(chatId, "❌ Invalid format. Send: <code>OTPs Reward</code> (e.g. <code>200 10</code>) or /cancel.");
+      return new Response("OK");
+    }
+    const cfg = getClaimBonusConfig(walletConfig);
+    cfg.tiers[idx] = { required_otps: reqOtps, reward_bdt: rewardBdt };
+    walletConfig.claim_bonus = cfg;
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ Updated <b>Target ${idx + 1}</b>: <b>${reqOtps} OTPs → ৳${rewardBdt.toFixed(2)} BDT</b>!`, { reply_markup: ikb([[btn("💎 Bonus Settings", { callback_data: "adm_bonus_menu" })]]) });
   } else if (pa.action === "adm_set_hold_time" && isAdminUser(uid, env, walletConfig)) {
     const val = parseInt(text.trim(), 10);
     if (isNaN(val) || val < 1 || val > 1440) {
@@ -2813,6 +3251,30 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveLeaderboard(lb);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Updated Leaderboard Reward:\n\n<blockquote>${escapeHtml(finalRewardText)}</blockquote>`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
+  } else if (pa.action === "adm_lb_set_pool" && isAdminUser(uid, env, walletConfig)) {
+    const val = parseFloat(text.trim());
+    if (isNaN(val) || val < 0) {
+      await tg.sendMessage(chatId, "❌ Invalid amount. Enter a positive number (e.g. <code>500</code>) or /cancel.");
+      return new Response("OK");
+    }
+    const lb = await db.getLeaderboard();
+    lb.settings.bonus_pool = val;
+    await db.saveLeaderboard(lb);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ Leaderboard Bonus Pool updated to <b>৳${val.toFixed(2)} BDT</b>!`, { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
+  } else if (pa.action === "adm_lb_set_pcts" && isAdminUser(uid, env, walletConfig)) {
+    const nums = text.trim().split(/[\s,/%]+/).filter(Boolean).map((n) => parseFloat(n));
+    if (nums.length !== 5 || nums.some((n) => isNaN(n) || n < 0 || n > 100)) {
+      await tg.sendMessage(chatId, "❌ Enter exactly <b>5 percentages</b> separated by space (e.g. <code>40 30 20 6 4</code>), or /cancel.");
+      return new Response("OK");
+    }
+    const lb = await db.getLeaderboard();
+    lb.settings.rank_percents = nums;
+    await db.saveLeaderboard(lb);
+    u.pending_action = null; await db.saveUser(uid, u);
+    const pool = Number(lb.settings.bonus_pool ?? 500);
+    const preview = nums.map((p, i) => `• Top #${i + 1}: <b>${p}%</b> (৳${((pool * p) / 100).toFixed(2)})`).join("\n");
+    await tg.sendMessage(chatId, `✅ Updated Top 5 Percentages!\n\n${preview}`, { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
   } else if (pa.action === "adm_u_rate_svc" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text);
     if (isNaN(val) || val < 0) { await tg.sendMessage(chatId, "❌ Invalid rate. Enter a valid number or /cancel."); return new Response("OK"); }
@@ -2906,9 +3368,23 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
+    globalThis._appOrigin = url.origin;
 
     if (path === "/health") {
       return new Response(JSON.stringify({ ok: true, mode: "single-file-pages-d1" }), { headers: { "Content-Type": "application/json" } });
+    }
+
+    if (path === "/leaderboard-app") {
+      return new Response(renderLeaderboardAppHtml(), { headers: { "Content-Type": "text/html; charset=utf-8" } });
+    }
+
+    if (path === "/api/leaderboard") {
+      if (!env.DB) return new Response(JSON.stringify({ ok: false, error: "Missing DB" }), { status: 500, headers: { "Content-Type": "application/json" } });
+      const db = new BotDB(env.DB);
+      const qUid = url.searchParams.get("uid") || null;
+      await db.preloadCore(qUid);
+      const data = await getLeaderboardAppData(db, qUid);
+      return new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
 
     if (path === "/setup") {
