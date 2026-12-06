@@ -610,6 +610,7 @@ function btn(text, opts = {}) {
   const b = { text: String(text), style: opts.style || autoClassifyButtonStyle(text, opts.callback_data) };
   if (opts.callback_data !== undefined) b.callback_data = String(opts.callback_data);
   if (opts.url !== undefined) b.url = String(opts.url);
+  if (opts.web_app !== undefined) b.web_app = opts.web_app;
   if (opts.copy_text !== undefined) b.copy_text = typeof opts.copy_text === "string" ? { text: opts.copy_text } : opts.copy_text;
   if (opts.icon_custom_emoji_id) b.icon_custom_emoji_id = String(opts.icon_custom_emoji_id);
   return b;
@@ -1263,23 +1264,73 @@ async function deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, qty, wa
 function getCycleInfo(ts = null, st = {}) {
   const now = ts !== null ? ts : nowTs();
   const bdDate = new Date((now + 6 * 3600) * 1000); // Bangladesh Time (UTC+6)
-  // Strictly 7-day weekly cycle: resets every Saturday 00:00 BD Time (UTC+6)
-  const daysSinceSat = (bdDate.getUTCDay() + 1) % 7; // Sat=0, Sun=1, ..., Fri=6
-  const weekStartBdMs = Date.UTC(bdDate.getUTCFullYear(), bdDate.getUTCMonth(), bdDate.getUTCDate() - daysSinceSat);
-  const weekEndUtcSec = Math.floor((weekStartBdMs + 7 * 86400000) / 1000) - 6 * 3600;
-  const rem = Math.max(0, weekEndUtcSec - now);
-  const dayKeys = [];
-  for (let i = 0; i < 7; i++) dayKeys.push(new Date(weekStartBdMs + i * 86400000).toISOString().slice(0, 10));
+  const todayKey = bdDate.toISOString().slice(0, 10);
+  const dayStartBdMs = Date.UTC(bdDate.getUTCFullYear(), bdDate.getUTCMonth(), bdDate.getUTCDate());
+  const dayEndUtcSec = Math.floor((dayStartBdMs + 86400000) / 1000) - 6 * 3600;
+  const rem = Math.max(0, dayEndUtcSec - now);
   return {
-    cycle_key: `week_${dayKeys[0]}`,
-    day_keys: dayKeys,
-    week_end_ts: weekEndUtcSec,
+    cycle_key: `day_${todayKey}`,
+    day_keys: [todayKey],
+    week_end_ts: dayEndUtcSec,
     rem_sec: rem,
-    days_left: Math.floor(rem / 86400),
-    hours_left: Math.floor((rem % 86400) / 3600),
+    days_left: 0,
+    hours_left: Math.floor(rem / 3600),
     mins_left: Math.floor((rem % 3600) / 60),
-    label: "Weekly (7 Days • Sat–Fri)",
+    label: "Today • Auto Payout 12:00 AM BD",
   };
+}
+async function checkAndAutoPayoutLeaderboard(db, tg = null) {
+  const now = nowTs();
+  const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+  const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
+  const lb = await db.getLeaderboard();
+  if (lb.settings?.enabled === false) return false;
+  if (lb.last_payout_day === yesterdayKey) return false;
+  const pool = Math.max(0, Number(lb.settings?.bonus_pool ?? 0));
+  const poolSetDay = String(lb.settings?.pool_set_day || "");
+  if (poolSetDay === todayKey) {
+    lb.last_payout_day = yesterdayKey;
+    await db.saveLeaderboard(lb);
+    return false;
+  }
+  const lockRes = await db.d1.prepare("INSERT OR IGNORE INTO seen_api_msgs (msg_key, ts) VALUES (?, ?)").bind(`lb_payout_${yesterdayKey}`, now).run();
+  if ((lockRes?.meta?.changes || 0) !== 1) return false;
+  const cfg = getLeaderboardConfig(lb);
+  const yStats = lb.daily_stats?.[yesterdayKey] || {};
+  const top5 = Object.entries(yStats).filter(([, c]) => Number(c) > 0).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 5);
+  const winners = [];
+  if (pool > 0 && top5.length > 0) {
+    for (let i = 0; i < top5.length; i++) {
+      const [winUid, winOtps] = top5[i];
+      const pct = Number(cfg.rank_percents[i] || 0);
+      const reward = Number(((pool * pct) / 100).toFixed(4));
+      if (reward <= 0) continue;
+      const wu = await db.getUser(winUid);
+      if (!wu) continue;
+      wu.balance = Number((Number(wu.balance || 0) + reward).toFixed(4));
+      await db.saveUser(winUid, wu);
+      winners.push({ rank: i + 1, uid: String(winUid), otps: Number(winOtps), pct, reward });
+      if (tg) {
+        await tg.sendMessage(
+          winUid,
+          `🏆 <b>Today Leaderboard Bonus Credited!</b>\n\n`
+          + `🥇 <b>Rank:</b> #${i + 1} (${winOtps} OTPs)\n`
+          + `🎁 <b>Bonus (${pct}%):</b> +৳${reward.toFixed(2)} BDT\n`
+          + `💰 <b>New Wallet Balance:</b> ৳${wu.balance.toFixed(2)} BDT\n`
+          + `📅 <b>Cycle Date:</b> <code>${yesterdayKey}</code>`
+        ).catch(() => {});
+      }
+    }
+  }
+  if (!lb.history || typeof lb.history !== "object") lb.history = {};
+  if (winners.length > 0) lb.history[yesterdayKey] = { pool, paid_at: now, winners };
+  const hKeys = Object.keys(lb.history).sort();
+  if (hKeys.length > 14) for (const k of hKeys.slice(0, hKeys.length - 14)) delete lb.history[k];
+  lb.settings.bonus_pool = 0;
+  lb.settings.pool_set_day = "";
+  lb.last_payout_day = yesterdayKey;
+  await db.saveLeaderboard(lb);
+  return true;
 }
 function getLeaderboardConfig(lb) {
   const st = lb?.settings || {};
@@ -1296,7 +1347,8 @@ function getLeaderboardConfig(lb) {
     requirements: st.requirements || DEFAULT_LEADERBOARD.settings.requirements,
   };
 }
-async function getLeaderboardAppData(db, uid) {
+async function getLeaderboardAppData(db, uid, tg = null) {
+  await checkAndAutoPayoutLeaderboard(db, tg).catch(() => {});
   const lb = await db.getLeaderboard();
   const cfg = getLeaderboardConfig(lb);
   const now = nowTs();
@@ -1354,32 +1406,41 @@ function calculateUserLevel(lb, uid, dateStr) {
   if (counts.every((c) => c >= (reqs.silver_min || 5))) return "silver";
   return "none";
 }
-async function formatLeaderboardMessage(db, uid) {
-  const data = await getLeaderboardAppData(db, uid);
-  if (!data.enabled) return ["<blockquote>🏆 <b>TOP OTP LEADERBOARD</b>\n\n⚠️ <i>Paused by Admin.</i></blockquote>", []];
+async function formatLeaderboardMessage(db, uid, tg = null) {
+  const data = await getLeaderboardAppData(db, uid, tg);
+  if (!data.enabled) return ["<blockquote>🏆 <b>TODAY OTP LEADERBOARD</b>\n\n⚠️ <i>Paused by Admin.</i></blockquote>", []];
   const ci = data.cycle;
-  const resetStr = ci.days_left > 0 ? `${ci.days_left}d ${String(ci.hours_left).padStart(2, "0")}h ${String(ci.mins_left).padStart(2, "0")}m` : `${String(ci.hours_left).padStart(2, "0")}h ${String(ci.mins_left).padStart(2, "0")}m`;
+  const resetStr = `${String(ci.hours_left).padStart(2, "0")}h ${String(ci.mins_left).padStart(2, "0")}m`;
   const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
-  const rewardLines = data.rank_percents.map((pct, i) => {
-    const amt = ((data.bonus_pool * pct) / 100).toFixed(2);
-    return `${medals[i]} <b>#${i + 1}:</b> ৳${amt} (${pct}%)`;
-  }).join("\n");
+  const hasPool = Number(data.bonus_pool || 0) > 0;
+  const bonusHeader = hasPool
+    ? `<blockquote>🎁 <b>TODAY BONUS POOL: ৳${data.bonus_pool.toFixed(2)} BDT</b>\n`
+      + data.rank_percents.map((pct, i) => `${medals[i]} <b>#${i + 1}:</b> ৳${((data.bonus_pool * pct) / 100).toFixed(2)} (${pct}%)`).join("\n")
+      + `</blockquote>\n`
+    : `<blockquote>🎁 <b>TODAY BONUS</b>\n📊 <i>আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে।</i>\n🏅 <i>Top 5 Split: ${data.rank_percents.join("% / ")}% (Auto credit 12:00 AM)</i></blockquote>\n`;
   const lines = [
-    `<blockquote>🎁 <b>WEEKLY BONUS POOL: ৳${data.bonus_pool.toFixed(2)} BDT</b>\n${rewardLines}</blockquote>\n`,
-    `<blockquote>🏆 <b>TOP 10 OTP LEADERBOARD</b>\n⏳ <b>New Week In:</b> <code>${resetStr}</code> • <i>${ci.label}</i></blockquote>\n`,
+    bonusHeader,
+    `<blockquote>🏆 <b>TOP 10 OTP LEADERBOARD</b>\n⏳ <b>Resets In:</b> <code>${resetStr}</code> • <i>${ci.label}</i></blockquote>\n`,
   ];
   for (const row of data.top10) {
     const bTag = row.bonus > 0 ? ` • 🎁 ৳${row.bonus.toFixed(2)}` : "";
     lines.push(`${medals[row.rank - 1] || `#${row.rank}`} <b>#${row.rank} ${escapeHtml(row.name)}</b> — <b>${row.otps} OTPs</b>${bTag}`);
   }
-  if (!data.top10.length) lines.push("<i>No OTP activity in this week yet.</i>");
+  if (!data.top10.length) lines.push("<i>No OTP activity today yet.</i>");
   const myOtps = data.me?.otps || 0;
   const rankStr = data.me?.rank ? `#${data.me.rank}` : "Unranked";
   lines.push(`\n<blockquote>👤 <b>YOUR STATS (${rankStr}):</b> <b>${myOtps} OTPs</b>\n<i>Tap "Open Leaderboard App" below for the live dashboard!</i></blockquote>`);
   return [premiumizeText(lines.join("\n")), []];
 }
-function leaderboardViewKb(appOrigin = "") {
-  const origin = appOrigin || globalThis._appOrigin || "https://number-bot-10.pages.dev";
+function leaderboardViewKb(appOrigin = "", plain = false) {
+  const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
+  const origin = raw.replace(/\/+$/, "");
+  if (plain) {
+    return ikb([
+      [{ text: "🏆 Open Leaderboard App", web_app: { url: `${origin}/leaderboard-app` } }],
+      [{ text: "🔄 Refresh", callback_data: "refresh_leaderboard" }],
+    ]);
+  }
   return ikb([
     [btn("🏆 Open Leaderboard App", { web_app: { url: `${origin}/leaderboard-app` }, style: "success" })],
     [btn("🔄 Refresh", { callback_data: "refresh_leaderboard", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh, style: "primary" })],
@@ -1391,7 +1452,7 @@ function renderLeaderboardAppHtml() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>Weekly Leaderboard</title>
+<title>Today Leaderboard</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
@@ -1414,9 +1475,10 @@ function renderLeaderboardAppHtml() {
   .tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:rgba(15,23,42,.8);border:1px solid rgba(148,163,184,.15);padding:4px;border-radius:14px;margin-bottom:12px}
   .tab{padding:8px;border-radius:10px;border:0;background:transparent;color:#94a3b8;font-size:12.5px;font-weight:600;cursor:pointer}
   .tab.active{background:linear-gradient(135deg,#2563eb,#1d4ed8);color:#fff;box-shadow:0 2px 10px rgba(37,99,235,.4)}
-  .pool-bar{background:rgba(30,41,59,.75);border:1px solid rgba(245,158,11,.28);border-radius:14px;padding:9px 12px;display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
-  .pool-txt{font-size:12.5px;font-weight:700;color:#fbbf24}
-  .cd-wrap{display:flex;gap:4px}
+  .pool-bar{background:rgba(30,41,59,.75);border:1px solid rgba(245,158,11,.28);border-radius:14px;padding:9px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px}
+  .pool-txt{font-size:12px;font-weight:700;color:#fbbf24;flex:1;min-width:0;line-height:1.35}
+  .pool-pending{color:#fde68a;font-size:11.5px;font-weight:600}
+  .cd-wrap{display:flex;gap:4px;flex-shrink:0}
   .cd-box{background:rgba(15,23,42,.9);border:1px solid rgba(148,163,184,.2);border-radius:7px;padding:3px 6px;font-size:11px;font-weight:700;color:#e2e8f0}
   .podium{display:grid;grid-template-columns:1fr 1.12fr 1fr;gap:8px;align-items:end;margin-bottom:14px}
   .pod{background:rgba(15,23,42,.82);border:1px solid rgba(148,163,184,.18);border-radius:16px;padding:12px 7px;text-align:center;position:relative}
@@ -1469,8 +1531,8 @@ function renderLeaderboardAppHtml() {
     <div class="hdr-l">
       <div class="logo-box">🏆</div>
       <div>
-        <div class="title-row"><span class="title">Weekly Leaderboard</span><span class="live-pill">• LIVE</span></div>
-        <div class="sub">7-Day Cycle • Resets Sat 00:00 BD Time</div>
+        <div class="title-row"><span class="title">Today Leaderboard</span><span class="live-pill">• LIVE</span></div>
+        <div class="sub">Resets Daily 12:00 AM BD Time • Auto Payout</div>
       </div>
     </div>
     <button class="ref-btn" onclick="loadBoard()">🔄</button>
@@ -1486,12 +1548,12 @@ function renderLeaderboardAppHtml() {
     <div class="bal-pill" id="meBal">৳0.00</div>
   </div>
   <div class="tabs">
-    <button class="tab active" id="tabBoard" onclick="switchTab('board')">🏆 Top 10 Board</button>
+    <button class="tab active" id="tabBoard" onclick="switchTab('board')">🏆 Today (Top 10)</button>
     <button class="tab" id="tabRules" onclick="switchTab('rules')">📜 Rules &amp; Split</button>
   </div>
   <div class="pool-bar">
-    <div class="pool-txt">🏆 BONUS POOL: <span id="poolVal">৳0.00</span></div>
-    <div class="cd-wrap" id="cdBoxes"><span class="cd-box">0d</span><span class="cd-box">00h</span><span class="cd-box">00m</span><span class="cd-box">00s</span></div>
+    <div class="pool-txt" id="poolTxt">🏆 TODAY BONUS: <span id="poolVal">...</span></div>
+    <div class="cd-wrap" id="cdBoxes"><span class="cd-box">00h</span><span class="cd-box">00m</span><span class="cd-box">00s</span></div>
   </div>
   <div id="viewBoard">
     <div class="podium" id="podium"></div>
@@ -1536,16 +1598,22 @@ function switchTab(t){
 function tickCd(){
   if (!weekEndTs) return;
   const rem = Math.max(0, weekEndTs - Math.floor(Date.now()/1000));
-  const d = Math.floor(rem/86400), h = Math.floor((rem%86400)/3600), m = Math.floor((rem%3600)/60), s = rem%60;
+  const h = Math.floor(rem/3600), m = Math.floor((rem%3600)/60), s = rem%60;
   document.getElementById("cdBoxes").innerHTML =
-    '<span class="cd-box">'+d+'d</span><span class="cd-box">'+String(h).padStart(2,"0")+'h</span><span class="cd-box">'+String(m).padStart(2,"0")+'m</span><span class="cd-box">'+String(s).padStart(2,"0")+'s</span>';
+    '<span class="cd-box">'+String(h).padStart(2,"0")+'h</span><span class="cd-box">'+String(m).padStart(2,"0")+'m</span><span class="cd-box">'+String(s).padStart(2,"0")+'s</span>';
 }
 async function loadBoard(){
   try{
     const res = await fetch("/api/leaderboard?uid=" + encodeURIComponent(uid));
     const data = await res.json();
     if (!data.ok) return;
-    document.getElementById("poolVal").textContent = "৳" + Number(data.bonus_pool||0).toFixed(2);
+    const pool = Number(data.bonus_pool || 0);
+    const poolEl = document.getElementById("poolTxt");
+    if (pool > 0) {
+      poolEl.innerHTML = '🏆 TODAY BONUS: <span style="color:#fff">৳' + pool.toFixed(2) + '</span>';
+    } else {
+      poolEl.innerHTML = '<span class="pool-pending">📊 আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে</span>';
+    }
     weekEndTs = data.cycle ? data.cycle.week_end_ts : 0;
     tickCd();
     if (!cdTimer) cdTimer = setInterval(tickCd, 1000);
@@ -1558,14 +1626,14 @@ async function loadBoard(){
       document.getElementById("stName").textContent = data.me.name;
       document.getElementById("stRank").textContent = data.me.rank ? ("#"+data.me.rank) : "—";
       document.getElementById("stOtp").textContent = data.me.otps || 0;
-      document.getElementById("stHint").textContent = data.me.rank ? ("Currently ranked #"+data.me.rank+" this week") : "Get 1 OTP to join the board";
+      document.getElementById("stHint").textContent = data.me.rank ? ("Currently ranked #"+data.me.rank+" today") : "Get 1 OTP to join today's board";
     }
     const top10 = data.top10 || [];
     const podEl = document.getElementById("podium");
     const listEl = document.getElementById("rankList");
     if (!top10.length){
       podEl.innerHTML = "";
-      listEl.innerHTML = '<div class="empty">No OTP activity in this week yet.</div>';
+      listEl.innerHTML = '<div class="empty">No OTP activity today yet.</div>';
     } else {
       const order = [top10[1]||null, top10[0]||null, top10[2]||null];
       const cls = ["p2","p1","p3"];
@@ -1594,15 +1662,18 @@ async function loadBoard(){
     }
     const pcts = data.rank_percents || [40,30,20,6,4];
     const reqs = data.requirements || {};
+    const rulesHeader = pool > 0
+      ? '<h3>🏆 Today Top 5 Bonus Split (Pool: ৳'+pool.toFixed(2)+')</h3>'
+      : '<h3>🏆 আজকের বোনাস</h3><div style="background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);border-radius:10px;padding:10px;color:#fde68a;font-size:12.5px;margin-bottom:8px">📊 আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে। অ্যাডমিন বোনাস সেট করলে এখানে বোনাস অ্যামাউন্ট দেখা যাবে।</div>';
     document.getElementById("viewRules").innerHTML =
-      '<div class="rules-card"><h3>🏆 Top 5 Bonus Distribution (Pool: ৳'+Number(data.bonus_pool||0).toFixed(2)+')</h3>'
-      + pcts.map((p, i) => '<div class="rule-row"><span>Rank #'+(i+1)+' ('+p+'%)</span><b style="color:#34d399">৳'+((Number(data.bonus_pool||0)*p)/100).toFixed(2)+' BDT</b></div>').join("")
+      '<div class="rules-card">' + rulesHeader
+      + pcts.map((p, i) => '<div class="rule-row"><span>Rank #'+(i+1)+' ('+p+'%)</span><b style="color:#34d399">'+(pool > 0 ? ('৳'+((pool*p)/100).toFixed(2)+' BDT') : (p+'% of Today Pool'))+'</b></div>').join("")
       + '<div class="rule-row"><span>Ranks #6 - #10</span><span style="color:#94a3b8">Displayed on Board</span></div></div>'
-      + '<div class="rules-card"><h3>🎖 Tier Requirements (7-Day Streak)</h3>'
+      + '<div class="rules-card"><h3>⏰ Auto Payout &amp; Tier Info</h3>'
+      + '<div class="rule-row"><span>Auto Wallet Credit</span><b style="color:#34d399">Daily 12:00 AM BD Time</b></div>'
       + '<div class="rule-row"><span>💎 Diamond</span><b>'+(reqs.diamond_min||31)+'+ OTPs/day</b></div>'
       + '<div class="rule-row"><span>🥇 Gold</span><b>'+(reqs.gold_min||10)+'+ OTPs/day</b></div>'
-      + '<div class="rule-row"><span>🥈 Silver</span><b>'+(reqs.silver_min||5)+'+ OTPs/day</b></div>'
-      + '<div class="rule-row"><span>⏰ Cycle</span><b>Every Saturday 00:00 BD</b></div></div>';
+      + '<div class="rule-row"><span>🥈 Silver</span><b>'+(reqs.silver_min||5)+'+ OTPs/day</b></div></div>';
   }catch(e){}
 }
 loadBoard();
@@ -1820,21 +1891,56 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
   if (!force && !cfg.enabled) return 0;
   const apis = cfg.apis || [];
   if (!apis.length) return 0;
-  const activeLast4 = await db.getActiveSoldLast4Set(nowTs());
+  const now = nowTs();
+  const activeLast4 = await db.getActiveSoldLast4Set(now);
   let total = 0;
   await Promise.all(apis.map(async (api) => {
     if (!api.enabled || !api.url) {
       if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name || "API")}:</b> Disabled or missing URL`);
       return;
     }
+    const cdKey = `api_cd|${api.id}`, lastKey = `api_last|${api.id}`, slowKey = `api_slow|${api.id}`;
     try {
-      let url = api.url; const headers = { Accept: "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" };
+      const { results: stateRows } = await db.d1.prepare("SELECT msg_key, ts FROM seen_api_msgs WHERE msg_key IN (?, ?, ?)").bind(cdKey, lastKey, slowKey).all();
+      const stMap = {};
+      for (const r of stateRows || []) stMap[r.msg_key] = Number(r.ts || 0);
+      const cdUntil = stMap[cdKey] || 0, lastTs = stMap[lastKey] || 0, slowUntil = stMap[slowKey] || 0;
+      if (cdUntil > now) {
+        if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> ⏳ Cooldown active (${cdUntil - now}s left to clear HTTP 429)`);
+        return;
+      }
+      if (!debugLogs) {
+        if (force && lastTs && (now - lastTs) < 8) return;
+        if (!force && slowUntil > now && lastTs && (now - lastTs) < 40) return;
+      }
+      await db.d1.prepare("INSERT INTO seen_api_msgs (msg_key, ts) VALUES (?, ?) ON CONFLICT(msg_key) DO UPDATE SET ts=excluded.ts").bind(lastKey, now).run();
+
+      let url = api.url;
+      const headers = {
+        Accept: "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cache-Control": "no-cache",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      };
       if (api.scheme === "bearer" && api.token) headers.Authorization = `Bearer ${api.token}`;
       else if (api.token && !url.includes("token=")) url += (url.includes("?") ? "&" : "?") + `token=${encodeURIComponent(api.token)}`;
-      if (!url.includes("records=") && api.scheme !== "bearer") url += (url.includes("?") ? "&" : "?") + "records=200";
+      if (!url.includes("records=") && api.scheme !== "bearer") url += (url.includes("?") ? "&" : "?") + "records=150";
       const res = await fetch(url, { headers });
+      if (res.status === 429) {
+        const raRaw = parseInt(res.headers.get("retry-after") || "0", 10);
+        const waitSec = (!isNaN(raRaw) && raRaw > 0) ? Math.min(180, Math.max(30, raRaw)) : 65;
+        await db.d1.batch([
+          db.d1.prepare("INSERT INTO seen_api_msgs (msg_key, ts) VALUES (?, ?) ON CONFLICT(msg_key) DO UPDATE SET ts=excluded.ts").bind(cdKey, now + waitSec),
+          db.d1.prepare("INSERT INTO seen_api_msgs (msg_key, ts) VALUES (?, ?) ON CONFLICT(msg_key) DO UPDATE SET ts=excluded.ts").bind(slowKey, now + 21600),
+        ]);
+        if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> HTTP 429 (Auto-cooldown ${waitSec}s &amp; 40s pacing enabled)`);
+        return;
+      }
       if (!res.ok) {
-        if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> HTTP ${res.status}`);
+        if (debugLogs) {
+          const errSnip = (await res.text().catch(() => "")).replace(/\s+/g, " ").slice(0, 60);
+          debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> HTTP ${res.status}${errSnip ? ` (<code>${escapeHtml(errSnip)}</code>)` : ""}`);
+        }
         return;
       }
       const rawTxt = await res.text();
@@ -2087,8 +2193,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         [btn("🔙 Back", { callback_data: fromProfile ? "profile_back" : "wallet_back", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
       ]));
     } else if (data === "refresh_leaderboard") {
-      const [txt, pc] = await formatLeaderboardMessage(db, uid);
-      await tg.safeEditMessage(chatId, msgId, txt, leaderboardViewKb(pc));
+      const [txt] = await formatLeaderboardMessage(db, uid, tg);
+      const res = await tg.safeEditMessage(chatId, msgId, txt, leaderboardViewKb(globalThis._appOrigin));
+      if (!res?.ok && !(res?.description || "").toLowerCase().includes("not modified")) {
+        await tg.safeEditMessage(chatId, msgId, txt, leaderboardViewKb(globalThis._appOrigin, true));
+      }
     } else if (data.startsWith("claim_lb|")) {
       const cid = data.split("|")[1], lb = await db.getLeaderboard(), cl = lb.claims?.[cid];
       if (cl && String(cl.user_id) === uid && cl.status === "pending" && nowTs() <= (cl.expires_at || 0)) {
@@ -2507,17 +2616,18 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       else if (data === "adm_lb_settings_menu") {
         const lb = await db.getLeaderboard();
         const cfg = getLeaderboardConfig(lb);
-        const splitLines = cfg.rank_percents.map((p, i) => `  • Top #${i + 1}: <b>${p}%</b> (৳${((cfg.bonus_pool * p) / 100).toFixed(2)})`).join("\n");
+        const poolTxt = cfg.bonus_pool > 0 ? `<b>৳${cfg.bonus_pool.toFixed(2)} BDT</b>` : `<i>Not Set (Pending Supply Notice)</i>`;
+        const splitLines = cfg.rank_percents.map((p, i) => `  • Top #${i + 1}: <b>${p}%</b>` + (cfg.bonus_pool > 0 ? ` (৳${((cfg.bonus_pool * p) / 100).toFixed(2)})` : "")).join("\n");
         const kb = ikb([
           [btn(cfg.enabled ? "🟢 Leaderboard: ON" : "🔴 Leaderboard: OFF", { callback_data: "adm_lb_toggle", style: cfg.enabled ? "success" : "danger" })],
-          [btn(`💰 Set Bonus Pool (৳${cfg.bonus_pool.toFixed(0)})`, { callback_data: "adm_lb_set_pool", style: "success" })],
+          [btn(`💰 Set Bonus Pool (${cfg.bonus_pool > 0 ? "৳" + cfg.bonus_pool.toFixed(0) : "Pending"})`, { callback_data: "adm_lb_set_pool", style: "success" })],
           [btn(`📊 Set Top 5 % (${cfg.rank_percents.join("/")})`, { callback_data: "adm_lb_set_pcts", style: "primary" })],
           [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, `🏆 <b>Leaderboard Manage</b>\n\n• <b>Status:</b> ${cfg.enabled ? "🟢 ON" : "🔴 OFF"}\n• <b>Cycle:</b> Fixed 7 Days (Resets every Saturday)\n• <b>Display:</b> Top 10 (Top 5 get Bonus)\n• <b>Total Bonus Pool:</b> <b>৳${cfg.bonus_pool.toFixed(2)} BDT</b>\n\n<b>📊 Top 5 Split:</b>\n${splitLines}`, kb);
+        await tg.safeEditMessage(chatId, msgId, `🏆 <b>Leaderboard Manage</b>\n\n• <b>Status:</b> ${cfg.enabled ? "🟢 ON" : "🔴 OFF"}\n• <b>Cycle:</b> Daily (Auto Payout 12:00 AM BD)\n• <b>Display:</b> Top 10 (Top 5 get Bonus)\n• <b>Today Bonus Pool:</b> ${poolTxt}\n\n<b>📊 Top 5 Split:</b>\n${splitLines}`, kb);
       } else if (data === "adm_lb_set_pool") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_pool" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, `💰 Enter total <b>Weekly Bonus Pool (BDT)</b> (e.g. <code>500</code> or <code>1000</code>):\n\nSend /cancel to abort.`);
+        await tg.sendMessage(chatId, `💰 Enter <b>Today's Bonus Pool (BDT)</b> (e.g. <code>500</code>, or <code>0</code> for pending message):\n\nSend /cancel to abort.`);
       } else if (data === "adm_lb_set_pcts") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_pcts" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `📊 Enter <b>5 percentages</b> separated by space for Top 1 to Top 5:\n\nDefault: <code>40 30 20 6 4</code>\n<i>(Top 1=40%, Top 2=30%, Top 3=20%, Top 4=6%, Top 5=4%)</i>\n\nSend /cancel to abort.`);
@@ -2869,8 +2979,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     return new Response("OK");
   }
   if (text.includes("𝐋𝐞𝐚𝐝𝐞𝐫𝐛𝐨𝐚𝐫𝐝") || text.toUpperCase().includes("LEADERBOARD")) {
-    const [t, pc] = await formatLeaderboardMessage(db, uid);
-    await tg.sendMessage(chatId, t, { reply_markup: leaderboardViewKb(pc) });
+    const [t] = await formatLeaderboardMessage(db, uid, tg);
+    let res = await tg.sendMessage(chatId, t, { reply_markup: leaderboardViewKb(globalThis._appOrigin) });
+    if (!res?.ok) res = await tg.sendMessage(chatId, t, { reply_markup: leaderboardViewKb(globalThis._appOrigin, true) });
+    if (!res?.ok) await tg.sendMessage(chatId, t);
     return new Response("OK");
   }
   if (text.toUpperCase().includes("PROFILE STATUS") || text === "/profile" || text === "/me") {
@@ -3258,10 +3370,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       return new Response("OK");
     }
     const lb = await db.getLeaderboard();
+    const todayKey = new Date((nowTs() + 6 * 3600) * 1000).toISOString().slice(0, 10);
     lb.settings.bonus_pool = val;
+    lb.settings.pool_set_day = val > 0 ? todayKey : "";
     await db.saveLeaderboard(lb);
     u.pending_action = null; await db.saveUser(uid, u);
-    await tg.sendMessage(chatId, `✅ Leaderboard Bonus Pool updated to <b>৳${val.toFixed(2)} BDT</b>!`, { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
+    const poolStatusMsg = val > 0 ? `<b>৳${val.toFixed(2)} BDT</b> (Auto-payout after 12:00 AM BD)` : `<b>Pending (৳0)</b> — Mini App will show supply notice`;
+    await tg.sendMessage(chatId, `✅ Today's Leaderboard Bonus Pool updated to ${poolStatusMsg}!`, { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
   } else if (pa.action === "adm_lb_set_pcts" && isAdminUser(uid, env, walletConfig)) {
     const nums = text.trim().split(/[\s,/%]+/).filter(Boolean).map((n) => parseFloat(n));
     if (nums.length !== 5 || nums.some((n) => isNaN(n) || n < 0 || n > 100)) {
@@ -3368,7 +3483,7 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
-    globalThis._appOrigin = url.origin;
+    if (url.origin && /^https:\/\//i.test(url.origin)) globalThis._appOrigin = url.origin;
 
     if (path === "/health") {
       return new Response(JSON.stringify({ ok: true, mode: "single-file-pages-d1" }), { headers: { "Content-Type": "application/json" } });
@@ -3380,10 +3495,10 @@ export default {
 
     if (path === "/api/leaderboard") {
       if (!env.DB) return new Response(JSON.stringify({ ok: false, error: "Missing DB" }), { status: 500, headers: { "Content-Type": "application/json" } });
-      const db = new BotDB(env.DB);
+      const db = new BotDB(env.DB), tg = env.BOT_TOKEN ? new TelegramAPI(env.BOT_TOKEN) : null;
       const qUid = url.searchParams.get("uid") || null;
       await db.preloadCore(qUid);
-      const data = await getLeaderboardAppData(db, qUid);
+      const data = await getLeaderboardAppData(db, qUid, tg);
       return new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
 
@@ -3400,8 +3515,9 @@ export default {
       if (env.CRON_SECRET && secret !== env.CRON_SECRET) return new Response("Unauthorized", { status: 401 });
       const db = new BotDB(env.DB), tg = new TelegramAPI(env.BOT_TOKEN);
       const polled = await pollOtpInboxApis(db, tg, await db.getWalletConfig(), await db.getPlatforms(), false);
+      const lbPaid = await checkAndAutoPayoutLeaderboard(db, tg);
       await db.cleanupExpiredSold(); await db.cleanupSeenApiMsgs();
-      return new Response(JSON.stringify({ ok: true, polled }), { headers: { "Content-Type": "application/json" } });
+      return new Response(JSON.stringify({ ok: true, polled, lbPaid }), { headers: { "Content-Type": "application/json" } });
     }
 
     if ((request.method === "POST" || request.method === "GET") && path === "/api/otp") {
