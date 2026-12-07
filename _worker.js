@@ -1508,7 +1508,14 @@ async function ensureTodayAutoLivePool(db, lb, walletConfig, now = nowTs()) {
   const [lh, lm] = cfg.auto_live_time.split(":").map(Number);
   const nowBdMins = bdDate.getUTCHours() * 60 + bdDate.getUTCMinutes();
   const liveMins = lh * 60 + lm;
-  if (nowBdMins < liveMins) return false;
+  if (nowBdMins < liveMins) {
+    if (Number(lb.settings?.bonus_pool || 0) !== 0) {
+      lb.settings.bonus_pool = 0;
+      lb.settings.auto_live_day = "";
+      await db.saveLeaderboard(lb);
+    }
+    return false;
+  }
   await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey]);
   const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
   const share = Number(((todayPayout * cfg.auto_pool_percent) / 100).toFixed(2));
@@ -3653,6 +3660,135 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       else if (data === "adm_menu_stats") await tg.safeEditMessage(chatId, msgId, "📊 <b>Traffic & Stats</b>", ikb([[btn("📊 Stats", { callback_data: "adm_stats" }), btn("🔍 Search User", { callback_data: "adm_search_user" })], [btn("🏆 Leaderboard Settings", { callback_data: "adm_lb_settings_menu", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       else if (data === "adm_lb_settings_menu") {
         const lb = await db.getFreshLeaderboard();
+        await ensureTodayAutoLivePool(db, lb, walletConfig, nowTs()).catch(() => {});
+        const cfg = getLeaderboardConfig(lb);
+        const now = nowTs();
+        const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+        const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
+        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey, yesterdayKey]);
+        const todayStats = lb.daily_stats?.[todayKey] || {};
+        const todayOtps = Math.max(
+          Object.values(todayStats).reduce((s, v) => s + Number(v || 0), 0),
+          Object.values(lb.daily_service_payouts?.[todayKey] || {}).reduce((s, d) => s + Number(d?.otps || 0), 0)
+        );
+        const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
+        const autoPct = cfg.auto_pool_percent;
+        const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
+        const liveTimeStr = formatLiveTime12h(cfg.auto_live_time);
+        const liveStateTxt = cfg.bonus_pool > 0
+          ? `${fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig)} (${lb.settings?.pool_set_day === todayKey ? "Manual" : `${liveTimeStr} Auto`})`
+          : `⏳ Pending until ${liveTimeStr} BD`;
+        const topSorted = Object.entries(todayStats).filter(([, c]) => Number(c) > 0).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 10);
+        const topUsers = await Promise.all(topSorted.map(([uId]) => db.getUser(uId).catch(() => null)));
+        const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
+        const top10Lines = topSorted.map(([uId, cnt], i) => {
+          const uName = topUsers[i]?.name || `User_${String(uId).slice(-4)}`;
+          const p = i < 5 ? Number(cfg.rank_percents[i] || 0) : 0;
+          const bTag = i < 5 ? ` → <b>${p}%</b>` + (cfg.bonus_pool > 0 ? ` (৳${((cfg.bonus_pool * p) / 100).toFixed(2)})` : "") : "";
+          return `${medals[i]} <b>${escapeHtml(uName)}</b> — ${cnt} OTPs${bTag}`;
+        });
+        const pctSummary = cfg.rank_percents.map((p, i) => `${i + 1}:${p}%`).join(" • ");
+        const kb = ikb([
+          [
+            btn(`💰 Bonus Pool (${cfg.bonus_pool > 0 ? "৳" + cfg.bonus_pool.toFixed(0) : "Pending"})`, { callback_data: "adm_lb_pool_menu", style: "success" }),
+            btn("🏆 Top 5 Bonus %", { callback_data: "adm_lb_pcts_menu", style: "primary" }),
+          ],
+          [
+            btn(`⚙️ Auto ${autoPct}% (${liveTimeStr})`, { callback_data: "adm_lb_auto_menu", style: "primary" }),
+            btn(cfg.enabled ? "🟢 Status: ON" : "🔴 Status: OFF", { callback_data: "adm_lb_toggle", style: cfg.enabled ? "success" : "danger" }),
+          ],
+          [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+        ]);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `🏆 <b>Leaderboard Manage</b> <i>(24h • Top 10 • Top 5 Bonus)</i>\n\n`
+          + `• <b>Active Pool:</b> ${liveStateTxt}\n`
+          + `• <b>Today OTPs:</b> <b>${todayOtps}</b> • <b>Paid:</b> ${fmtDualCurrency(todayPayout, "BDT", walletConfig)}\n`
+          + `• <b>Today ${autoPct}% Pool Calc:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}\n`
+          + `• <b>Top 5 Split:</b> <code>${pctSummary}</code>\n\n`
+          + `<b>👥 Today Top 10 (Live 24h):</b>\n${top10Lines.length ? top10Lines.join("\n") : "<i>No OTP activity today yet.</i>"}`,
+          kb
+        );
+      } else if (data === "adm_lb_pcts_menu") {
+        const lb = await db.getFreshLeaderboard();
+        const cfg = getLeaderboardConfig(lb);
+        const totalPct = Number(cfg.rank_percents.reduce((s, p) => s + Number(p || 0), 0).toFixed(2));
+        const icons = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣"];
+        const lines = cfg.rank_percents.map((p, i) => {
+          const amtTxt = cfg.bonus_pool > 0 ? ` → <b>৳${((cfg.bonus_pool * p) / 100).toFixed(2)}</b>` : "";
+          return `${icons[i]} <b>Rank #${i + 1}:</b> <b>${p}%</b>${amtTxt}`;
+        }).join("\n");
+        const warnTxt = Math.abs(totalPct - 100) > 0.01 ? `\n⚠️ <i>মোট ${totalPct}% হয়েছে — সাধারণত ১০০% রাখা ভালো।</i>` : "";
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `🏆 <b>Top 5 Bonus % Setup</b>\n\n${lines}\n\n📊 <b>Total:</b> <b>${totalPct}%</b>${warnTxt}\n\n<i>যেকোনো পজিশনের (১–৫) বাটনে ট্যাপ করে সহজেই % পরিবর্তন করুন:</i>`,
+          ikb([
+            [
+              btn(`1️⃣ #1 (${cfg.rank_percents[0]}%)`, { callback_data: "adm_lb_edit_rank_pct|0", style: "primary" }),
+              btn(`2️⃣ #2 (${cfg.rank_percents[1]}%)`, { callback_data: "adm_lb_edit_rank_pct|1", style: "primary" }),
+              btn(`3️⃣ #3 (${cfg.rank_percents[2]}%)`, { callback_data: "adm_lb_edit_rank_pct|2", style: "primary" }),
+            ],
+            [
+              btn(`4️⃣ #4 (${cfg.rank_percents[3]}%)`, { callback_data: "adm_lb_edit_rank_pct|3", style: "primary" }),
+              btn(`5️⃣ #5 (${cfg.rank_percents[4]}%)`, { callback_data: "adm_lb_edit_rank_pct|4", style: "primary" }),
+            ],
+            [
+              btn("🔄 Default (40/30/20/6/4)", { callback_data: "adm_lb_reset_pcts", style: "success" }),
+              btn("✏️ Set All 5", { callback_data: "adm_lb_set_pcts", style: "primary" }),
+            ],
+            [btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          ])
+        );
+      } else if (data.startsWith("adm_lb_edit_rank_pct|")) {
+        const idx = Math.max(0, Math.min(4, parseInt(data.split("|")[1], 10) || 0));
+        const lb = await db.getFreshLeaderboard();
+        const cfg = getLeaderboardConfig(lb);
+        const curP = cfg.rank_percents[idx] ?? 0;
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_edit_rank_pct", rank_idx: idx }; await db.saveUser(uid, u); }
+        const presets = idx === 0 ? [50, 40, 35, 30, 25] : idx === 1 ? [35, 30, 25, 20, 15] : idx === 2 ? [25, 20, 15, 10, 8] : [15, 10, 6, 5, 4];
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `🏅 <b>Set Rank #${idx + 1} Bonus %</b>\n\n• <b>Current:</b> <b>${curP}%</b>\n\nনিচের বাটন থেকে সরাসরি বাছাই করুন অথবা যেকোনো সংখ্যা লিখে পাঠান (যেমন <code>${curP}</code>)। বাতিল করতে /cancel।`,
+          ikb([
+            presets.slice(0, 3).map((v) => btn(`${v}%`, { callback_data: `adm_lb_set_rank_val|${idx}|${v}`, style: v === curP ? "success" : "primary" })),
+            presets.slice(3).map((v) => btn(`${v}%`, { callback_data: `adm_lb_set_rank_val|${idx}|${v}`, style: v === curP ? "success" : "primary" })),
+            [btn("🔙 Back to Top 5 %", { callback_data: "adm_lb_pcts_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          ])
+        );
+      } else if (data.startsWith("adm_lb_set_rank_val|")) {
+        const parts = data.split("|");
+        const idx = Math.max(0, Math.min(4, parseInt(parts[1], 10) || 0));
+        const val = Math.max(0, Math.min(100, parseFloat(parts[2]) || 0));
+        const lb = await db.getFreshLeaderboard();
+        const cfg = getLeaderboardConfig(lb);
+        const pcts = [...cfg.rank_percents];
+        pcts[idx] = val;
+        lb.settings.rank_percents = pcts;
+        await db.saveLeaderboard(lb);
+        const au = await db.getUser(uid); if (au?.pending_action) { au.pending_action = null; await db.saveUser(uid, au); }
+        const icons = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣"];
+        const totalPct = Number(pcts.reduce((s, p) => s + Number(p || 0), 0).toFixed(2));
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `✅ <b>Rank #${idx + 1}</b> updated to <b>${val}%</b>!\n\n${pcts.map((p, i) => `${icons[i]} #${i + 1}: <b>${p}%</b>`).join(" • ")}\n📊 <b>Total:</b> ${totalPct}%`,
+          ikb([[btn("🏆 Top 5 Bonus %", { callback_data: "adm_lb_pcts_menu", style: "primary" }), btn("🔙 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
+        );
+      } else if (data === "adm_lb_reset_pcts") {
+        const lb = await db.getFreshLeaderboard();
+        lb.settings.rank_percents = [40, 30, 20, 6, 4];
+        await db.saveLeaderboard(lb);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `✅ Top 5 Bonus % reset to default:\n\n1️⃣ #1: <b>40%</b> • 2️⃣ #2: <b>30%</b> • 3️⃣ #3: <b>20%</b> • 4️⃣ #4: <b>6%</b> • 5️⃣ #5: <b>4%</b>`,
+          ikb([[btn("🏆 Top 5 Bonus %", { callback_data: "adm_lb_pcts_menu", style: "primary" }), btn("🔙 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
+        );
+      } else if (data === "adm_lb_pool_menu") {
+        const lb = await db.getFreshLeaderboard();
         const cfg = getLeaderboardConfig(lb);
         const now = nowTs();
         const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
@@ -3671,48 +3807,50 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         );
         const yPayout = Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0));
         const yShare = Number(((yPayout * autoPct) / 100).toFixed(2));
-        const liveTimeStr = formatLiveTime12h(cfg.auto_live_time);
-        const liveStateTxt = cfg.bonus_pool > 0
-          ? (lb.settings?.pool_set_day === todayKey ? "🟢 Live (Admin Set)" : `🟢 Live (${liveTimeStr} Auto)`)
-          : `⏳ Pending until ${liveTimeStr} BD`;
-        const poolTxt = cfg.bonus_pool > 0 ? fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig) : `<i>Pending (${escapeHtml(cfg.pending_text)})</i>`;
-        const splitLines = cfg.rank_percents.map((p, i) => `  • Top #${i + 1}: <b>${p}%</b>` + (cfg.bonus_pool > 0 ? ` (৳${((cfg.bonus_pool * p) / 100).toFixed(2)})` : "")).join("\n");
-        const quickApplyRow = [];
-        if (todayShare > 0) quickApplyRow.push(btn(`⚡ Use Today ${autoPct}% (৳${todayShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|set", style: "primary" }));
-        if (yShare > 0) quickApplyRow.push(btn(`📅 Use Yday ${autoPct}% (৳${yShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|yday", style: "primary" }));
-        const kb = ikb([
-          [
-            btn(cfg.enabled ? "🟢 Leaderboard: ON" : "🔴 Leaderboard: OFF", { callback_data: "adm_lb_toggle", style: cfg.enabled ? "success" : "danger" }),
-            btn(cfg.auto_pool_enabled ? `🤖 Auto ${autoPct}%: ON` : `🤖 Auto ${autoPct}%: OFF`, { callback_data: "adm_lb_auto_pool_toggle", style: cfg.auto_pool_enabled ? "success" : "danger" }),
-          ],
-          [
-            btn(`📊 Today OTP & ${autoPct}%`, { callback_data: "adm_lb_today_otp_report", style: "primary" }),
-            btn(`📈 Pool % (${autoPct}%)`, { callback_data: "adm_lb_set_auto_pct", style: "primary" }),
-          ],
-          [btn(`⏰ Live Time: ${liveTimeStr} BD`, { callback_data: "adm_lb_set_live_time", style: "primary" })],
-          ...(quickApplyRow.length ? [quickApplyRow] : []),
-          [
-            btn(`💰 Set Bonus Pool (${cfg.bonus_pool > 0 ? "৳" + cfg.bonus_pool.toFixed(2) : "Pending"})`, { callback_data: "adm_lb_set_pool", style: "success" }),
-            ...(cfg.bonus_pool > 0 ? [btn("🗑️ Remove Bonus", { callback_data: "adm_lb_remove_pool", style: "danger" })] : []),
-          ],
-          [btn(`📊 Set Top 5 % (${cfg.rank_percents.join("/")})`, { callback_data: "adm_lb_set_pcts", style: "primary" })],
-          [btn("✏️ Custom Pending Text", { callback_data: "adm_lb_set_pending_text", style: "primary" })],
-          [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+        const qRow = [];
+        if (todayShare > 0) qRow.push(btn(`⚡ Use Today ${autoPct}% (৳${todayShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|set", style: "success" }));
+        if (yShare > 0) qRow.push(btn(`📅 Use Yday ${autoPct}% (৳${yShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|yday", style: "primary" }));
+        const rows = [];
+        if (qRow.length) rows.push(qRow);
+        rows.push([
+          btn("✏️ Custom Amount (৳)", { callback_data: "adm_lb_set_pool", style: "primary" }),
+          ...(cfg.bonus_pool > 0 ? [btn("🗑️ Set Pending (৳0)", { callback_data: "adm_lb_remove_pool", style: "danger" })] : []),
         ]);
+        rows.push([
+          btn(`📊 Today OTP Breakdown`, { callback_data: "adm_lb_today_otp_report", style: "primary" }),
+          btn("✏️ Pending Text", { callback_data: "adm_lb_set_pending_text", style: "primary" }),
+        ]);
+        rows.push([btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         const yLine = yOtps > 0 ? `\n• <b>Yesterday (${yesterdayKey}):</b> ${yOtps} OTPs • Paid ${fmtDualCurrency(yPayout, "BDT", walletConfig)} → <b>${autoPct}%:</b> ${fmtDualCurrency(yShare, "BDT", walletConfig)}` : "";
         await tg.safeEditMessage(
           chatId,
           msgId,
-          `🏆 <b>Leaderboard Manage</b>\n\n`
-          + `• <b>Status:</b> ${cfg.enabled ? "🟢 ON" : "🔴 OFF"} • <b>Auto Live (${liveTimeStr}):</b> ${cfg.auto_pool_enabled ? `🟢 ON (${autoPct}%)` : "🔴 OFF"}\n`
-          + `• <b>User Display Now:</b> ${liveStateTxt}\n`
-          + `• <b>Today Bonus Pool:</b> ${poolTxt}\n\n`
-          + `📊 <b>Today OTP &amp; Pool Calc (<code>${todayKey}</code>):</b>\n`
-          + `• <b>Today OTPs:</b> <b>${todayOtps} OTPs</b>\n`
-          + `• <b>Total OTP Payout:</b> ${fmtDualCurrency(todayPayout, "BDT", walletConfig)}\n`
-          + `• <b>${autoPct}% Leaderboard Pool Share:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}${yLine}\n\n`
-          + `<b>📊 Top 5 Split:</b>\n${splitLines}\n• <b>Pending Text:</b> <i>${escapeHtml(cfg.pending_text)}</i>`,
-          kb
+          `💰 <b>Bonus Pool &amp; Today OTP Calc</b>\n\n`
+          + `• <b>Active Pool:</b> ${cfg.bonus_pool > 0 ? fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig) : "<i>Pending (৳0)</i>"}\n`
+          + `• <b>Today (${todayKey}):</b> ${todayOtps} OTPs • Paid ${fmtDualCurrency(todayPayout, "BDT", walletConfig)} → <b>${autoPct}%:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}${yLine}\n`
+          + `• <b>Pending Text:</b> <i>${escapeHtml(cfg.pending_text)}</i>`,
+          ikb(rows)
+        );
+      } else if (data === "adm_lb_auto_menu") {
+        const lb = await db.getFreshLeaderboard();
+        const cfg = getLeaderboardConfig(lb);
+        const liveT = formatLiveTime12h(cfg.auto_live_time);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `⚙️ <b>Auto Bonus Pool Schedule</b>\n\n`
+          + `• <b>Auto Mode:</b> ${cfg.auto_pool_enabled ? "🟢 ON" : "🔴 OFF"}\n`
+          + `• <b>OTP Payout Share:</b> <b>${cfg.auto_pool_percent}%</b>\n`
+          + `• <b>Daily Live Time:</b> <b>${liveT} BD</b>\n\n`
+          + `<i>প্রতিদিন ${liveT}-এর আগে ইউজাররা পেন্ডিং টেক্সট দেখবে এবং ঠিক ${liveT}-এ আজকের OTP পে-আউটের ${cfg.auto_pool_percent}% স্বয়ংক্রিয়ভাবে লাইভ হবে।</i>`,
+          ikb([
+            [btn(cfg.auto_pool_enabled ? "🤖 Auto Live: ON" : "🤖 Auto Live: OFF", { callback_data: "adm_lb_auto_pool_toggle", style: cfg.auto_pool_enabled ? "success" : "danger" })],
+            [
+              btn(`📈 Pool % (${cfg.auto_pool_percent}%)`, { callback_data: "adm_lb_set_auto_pct", style: "primary" }),
+              btn(`⏰ Live Time (${liveT})`, { callback_data: "adm_lb_set_live_time", style: "primary" }),
+            ],
+            [btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          ])
         );
       } else if (data === "adm_lb_today_otp_report") {
         const lb = await db.getFreshLeaderboard();
@@ -3768,17 +3906,42 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           ikb(rows)
         );
       } else if (data === "adm_lb_auto_pool_toggle") {
-        const lb = await db.getLeaderboard();
+        const lb = await db.getFreshLeaderboard();
         lb.settings.auto_pool_enabled = lb.settings.auto_pool_enabled === false;
         await db.saveLeaderboard(lb);
         const onNow = lb.settings.auto_pool_enabled !== false;
         const pct = Number(lb.settings.auto_pool_percent ?? 10);
-        await tg.safeEditMessage(chatId, msgId, `✅ Daily Auto <b>${pct}%</b> Leaderboard Pool Rollover is now <b>${onNow ? "🟢 ON" : "🔴 OFF"}</b>.`, ikb([[btn("🏆 Back to Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        const liveT = formatLiveTime12h(lb.settings.auto_live_time);
+        await tg.safeEditMessage(chatId, msgId, `✅ Daily Auto <b>${pct}%</b> Pool (${liveT} BD) is now <b>${onNow ? "🟢 ON" : "🔴 OFF"}</b>.`, ikb([[btn("⚙️ Auto Settings", { callback_data: "adm_lb_auto_menu", style: "primary" }), btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_lb_set_auto_pct") {
-        const lb = await db.getLeaderboard();
-        const curPct = Number(lb.settings?.auto_pool_percent ?? 10);
+        const lb = await db.getFreshLeaderboard();
+        const cfg = getLeaderboardConfig(lb);
+        const curPct = cfg.auto_pool_percent;
+        const liveT = formatLiveTime12h(cfg.auto_live_time);
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_auto_pct" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, `📈 Enter <b>Leaderboard Pool %</b> calculated from daily OTP payouts (Current: <b>${curPct}%</b>, e.g. <code>10</code> or <code>20</code>):\n\nSend /cancel to abort.`);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `📈 <b>Set Daily OTP Payout % for Bonus Pool</b>\n\n• <b>Current:</b> <b>${curPct}%</b>\n• <b>Live Time:</b> <b>${liveT} BD</b>\n\nপ্রতিদিন বট যত OTP পাবে ও পে-আউট করবে, তার এই <b>%</b> প্রতিদিন ঠিক <b>${liveT}</b>-এ বোনাস পুলে যোগ হবে (অন্য সময় যোগ হবে না)।\n\nনিচের বাটন থেকে বাছাই করুন অথবা নিজের সংখ্যা লিখে পাঠান (যেমন <code>10</code> বা <code>15</code>)। বাতিল করতে /cancel।`,
+          ikb([
+            [5, 10, 15].map((v) => btn(v === 10 ? "10% (Default)" : `${v}%`, { callback_data: `adm_lb_quick_auto_pct|${v}`, style: v === curPct ? "success" : "primary" })),
+            [20, 25, 30].map((v) => btn(`${v}%`, { callback_data: `adm_lb_quick_auto_pct|${v}`, style: v === curPct ? "success" : "primary" })),
+            [btn("🔙 Back", { callback_data: "adm_lb_auto_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          ])
+        );
+      } else if (data.startsWith("adm_lb_quick_auto_pct|")) {
+        const val = Math.max(0, Math.min(100, parseFloat(data.split("|")[1]) || 0));
+        const lb = await db.getFreshLeaderboard();
+        lb.settings.auto_pool_percent = Number(val.toFixed(2));
+        await db.saveLeaderboard(lb);
+        const au = await db.getUser(uid); if (au?.pending_action) { au.pending_action = null; await db.saveUser(uid, au); }
+        const liveT = formatLiveTime12h(lb.settings.auto_live_time);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `✅ Daily Leaderboard Pool % set to <b>${lb.settings.auto_pool_percent}%</b>!\n\nপ্রতিদিন ঠিক <b>${liveT} BD</b>-এ সব OTP পে-আউটের <b>${lb.settings.auto_pool_percent}%</b> বোনাস হিসেবে যোগ হবে।`,
+          ikb([[btn("⚙️ Auto Settings", { callback_data: "adm_lb_auto_menu", style: "primary" }), btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
+        );
       } else if (data === "adm_lb_set_live_time") {
         const lb = await db.getFreshLeaderboard();
         const cfg = getLeaderboardConfig(lb);
@@ -4724,7 +4887,28 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     u.pending_action = null; await db.saveUser(uid, u);
     const pool = Number(lb.settings.bonus_pool ?? 500);
     const preview = nums.map((p, i) => `• Top #${i + 1}: <b>${p}%</b> (৳${((pool * p) / 100).toFixed(2)})`).join("\n");
-    await tg.sendMessage(chatId, `✅ Updated Top 5 Percentages!\n\n${preview}`, { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
+    await tg.sendMessage(chatId, `✅ Updated Top 5 Percentages!\n\n${preview}`, { reply_markup: ikb([[btn("🏆 Top 5 Bonus %", { callback_data: "adm_lb_pcts_menu", style: "primary" }), btn("🔙 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
+  } else if (pa.action === "adm_lb_edit_rank_pct" && isAdminUser(uid, env, walletConfig)) {
+    const val = parseFloat(text.trim());
+    if (isNaN(val) || val < 0 || val > 100) {
+      await tg.sendMessage(chatId, "❌ Invalid percentage! Enter a number between <code>0</code> and <code>100</code> (or /cancel).");
+      return new Response("OK");
+    }
+    const idx = Math.max(0, Math.min(4, Number(pa.rank_idx || 0)));
+    const lb = await db.getFreshLeaderboard();
+    const cfg = getLeaderboardConfig(lb);
+    const pcts = [...cfg.rank_percents];
+    pcts[idx] = Number(val.toFixed(2));
+    lb.settings.rank_percents = pcts;
+    await db.saveLeaderboard(lb);
+    u.pending_action = null; await db.saveUser(uid, u);
+    const icons = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣"];
+    const totalPct = Number(pcts.reduce((s, p) => s + Number(p || 0), 0).toFixed(2));
+    await tg.sendMessage(
+      chatId,
+      `✅ <b>Rank #${idx + 1}</b> updated to <b>${pcts[idx]}%</b>!\n\n${pcts.map((p, i) => `${icons[i]} #${i + 1}: <b>${p}%</b>`).join(" • ")}\n📊 <b>Total:</b> ${totalPct}%`,
+      { reply_markup: ikb([[btn("🏆 Top 5 Bonus %", { callback_data: "adm_lb_pcts_menu", style: "primary" }), btn("🔙 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) }
+    );
   } else if (pa.action === "adm_lb_set_auto_pct" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text.trim());
     if (isNaN(val) || val < 0 || val > 100) {
