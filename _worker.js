@@ -1418,7 +1418,8 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null) {
     return false;
   }
   await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [yesterdayKey]);
-  const pool = Math.max(0, Number(lb.settings?.bonus_pool ?? 0));
+  const cfg = getLeaderboardConfig(lb);
+  let pool = Math.max(0, Number(lb.settings?.bonus_pool ?? 0));
   const poolSetDay = String(lb.settings?.pool_set_day || "");
   if (poolSetDay === todayKey) {
     lb.last_payout_day = yesterdayKey;
@@ -1427,7 +1428,10 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null) {
   }
   const lockRes = await db.d1.prepare("INSERT OR IGNORE INTO seen_api_msgs (msg_key, ts) VALUES (?, ?)").bind(`lb_payout_${yesterdayKey}`, now).run();
   if ((lockRes?.meta?.changes || 0) !== 1) return false;
-  const cfg = getLeaderboardConfig(lb);
+  if (cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && poolSetDay !== yesterdayKey) {
+    const yPool = Number(((Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0)) * cfg.auto_pool_percent) / 100).toFixed(2));
+    if (yPool > pool) pool = yPool;
+  }
   const yStats = lb.daily_stats?.[yesterdayKey] || {};
   const top5 = Object.entries(yStats).filter(([, c]) => Number(c) > 0).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 5);
   const winners = [];
@@ -1504,12 +1508,11 @@ async function ensureTodayAutoLivePool(db, lb, walletConfig, now = nowTs()) {
   const bdDate = new Date((now + 6 * 3600) * 1000);
   const todayKey = bdDate.toISOString().slice(0, 10);
   if (String(lb.settings?.pool_set_day || "") === todayKey) return false;
-  if (String(lb.settings?.auto_live_day || "") === todayKey) return false;
   const [lh, lm] = cfg.auto_live_time.split(":").map(Number);
   const nowBdMins = bdDate.getUTCHours() * 60 + bdDate.getUTCMinutes();
   const liveMins = lh * 60 + lm;
   if (nowBdMins < liveMins) {
-    if (Number(lb.settings?.bonus_pool || 0) !== 0) {
+    if (Number(lb.settings?.bonus_pool || 0) !== 0 || lb.settings?.auto_live_day) {
       lb.settings.bonus_pool = 0;
       lb.settings.auto_live_day = "";
       await db.saveLeaderboard(lb);
@@ -1519,10 +1522,13 @@ async function ensureTodayAutoLivePool(db, lb, walletConfig, now = nowTs()) {
   await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey]);
   const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
   const share = Number(((todayPayout * cfg.auto_pool_percent) / 100).toFixed(2));
-  lb.settings.bonus_pool = share;
-  lb.settings.auto_live_day = todayKey;
-  await db.saveLeaderboard(lb);
-  return true;
+  if (Number(lb.settings?.bonus_pool || 0) !== share || String(lb.settings?.auto_live_day || "") !== todayKey) {
+    lb.settings.bonus_pool = share;
+    lb.settings.auto_live_day = todayKey;
+    await db.saveLeaderboard(lb);
+    return true;
+  }
+  return false;
 }
 const DEFAULT_LB_PENDING_TEXT = "ওটিপি কাউন্ট হচ্ছে...";
 const DEFAULT_LB_COUNTING_TEXT = "বোনাস যোগ হবে রাত ১২ টা পর্যন্ত";
@@ -2849,6 +2855,16 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
     if (!lb.daily_service_payouts[ck]) lb.daily_service_payouts[ck] = {};
     const prevSvc = lb.daily_service_payouts[ck][svcName] || { otps: 0, payout: 0 };
     lb.daily_service_payouts[ck][svcName] = { otps: Number(prevSvc.otps || 0) + 1, payout: Number((Number(prevSvc.payout || 0) + rate).toFixed(4)) };
+    const lbCfg = getLeaderboardConfig(lb);
+    if (lbCfg.enabled && lbCfg.auto_pool_enabled && lbCfg.auto_pool_percent > 0 && String(lb.settings?.pool_set_day || "") !== ck) {
+      const bdDt = new Date((now + 6 * 3600) * 1000);
+      const nowBdMins = bdDt.getUTCHours() * 60 + bdDt.getUTCMinutes();
+      const [lh, lm] = lbCfg.auto_live_time.split(":").map(Number);
+      if (nowBdMins >= (lh * 60 + lm)) {
+        lb.settings.bonus_pool = Number(((lb.daily_payouts[ck] * lbCfg.auto_pool_percent) / 100).toFixed(2));
+        lb.settings.auto_live_day = ck;
+      }
+    }
     const bgOps = [db.saveUser(buyerId, userData), db.saveLeaderboard(lb)];
     if (userData.referred_by && String(userData.referred_by) !== String(buyerId)) {
       const comm = Number((rate * (Number(walletConfig.referral_percent ?? 5) / 100)).toFixed(4));
@@ -3760,17 +3776,15 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           ],
           [
             btn(cfg.enabled ? "🟢 Status: ON" : "🔴 Status: OFF", { callback_data: "adm_lb_toggle", style: cfg.enabled ? "success" : "danger" }),
-            btn("✏️ Counting Text", { callback_data: "adm_lb_set_counting_text", style: "primary" }),
+            btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back }),
           ],
-          [btn("✏️ Pending Text", { callback_data: "adm_lb_set_pending_text", style: "primary" })],
-          [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
+        const subStatusLine = cfg.bonus_pool > 0 ? `\n  <i>⏳ ${escapeHtml(cfg.counting_text)}</i>` : "";
         await tg.safeEditMessage(
           chatId,
           msgId,
           `🏆 <b>Leaderboard Manage</b> <i>(24h • Top 10 • Top 5 Bonus)</i>\n\n`
-          + `• <b>Active Pool:</b> ${liveStateTxt}\n`
-          + `  <i>⏳ ${escapeHtml(cfg.counting_text)}</i>\n`
+          + `• <b>Active Pool:</b> ${liveStateTxt}${subStatusLine}\n`
           + `• <b>Today OTPs:</b> <b>${todayOtps}</b> • <b>Paid:</b> ${fmtDualCurrency(todayPayout, "BDT", walletConfig)}\n`
           + `• <b>Today ${autoPct}% Pool Calc:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}\n`
           + `• <b>Top 5 Split:</b> <code>${pctSummary}</code>\n\n`
@@ -3889,11 +3903,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           ...(cfg.bonus_pool > 0 ? [btn("🗑️ Set Pending (৳0)", { callback_data: "adm_lb_remove_pool", style: "danger" })] : []),
         ]);
         rows.push([
-          btn(`📊 Today OTP Breakdown`, { callback_data: "adm_lb_today_otp_report", style: "primary" }),
+          btn("✏️ Pending Text", { callback_data: "adm_lb_set_pending_text", style: "primary" }),
           btn("✏️ Counting Text", { callback_data: "adm_lb_set_counting_text", style: "primary" }),
         ]);
-        rows.push([btn("✏️ Pending Text", { callback_data: "adm_lb_set_pending_text", style: "primary" })]);
-        rows.push([btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        rows.push([
+          btn("📊 Today OTP Breakdown", { callback_data: "adm_lb_today_otp_report", style: "primary" }),
+          btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back }),
+        ]);
         const yLine = yOtps > 0 ? `\n• <b>Yesterday (${yesterdayKey}):</b> ${yOtps} OTPs • Paid ${fmtDualCurrency(yPayout, "BDT", walletConfig)} → <b>${autoPct}%:</b> ${fmtDualCurrency(yShare, "BDT", walletConfig)}` : "";
         await tg.safeEditMessage(
           chatId,
@@ -3901,7 +3917,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           `💰 <b>Bonus Pool &amp; Today OTP Calc</b>\n\n`
           + `• <b>Active Pool:</b> ${cfg.bonus_pool > 0 ? fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig) : "<i>Pending (৳0)</i>"}\n`
           + `• <b>Today (${todayKey}):</b> ${todayOtps} OTPs • Paid ${fmtDualCurrency(todayPayout, "BDT", walletConfig)} → <b>${autoPct}%:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}${yLine}\n`
-          + `• <b>Pending Text:</b> <i>${escapeHtml(cfg.pending_text)}</i>`,
+          + `• <b>Pending Text</b> <i>(বোনাসের আগে)</i>: <i>${escapeHtml(cfg.pending_text)}</i>\n`
+          + `• <b>Counting Text</b> <i>(বোনাসের পর)</i>: <i>${escapeHtml(cfg.counting_text)}</i>`,
           ikb(rows)
         );
       } else if (data === "adm_lb_auto_menu") {
@@ -3915,7 +3932,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           + `• <b>Auto Mode:</b> ${cfg.auto_pool_enabled ? "🟢 ON" : "🔴 OFF"}\n`
           + `• <b>OTP Payout Share:</b> <b>${cfg.auto_pool_percent}%</b>\n`
           + `• <b>Daily Live Time:</b> <b>${liveT} BD</b>\n\n`
-          + `<i>প্রতিদিন ${liveT}-এর আগে ইউজাররা পেন্ডিং টেক্সট দেখবে এবং ঠিক ${liveT}-এ আজকের OTP পে-আউটের ${cfg.auto_pool_percent}% স্বয়ংক্রিয়ভাবে লাইভ হবে।</i>`,
+          + `<i>প্রতিদিন ${liveT}-এর আগে পেন্ডিং টেক্সট দেখাবে; ${liveT}-এ ১২:০০ AM থেকে জমা হওয়া সব OTP পে-আউটের ${cfg.auto_pool_percent}% লাইভ হবে এবং রাত ১২:০০ AM পর্যন্ত আসা প্রতিটি নতুন OTP-র ${cfg.auto_pool_percent}% এর সাথে যোগ হতে থাকবে।</i>`,
           ikb([
             [btn(cfg.auto_pool_enabled ? "🤖 Auto Live: ON" : "🤖 Auto Live: OFF", { callback_data: "adm_lb_auto_pool_toggle", style: cfg.auto_pool_enabled ? "success" : "danger" })],
             [
