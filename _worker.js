@@ -1525,12 +1525,14 @@ async function ensureTodayAutoLivePool(db, lb, walletConfig, now = nowTs()) {
   return true;
 }
 const DEFAULT_LB_PENDING_TEXT = "ওটিপি কাউন্ট হচ্ছে...";
+const DEFAULT_LB_COUNTING_TEXT = "বোনাস যোগ হবে রাত ১২ টা পর্যন্ত";
 function getLeaderboardConfig(lb) {
   const st = lb?.settings || {};
   const bonusPool = Math.max(0, Number(st.bonus_pool ?? 0));
   const rawPcts = Array.isArray(st.rank_percents) && st.rank_percents.length >= 5 ? st.rank_percents : [40, 30, 20, 6, 4];
   const rankPercents = rawPcts.slice(0, 5).map((x) => Math.max(0, Number(x || 0)));
   const pendingText = String(st.pending_text || "").trim() || DEFAULT_LB_PENDING_TEXT;
+  const countingText = String(st.counting_text || "").trim() || DEFAULT_LB_COUNTING_TEXT;
   return {
     enabled: st.enabled !== false,
     bonus_pool: bonusPool,
@@ -1540,6 +1542,7 @@ function getLeaderboardConfig(lb) {
     auto_live_day: String(st.auto_live_day || ""),
     rank_percents: rankPercents,
     pending_text: pendingText,
+    counting_text: countingText,
     top_display_count: 10,
     top_winners_count: 5,
     reward_text: st.reward_text || "",
@@ -1634,6 +1637,7 @@ async function getLeaderboardAppData(db, uid, tg = null) {
     today_auto_pool: todayAutoPool,
     rank_percents: cfg.rank_percents,
     pending_text: cfg.pending_text,
+    counting_text: cfg.counting_text,
     cycle: ci,
     requirements: cfg.requirements,
     top10,
@@ -1666,7 +1670,7 @@ async function formatLeaderboardMessage(db, uid, tg = null) {
   const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
   const hasPool = Number(data.bonus_pool || 0) > 0;
   const bonusHeader = hasPool
-    ? `<blockquote>🎁 <b>TODAY BONUS POOL: ${fmtCurrency(data.bonus_pool, cur, wc, { code: true })}</b>\n<i>⏳ ওটিপি কাউন্ট হচ্ছে... (রাত ১২:০০ AM পর্যন্ত)</i>\n\n`
+    ? `<blockquote>🎁 <b>TODAY BONUS POOL: ${fmtCurrency(data.bonus_pool, cur, wc, { code: true })}</b>\n<i>⏳ ${escapeHtml(data.counting_text || DEFAULT_LB_COUNTING_TEXT)}</i>\n\n`
       + data.rank_percents.map((pct, i) => `${medals[i]} <b>#${i + 1}:</b> ${fmtCurrency((data.bonus_pool * pct) / 100, cur, wc)} (${pct}%)`).join("\n")
       + `</blockquote>\n`
     : `<blockquote>🎁 <b>TODAY BONUS</b>\n📊 <i>${escapeHtml(data.pending_text || DEFAULT_LB_PENDING_TEXT)}</i>\n🏅 <i>Top 5 Split: ${data.rank_percents.join("% / ")}% (Auto credit 12:00 AM)</i></blockquote>\n`;
@@ -1929,10 +1933,11 @@ function renderBoard(data){
     const pool = Number(data.bonus_pool || 0);
     const rawPending = String(data.pending_text || "").trim();
     const pendingMsg = (!rawPending || rawPending === "আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে") ? "ওটিপি কাউন্ট হচ্ছে..." : rawPending;
+    const countingMsg = String(data.counting_text || "").trim() || "বোনাস যোগ হবে রাত ১২ টা পর্যন্ত";
     const poolEl = document.getElementById("poolTxt");
     if (pool > 0) {
       poolEl.innerHTML = '🏆 TODAY BONUS: <span style="color:#fff">' + fmtMoney(pool) + ' ' + curCode + '</span>'
-        + '<div class="pool-counting"><span class="pool-dot" style="background:#34d399;box-shadow:0 0 8px #34d399;width:6px;height:6px"></span>ওটিপি কাউন্ট হচ্ছে... (রাত ১২টা পর্যন্ত)</div>';
+        + '<div class="pool-counting"><span class="pool-dot" style="background:#34d399;box-shadow:0 0 8px #34d399;width:6px;height:6px"></span>' + esc(countingMsg) + '</div>';
     } else {
       poolEl.innerHTML = '<span class="pool-pending"><span class="pool-dot"></span>' + esc(pendingMsg) + '</span>';
     }
@@ -3755,8 +3760,9 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           ],
           [
             btn(cfg.enabled ? "🟢 Status: ON" : "🔴 Status: OFF", { callback_data: "adm_lb_toggle", style: cfg.enabled ? "success" : "danger" }),
-            btn("✏️ Pending Text", { callback_data: "adm_lb_set_pending_text", style: "primary" }),
+            btn("✏️ Counting Text", { callback_data: "adm_lb_set_counting_text", style: "primary" }),
           ],
+          [btn("✏️ Pending Text", { callback_data: "adm_lb_set_pending_text", style: "primary" })],
           [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
         await tg.safeEditMessage(
@@ -3764,7 +3770,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           msgId,
           `🏆 <b>Leaderboard Manage</b> <i>(24h • Top 10 • Top 5 Bonus)</i>\n\n`
           + `• <b>Active Pool:</b> ${liveStateTxt}\n`
-          + `  <i>⏳ কাউন্ট হচ্ছে... (রাত ১২:০০ AM পর্যন্ত আজকের OTP কাউন্ট চলবে)</i>\n`
+          + `  <i>⏳ ${escapeHtml(cfg.counting_text)}</i>\n`
           + `• <b>Today OTPs:</b> <b>${todayOtps}</b> • <b>Paid:</b> ${fmtDualCurrency(todayPayout, "BDT", walletConfig)}\n`
           + `• <b>Today ${autoPct}% Pool Calc:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}\n`
           + `• <b>Top 5 Split:</b> <code>${pctSummary}</code>\n\n`
@@ -3884,8 +3890,9 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         ]);
         rows.push([
           btn(`📊 Today OTP Breakdown`, { callback_data: "adm_lb_today_otp_report", style: "primary" }),
-          btn("✏️ Pending Text", { callback_data: "adm_lb_set_pending_text", style: "primary" }),
+          btn("✏️ Counting Text", { callback_data: "adm_lb_set_counting_text", style: "primary" }),
         ]);
+        rows.push([btn("✏️ Pending Text", { callback_data: "adm_lb_set_pending_text", style: "primary" })]);
         rows.push([btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         const yLine = yOtps > 0 ? `\n• <b>Yesterday (${yesterdayKey}):</b> ${yOtps} OTPs • Paid ${fmtDualCurrency(yPayout, "BDT", walletConfig)} → <b>${autoPct}%:</b> ${fmtDualCurrency(yShare, "BDT", walletConfig)}` : "";
         await tg.safeEditMessage(
@@ -4091,6 +4098,33 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await db.saveLeaderboard(lb);
         const u = await db.getUser(uid); if (u) { u.pending_action = null; await db.saveUser(uid, u); }
         await tg.safeEditMessage(chatId, msgId, `✅ Pending bonus text reset to default:\n\n📊 <i>${escapeHtml(DEFAULT_LB_PENDING_TEXT)}</i>`, ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data === "adm_lb_set_counting_text") {
+        const lb = await db.getFreshLeaderboard();
+        const cfg = getLeaderboardConfig(lb);
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_counting_text" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(
+          chatId,
+          `✏️ <b>Custom Bonus Counting Text</b>\n\nবোনাস যোগ হওয়ার পর মিনি অ্যাপ ও লিডারবোর্ডে ছোট যে লেখাটি দেখাবে তা এখান থেকে পরিবর্তন করতে পারবেন।\n\n• <b>Current:</b> <i>${escapeHtml(cfg.counting_text)}</i>\n• <b>Default:</b> <i>${escapeHtml(DEFAULT_LB_COUNTING_TEXT)}</i>\n\nনিচের বাটন থেকে বাছাই করুন অথবা নিজের মতো টেক্সট লিখে পাঠান (ডিফল্টে ফিরতে <code>reset</code> লিখুন)। বাতিল করতে /cancel।`,
+          {
+            reply_markup: ikb([
+              [btn("⚡ ওটিপি কাউন্ট হচ্ছে রাত ১২ টা পর্যন্ত", { callback_data: "adm_lb_quick_counting_text", style: "success" })],
+              [btn("🔄 Reset Default (বোনাস যোগ হবে রাত ১২ টা পর্যন্ত)", { callback_data: "adm_lb_reset_counting_text", style: "danger" })],
+              [btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+            ]),
+          }
+        );
+      } else if (data === "adm_lb_quick_counting_text") {
+        const lb = await db.getFreshLeaderboard();
+        lb.settings.counting_text = "ওটিপি কাউন্ট হচ্ছে রাত ১২ টা পর্যন্ত";
+        await db.saveLeaderboard(lb);
+        const u = await db.getUser(uid); if (u?.pending_action) { u.pending_action = null; await db.saveUser(uid, u); }
+        await tg.safeEditMessage(chatId, msgId, `✅ Bonus counting text updated to:\n\n⏳ <i>${escapeHtml(lb.settings.counting_text)}</i>`, ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data === "adm_lb_reset_counting_text") {
+        const lb = await db.getFreshLeaderboard();
+        lb.settings.counting_text = "";
+        await db.saveLeaderboard(lb);
+        const u = await db.getUser(uid); if (u?.pending_action) { u.pending_action = null; await db.saveUser(uid, u); }
+        await tg.safeEditMessage(chatId, msgId, `✅ Bonus counting text reset to default:\n\n⏳ <i>${escapeHtml(DEFAULT_LB_COUNTING_TEXT)}</i>`, ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_lb_set_pool") {
         const lb = await db.getFreshLeaderboard();
         const cfg = getLeaderboardConfig(lb);
@@ -4934,6 +4968,19 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     u.pending_action = null; await db.saveUser(uid, u);
     const shown = isReset ? DEFAULT_LB_PENDING_TEXT : lb.settings.pending_text;
     await tg.sendMessage(chatId, `✅ Leaderboard pending text ${isReset ? "reset to default" : "updated"}!\n\n📊 <i>${escapeHtml(shown)}</i>`, { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
+  } else if (pa.action === "adm_lb_set_counting_text" && isAdminUser(uid, env, walletConfig)) {
+    const val = text.trim();
+    if (!val) {
+      await tg.sendMessage(chatId, "❌ Empty text. Send your custom counting text (or <code>reset</code> / /cancel).");
+      return new Response("OK");
+    }
+    const lb = await db.getFreshLeaderboard();
+    const isReset = val.toLowerCase() === "reset";
+    lb.settings.counting_text = isReset ? "" : val.slice(0, 220);
+    await db.saveLeaderboard(lb);
+    u.pending_action = null; await db.saveUser(uid, u);
+    const shown = isReset ? DEFAULT_LB_COUNTING_TEXT : lb.settings.counting_text;
+    await tg.sendMessage(chatId, `✅ Bonus counting text ${isReset ? "reset to default" : "updated"}!\n\n⏳ <i>${escapeHtml(shown)}</i>`, { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
   } else if (pa.action === "adm_lb_set_pool" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text.trim());
     if (isNaN(val) || val < 0) {
