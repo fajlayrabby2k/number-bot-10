@@ -1147,6 +1147,21 @@ async function ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig) {
   return false;
 }
 
+function getMethodVideoUrl(walletConfig, svc) {
+  if (walletConfig?.method_videos_enabled === false || !svc) return "";
+  const map = walletConfig?.method_videos || {};
+  const norm = normalizeServiceName(svc);
+  let u = map[svc] || map[norm] || "";
+  if (!u) {
+    const low = String(norm).toLowerCase();
+    for (const [k, v] of Object.entries(map)) {
+      if (k !== "__default__" && k.toLowerCase() === low && v) { u = v; break; }
+    }
+  }
+  const s = String(u || "").trim();
+  return /^https?:\/\//i.test(s) ? s : "";
+}
+
 async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, walletConfig, platforms, ctx = null) {
   if (isServiceCountryHidden(walletConfig, svc, ccode)) {
     const notice = `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.trash, "🚫")} Numbers Temporarily Unavailable</b>\n\n${getPlatformEmojiHtml(svc, platforms)} <b>Service:</b> ${svc}\n${getCountryFlagEmoji(ccode)} <b>Country:</b> ${getCountryDisplayName(ccode)}\n\nPlease select another country!</blockquote>`;
@@ -1183,6 +1198,8 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
   const [dial] = splitCountryProvider(ccode);
   const msgHtml = `<blockquote><b>╭──────── ⋆⋅☆⋅⋆ ────────╮</b>\n<b>  ${getCountryFlagEmoji(dial)} ${getCountryDisplayName(ccode)} Fresh Number</b>\n<b>   ${getPlatformEmojiHtml(svc, platforms)} ${svc} • <tg-emoji emoji-id="5978841844673416652">⏳</tg-emoji> ${Math.round(holdSec / 60)}M</b>\n<b>   <tg-emoji emoji-id="6282702779341346176">🔄</tg-emoji> Refreshed: ${new Date().toLocaleTimeString("en-US", { hour12: true })}</b>\n<b>╰──────── ⋆⋅☆⋅⋆ ────────╯</b></blockquote>`;
   const rows = fullNums.map((n) => [btn(n, { copy_text: n, icon_custom_emoji_id: CUSTOM_EMOJIS.number_copy, style: "success" })]);
+  const methodVideoUrl = getMethodVideoUrl(walletConfig, svc);
+  if (methodVideoUrl) rows.push([btn(`📹 ${svc} Method video`, { url: methodVideoUrl, style: "primary" })]);
   const rowB = [];
   if (rem.length) rowB.push(btn("🔄 Change", { callback_data: `refresh|${svc}|${ccode}`, icon_custom_emoji_id: "6282702779341346176" }));
   rowB.push(btn("🌍 Country", { callback_data: `country_list|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.globe }));
@@ -1254,6 +1271,8 @@ async function deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, qty, wa
   const otpGroupUrl = walletConfig?.channel_logs?.otp_group?.channel_url || "";
   const caption = `<blockquote><b>🟢 Bulk Numbers Delivered</b>\n\n${getPlatformEmojiHtml(svc, platforms)} <b>Service:</b> ${escapeHtml(svc)}\n${getCountryFlagEmoji(dial)} <b>Country:</b> ${escapeHtml(getCountryDisplayName(ccode))}\n📦 <b>Quantity:</b> ${fullNums.length} numbers\n⏳ <b>Hold Time:</b> ${Math.round(holdSec / 60)} minutes</blockquote>`;
   const bulkBtns = [];
+  const bulkMethodUrl = getMethodVideoUrl(walletConfig, svc);
+  if (bulkMethodUrl) bulkBtns.push([btn(`📹 ${svc} Method video`, { url: bulkMethodUrl, style: "primary" })]);
   if (walletConfig?.show_check_otp_btn !== false && walletConfig?.otp_inbox_api?.enabled && (walletConfig.otp_inbox_api.apis || []).some((a) => a.enabled)) {
     bulkBtns.push([btn("📩 Check OTP", { callback_data: "user_check_otp", style: "primary" })]);
   }
@@ -1744,7 +1763,12 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   ]);
   const events = evRes?.results || [];
   const groups = new Map();
-  const svcSet = new Set(Object.keys(platforms || {}));
+  const svcSet = new Set();
+  for (const [sName, cmap] of Object.entries(summary || {})) {
+    let total = 0;
+    for (const [c, cnt] of Object.entries(cmap || {})) if (!isServiceCountryHidden(walletConfig, sName, c)) total += Number(cnt || 0);
+    if (total > 0) svcSet.add(normalizeServiceName(sName));
+  }
   let latestEv = null;
 
   for (const ev of events) {
@@ -1752,7 +1776,6 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     const svc = normalizeServiceName(ev.service || "Unknown");
     if (isServiceCountryHidden(walletConfig, svc, cRaw) || isCountryHidden(walletConfig, cRaw)) continue;
     if (!latestEv || Number(ev.ts || 0) >= Number(latestEv.ts || 0)) latestEv = ev;
-    svcSet.add(svc);
     const [dial] = splitCountryProvider(cRaw);
     const baseCountry = dial || cRaw;
     const gKey = `${baseCountry}|${svc}`;
@@ -1853,7 +1876,7 @@ function renderTrafficAppHtml() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>Live Traffic</title>
+<title>Nexor Traffic</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
@@ -1952,7 +1975,7 @@ function renderTrafficAppHtml() {
       <div class="hero-l">
         <button class="icon-btn" onclick="loadTraffic(true)" title="Refresh">🔄</button>
         <div class="brand-ring">📊</div>
-        <div class="brand-title">ROXY <span>Traffic</span></div>
+        <div class="brand-title">Nexor <span>Traffic</span></div>
       </div>
       <div class="hero-r">
         <span class="crown">👑</span>
@@ -2135,6 +2158,7 @@ function rowHtml(r){
 }
 function renderView(data){
   const plats = data.platforms || [];
+  if (activePlat !== "ALL" && !plats.includes(activePlat)) activePlat = "ALL";
   document.getElementById("platPills").innerHTML =
     '<button class="pill '+(activePlat==="ALL"?"active":"")+'" data-plat="ALL">⊞ All Platforms</button>'
     + plats.map((p) => '<button class="pill '+(activePlat===p?"active":"")+'" data-plat="'+esc(p)+'">'+svcBadge(p)+' '+esc(p)+'</button>').join("");
@@ -2800,7 +2824,41 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.sendMessage(chatId, "💬 Send your message for Admin Support (or /cancel):");
     } else if (isAdminUser(uid, env, walletConfig)) {
       if (data === "adm_panel") await tg.safeEditMessage(chatId, msgId, "👑 <b>Admin Control Hub</b>", adminPanelKb(uid, env, walletConfig));
-      else if (data === "adm_menu_platforms") await tg.safeEditMessage(chatId, msgId, "🌐 <b>Platforms, Services & Providers</b>", ikb([[btn("🌐 Manage Services", { callback_data: "adm_platforms_menu", style: "success" }), btn("📦 Manage Providers", { callback_data: "adm_providers_menu" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      else if (data === "adm_menu_platforms") await tg.safeEditMessage(chatId, msgId, "🌐 <b>Platforms, Services & Providers</b>", ikb([[btn("🌐 Manage Services", { callback_data: "adm_platforms_menu", style: "success" }), btn("📦 Manage Providers", { callback_data: "adm_providers_menu" })], [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      else if (data === "adm_method_videos_menu") {
+        const enabled = walletConfig?.method_videos_enabled !== false;
+        const mv = walletConfig?.method_videos || {};
+        const svcs = [...new Set([...Object.keys(platforms || {}), ...Object.keys(mv).filter((k) => k !== "__default__")])];
+        const rows = [[btn(enabled ? "🟢 Method Video: ON" : "🔴 Method Video: OFF", { callback_data: "adm_mv_toggle", style: enabled ? "success" : "danger" })]];
+        for (let i = 0; i < svcs.length; i += 2) {
+          rows.push(svcs.slice(i, i + 2).map((s) => btn(`${mv[s] ? "✅" : "📹"} ${s}`, { callback_data: `adm_mv_svc|${s}`, style: mv[s] ? "success" : "primary" })));
+        }
+        rows.push([btn("🔙 Back", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        await tg.safeEditMessage(chatId, msgId, `📹 <b>Method Video Links</b>\n\nযেকোনো সার্ভিস সিলেক্ট করে তার <b>Method video</b> লিংক সেট করুন।\n<i>শুধুমাত্র যেসব সার্ভিসে লিংক যোগ করা হবে, কেবল সেই সার্ভিসের নাম্বার নেওয়ার সময় নিচে <code>📹 Service Method video</code> দেখাবে (ডিফল্ট কোনো ভিডিও দেখাবে না)।</i>`, ikb(rows));
+      } else if (data === "adm_mv_toggle") {
+        walletConfig.method_videos_enabled = walletConfig?.method_videos_enabled === false;
+        await db.saveWalletConfig(walletConfig);
+        const onNow = walletConfig.method_videos_enabled !== false;
+        await tg.safeEditMessage(chatId, msgId, `✅ Method Video button is now <b>${onNow ? "🟢 ON" : "🔴 OFF"}</b>.`, ikb([[btn("🔙 Back to Method Videos", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data.startsWith("adm_mv_svc|")) {
+        const svc = data.slice("adm_mv_svc|".length);
+        const cur = walletConfig?.method_videos?.[svc] || "";
+        const kb = ikb([
+          [btn("✏️ Set / Change Video Link", { callback_data: `adm_mv_set|${svc}`, style: "success" })],
+          ...(cur ? [[btn("🗑️ Remove Video Link", { callback_data: `adm_mv_del|${svc}`, style: "danger" })]] : []),
+          [btn("🔙 Back", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+        ]);
+        await tg.safeEditMessage(chatId, msgId, `📹 <b>${escapeHtml(svc)} Method Video</b>\n\n• <b>Current Link:</b> ${cur ? `<code>${escapeHtml(cur)}</code>` : "<i>Not Set (Hidden from users)</i>"}`, kb);
+      } else if (data.startsWith("adm_mv_set|")) {
+        const svc = data.slice("adm_mv_set|".length);
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_method_video", service: svc }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `📹 Send the <b>Method video URL</b> for <b>${escapeHtml(svc)}</b> (e.g. Telegram/YouTube link starting with <code>https://</code>):\n\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_mv_del|")) {
+        const svc = data.slice("adm_mv_del|".length);
+        if (walletConfig.method_videos) delete walletConfig.method_videos[svc];
+        await db.saveWalletConfig(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, `🗑️ Removed Method video link for <b>${escapeHtml(svc)}</b>.`, ikb([[btn("🔙 Back to Method Videos", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      }
       else if (data === "adm_platforms_menu") {
         const rows = Object.keys(platforms).map((p) => [btn(`🗑️ ${p}`, { callback_data: `adm_del_plat_confirm|${p}`, style: "danger" })]);
         rows.push([btn("➕ Add New Service", { callback_data: "adm_add_platform", style: "success" })]);
@@ -3128,7 +3186,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         }
       } else if (data === "adm_menu_numbers") {
         const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
-        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)`, ikb([[btn("Add Numbers", { callback_data: "adm_add", style: "success" }), btn("Remove Numbers", { callback_data: "adm_remove", style: "danger" })], [btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })], [btn("Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })], [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)`, ikb([[btn("Add Numbers", { callback_data: "adm_add", style: "success" }), btn("Remove Numbers", { callback_data: "adm_remove", style: "danger" })], [btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })], [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn("Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })], [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_set_hold_time") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_hold_time" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `⏳ Enter new <b>Number Hold Time</b> in minutes (current: <b>${Math.round(getHoldSeconds(walletConfig) / 60)}M</b>, e.g. <code>30</code> or <code>60</code>):\n\nSend /cancel to abort.`);
@@ -3645,7 +3703,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       }
       for (const [ck, list] of Object.entries(grouped)) added += await db.addNumbers(pa.service, ck, list);
       u.pending_action = null; await db.saveUser(uid, u);
-      await tg.sendMessage(chatId, `✅ Added <b>${added}</b> numbers to <b>${escapeHtml(pa.service)}</b>!`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
+      const hasMvF = Boolean(getMethodVideoUrl(walletConfig, pa.service));
+      await tg.sendMessage(chatId, `✅ Added <b>${added}</b> numbers to <b>${escapeHtml(pa.service)}</b>!\n📹 <b>Method Video:</b> ${hasMvF ? "✅ Set" : "<i>Not Set (Optional)</i>"}`, {
+        reply_markup: ikb([
+          [btn(`📹 ${hasMvF ? "Change" : "Add"} ${pa.service} Method Video`, { callback_data: `adm_mv_set|${pa.service}`, style: "primary" })],
+          [btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+        ]),
+      });
     }
     return new Response("OK");
   }
@@ -3659,7 +3723,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     }
     for (const [ck, list] of Object.entries(grouped)) added += await db.addNumbers(pa.service, ck, list);
     u.pending_action = null; await db.saveUser(uid, u);
-    await tg.sendMessage(chatId, `✅ Added <b>${added}</b> numbers to <b>${escapeHtml(pa.service)}</b>!`);
+    const hasMvT = Boolean(getMethodVideoUrl(walletConfig, pa.service));
+    await tg.sendMessage(chatId, `✅ Added <b>${added}</b> numbers to <b>${escapeHtml(pa.service)}</b>!\n📹 <b>Method Video:</b> ${hasMvT ? "✅ Set" : "<i>Not Set (Optional)</i>"}`, {
+      reply_markup: ikb([
+        [btn(`📹 ${hasMvT ? "Change" : "Add"} ${pa.service} Method Video`, { callback_data: `adm_mv_set|${pa.service}`, style: "primary" })],
+        [btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+      ]),
+    });
   } else if ((pa.action === "adm_add_country" || pa.action === "adm_add_cty_type") && isAdminUser(uid, env, walletConfig)) {
     const hasPipe = text.includes("|");
     let code = "", name = "";
@@ -4012,6 +4082,20 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Added required channel/group: <code>${escapeHtml(entry.id)}</code>\n\nAll non-admin users must now join this to use the bot!`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
+  } else if (pa.action === "adm_set_method_video" && isAdminUser(uid, env, walletConfig)) {
+    const link = text.trim();
+    if (!/^https?:\/\/\S+$/i.test(link)) {
+      await tg.sendMessage(chatId, "❌ Invalid link. Must start with <code>https://</code> or <code>http://</code>. Try again or /cancel.");
+      return new Response("OK");
+    }
+    const svc = pa.service || "";
+    if (!svc) { u.pending_action = null; await db.saveUser(uid, u); return new Response("OK"); }
+    if (!walletConfig.method_videos || typeof walletConfig.method_videos !== "object") walletConfig.method_videos = {};
+    walletConfig.method_videos[svc] = link;
+    if (walletConfig.method_videos_enabled === undefined) walletConfig.method_videos_enabled = true;
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ Method video link for <b>${escapeHtml(svc)}</b> saved!\n<code>${escapeHtml(link)}</code>`, { reply_markup: ikb([[btn("📹 Method Videos", { callback_data: "adm_method_videos_menu" })]]) });
   } else if (pa.action === "adm_set_otp_group_url" && isAdminUser(uid, env, walletConfig)) {
     const link = text.trim();
     if (!/^https?:\/\/t\.me\//i.test(link)) { await tg.sendMessage(chatId, "❌ Invalid Telegram link. Must start with <code>https://t.me/</code>. Try again or /cancel."); return new Response("OK"); }
