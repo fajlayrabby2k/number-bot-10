@@ -2502,7 +2502,7 @@ function fnvHash(str) {
   return (h >>> 0).toString(36);
 }
 
-async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, service, otpCode, smsBody = "") {
+async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, service, otpCode, smsBody = "", eventTag = "") {
   const cleanNum = String(number || "").replace(/[^\d]/g, "");
   if (!cleanNum) return false;
   const codeStr = String(otpCode || "N/A").trim() || "N/A", now = nowTs();
@@ -2522,8 +2522,9 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
   }
 
   const buyerId = matched.user_id, displayNum = (matched.number || cleanNum).replace(/^\+/, "");
-  const dedupePart = codeStr !== "N/A" ? `code|${codeStr}` : `sms|${fnvHash(smsBody)}`;
-  const lockKey = `otp_lock|${buyerId}|${displayNum}|${dedupePart}`;
+  const cleanTag = String(eventTag || "").trim();
+  const rowSig = `${cleanTag}|${codeStr}|${fnvHash(smsBody)}`;
+  const lockKey = `otp_lock|${buyerId}|${displayNum}|${rowSig}`;
   const lockRes = await db.d1.prepare("INSERT OR IGNORE INTO seen_api_msgs (msg_key, ts) VALUES (?, ?)").bind(lockKey, now).run();
   if ((lockRes?.meta?.changes || 0) === 0) return false;
 
@@ -2533,18 +2534,19 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
   if (userData) {
     if (!userData.otps || Array.isArray(userData.otps)) userData.otps = {};
     const ex = userData.otps[displayNum];
-    const prevCodes = Array.isArray(ex?.codes) ? [...ex.codes] : (ex?.code && ex.code !== "N/A" ? [ex.code] : []);
-    const prevSms = Array.isArray(ex?.sms_list) ? [...ex.sms_list] : (ex?.sms ? [ex.sms] : []);
-    if (codeStr !== "N/A" ? prevCodes.includes(codeStr) : prevSms.includes(smsBody)) return false;
+    const prevEvents = Array.isArray(ex?.events) ? [...ex.events] : [];
+    if (prevEvents.includes(rowSig)) return false;
+    if (!cleanTag && ex && ex.code === codeStr && ex.sms === smsBody) return false;
 
-    if (codeStr !== "N/A") prevCodes.push(codeStr);
-    if (smsBody) prevSms.push(smsBody);
+    const prevCodes = Array.isArray(ex?.codes) ? [...ex.codes] : (ex?.code && ex.code !== "N/A" ? [ex.code] : []);
+    if (codeStr !== "N/A" && !prevCodes.includes(codeStr)) prevCodes.push(codeStr);
+    prevEvents.push(rowSig);
     userData.otps[displayNum] = {
       code: codeStr,
       sms: smsBody,
       time: now,
       codes: prevCodes.slice(-30),
-      sms_list: prevSms.slice(-15),
+      events: prevEvents.slice(-40),
     };
     const rate = getRewardRate(walletConfig, svcName, countryCode, userData);
     userData.balance = Number(((userData.balance || 0) + rate).toFixed(2));
@@ -2677,7 +2679,7 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
       }
       const parsed = [];
       for (const r of rows) {
-        let num = "", svc = "Unknown", sms = "", dt = "";
+        let num = "", svc = "Unknown", sms = "", dt = "", rowId = "";
         if (Array.isArray(r)) {
           if (r.length === 4 && /^\d{7,16}$/.test(String(r[1] || "").replace(/[^\d]/g, "")) && !/^\d{4}-\d{2}-\d{2}/.test(String(r[0] || ""))) {
             svc = String(r[0] || "Unknown");
@@ -2695,11 +2697,13 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
           svc = String(r.cli || r.service || r.app || r.sender || "Unknown");
           sms = String(r.message || r.sms || r.text || r.msg || r.body || "");
           dt = String(r.dt || r.time || r.date || "");
+          rowId = String(r.id || r.msg_id || r.uid || "");
         }
         if (!num || !sms) continue;
         const clean = num.replace(/[^\d]/g, "");
         const extractedCode = extractOtpCode(sms, [clean]) || "N/A";
-        parsed.push({ num, svc, sms, dt, clean, extractedCode, key: `${api.id}|${clean}|${dt}|${extractedCode}|${fnvHash(sms)}` });
+        const eventTag = dt ? (rowId ? `${dt}#${rowId}` : dt) : rowId;
+        parsed.push({ num, svc, sms, dt, clean, extractedCode, eventTag, key: `${api.id}|${clean}|${eventTag}|${extractedCode}|${fnvHash(sms)}` });
       }
       const seenSet = await db.getSeenApiKeysSet(parsed.map((p) => p.key));
       const unseen = parsed.filter((p) => !seenSet.has(p.key));
@@ -2710,24 +2714,15 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
       }
       let apiDelivered = 0;
       if (toDeliver.length) {
-        // Group by last4 and process chronologically so multiple OTPs for the same number never race user/leaderboard writes
-        const groups = new Map();
         for (const p of [...toDeliver].reverse()) {
-          const gKey = p.clean.slice(-4);
-          if (!groups.has(gKey)) groups.set(gKey, []);
-          groups.get(gKey).push(p);
+          try {
+            if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, p.clean, normalizeServiceName(p.svc), p.extractedCode, p.sms, p.eventTag)) {
+              total++;
+              apiDelivered++;
+            }
+            deliveredKeys.push(p.key);
+          } catch {}
         }
-        await Promise.all([...groups.values()].map(async (grp) => {
-          for (const p of grp) {
-            try {
-              if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, p.clean, normalizeServiceName(p.svc), p.extractedCode, p.sms)) {
-                total++;
-                apiDelivered++;
-              }
-              deliveredKeys.push(p.key);
-            } catch {}
-          }
-        }));
       }
       const allDoneKeys = [...nonMatchingKeys, ...deliveredKeys];
       if (allDoneKeys.length) await db.markApiMsgSeenBatch(allDoneKeys);
@@ -3375,7 +3370,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const splitLines = cfg.rank_percents.map((p, i) => `  • Top #${i + 1}: <b>${p}%</b>` + (cfg.bonus_pool > 0 ? ` (৳${((cfg.bonus_pool * p) / 100).toFixed(2)})` : "")).join("\n");
         const kb = ikb([
           [btn(cfg.enabled ? "🟢 Leaderboard: ON" : "🔴 Leaderboard: OFF", { callback_data: "adm_lb_toggle", style: cfg.enabled ? "success" : "danger" })],
-          [btn(`💰 Set Bonus Pool (${cfg.bonus_pool > 0 ? "৳" + cfg.bonus_pool.toFixed(0) : "Pending"})`, { callback_data: "adm_lb_set_pool", style: "success" })],
+          [
+            btn(`💰 Set Bonus Pool (${cfg.bonus_pool > 0 ? "৳" + cfg.bonus_pool.toFixed(0) : "Pending"})`, { callback_data: "adm_lb_set_pool", style: "success" }),
+            ...(cfg.bonus_pool > 0 ? [btn("🗑️ Remove Bonus", { callback_data: "adm_lb_remove_pool", style: "danger" })] : []),
+          ],
           [btn(`📊 Set Top 5 % (${cfg.rank_percents.join("/")})`, { callback_data: "adm_lb_set_pcts", style: "primary" })],
           [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
@@ -3383,6 +3381,12 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data === "adm_lb_set_pool") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_pool" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `💰 Enter <b>Today's Bonus Pool (BDT)</b> (e.g. <code>500</code>, or <code>0</code> for pending message):\n\nSend /cancel to abort.`);
+      } else if (data === "adm_lb_remove_pool") {
+        const lb = await db.getLeaderboard();
+        lb.settings.bonus_pool = 0;
+        lb.settings.pool_set_day = "";
+        await db.saveLeaderboard(lb);
+        await tg.safeEditMessage(chatId, msgId, `🗑️ Today's Leaderboard Bonus Pool has been removed!\n\n📊 <i>লিডারবোর্ডে এখন পেন্ডিং মেসেজ ("আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে") দেখাবে।</i>`, ikb([[btn("🏆 Back to Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_lb_set_pcts") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_pcts" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `📊 Enter <b>5 percentages</b> separated by space for Top 1 to Top 5:\n\nDefault: <code>40 30 20 6 4</code>\n<i>(Top 1=40%, Top 2=30%, Top 3=20%, Top 4=6%, Top 5=4%)</i>\n\nSend /cancel to abort.`);
@@ -3644,7 +3648,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     const cands = extractNumberCandidates(txt), code = extractOtpCode(txt, cands), sms = extractSmsBody(txt);
     const m = /\b(WHATSAPP|TELEGRAM|GOOGLE|FACEBOOK|TIKTOK|INSTAGRAM|IMO)\b/i.exec(txt);
     const svc = m ? normalizeServiceName(m[1]) : "Unknown";
-    for (const num of cands) if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, num, svc, code || "N/A", sms)) break;
+    const evTag = `tg_${msg.chat.id}_${msg.message_id}`;
+    for (const num of cands) if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, num, svc, code || "N/A", sms, evTag)) break;
     return new Response("OK");
   }
 
@@ -4397,7 +4402,8 @@ export default {
             const iSms = String(item.sms || item.message || item.text || item.msg || item.body || "");
             const iSvc = normalizeServiceName(item.service || item.cli || item.app || item.sender || "Unknown");
             const iCode = String(item.code || item.otp || extractOtpCode(iSms, [iNum]) || "N/A");
-            if (iNum && iSms && (await deliverVerifiedOtp(db, tg, walletConfig, platforms, iNum, iSvc, iCode, iSms))) {
+            const iTag = String(item.id || item.dt || item.ts || "");
+            if (iNum && iSms && (await deliverVerifiedOtp(db, tg, walletConfig, platforms, iNum, iSvc, iCode, iSms, iTag))) {
               deliveredCount++;
             }
           }
@@ -4407,7 +4413,8 @@ export default {
         const rawSms = String(body.sms || body.message || body.text || body.msg || body.body || url.searchParams.get("sms") || url.searchParams.get("message") || url.searchParams.get("text") || "");
         const rawSvc = normalizeServiceName(body.service || body.cli || body.app || body.sender || url.searchParams.get("service") || url.searchParams.get("cli") || "Unknown");
         const rawCode = String(body.code || body.otp || url.searchParams.get("code") || url.searchParams.get("otp") || extractOtpCode(rawSms, [rawNum]) || "N/A");
-        const delivered = await deliverVerifiedOtp(db, tg, walletConfig, platforms, rawNum, rawSvc, rawCode, rawSms);
+        const rawTag = String(body.id || body.dt || body.ts || url.searchParams.get("id") || url.searchParams.get("dt") || url.searchParams.get("ts") || "");
+        const delivered = await deliverVerifiedOtp(db, tg, walletConfig, platforms, rawNum, rawSvc, rawCode, rawSms, rawTag);
         return new Response(JSON.stringify({ ok: true, delivered }), { headers: { "Content-Type": "application/json" } });
       } catch (e) {
         return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 400, headers: { "Content-Type": "application/json" } });
