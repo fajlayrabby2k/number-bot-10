@@ -11,6 +11,31 @@ function getHoldSeconds(walletConfig) {
   const m = Number(walletConfig?.number_hold_minutes);
   return (!isNaN(m) && m >= 1) ? Math.round(m * 60) : NUMBER_VALIDITY_SECONDS;
 }
+function getUsdRate(walletConfig) {
+  const r = Number(walletConfig?.usd_to_bdt_rate || USD_TO_BDT);
+  return (!isNaN(r) && r > 0) ? r : USD_TO_BDT;
+}
+function getUserCurrency(user, walletConfig) {
+  const uc = String(user?.currency || walletConfig?.default_currency || "BDT").toUpperCase();
+  return uc === "USD" ? "USD" : "BDT";
+}
+function fmtCurrency(bdtAmt, currency = "BDT", walletConfig = {}, opts = {}) {
+  const n = Number(bdtAmt || 0);
+  const cur = String(currency || "BDT").toUpperCase() === "USD" ? "USD" : "BDT";
+  if (cur === "USD") {
+    const usd = n / getUsdRate(walletConfig);
+    const abs = Math.abs(usd);
+    const dec = opts.decimals !== undefined ? opts.decimals : (abs > 0 && abs < 0.01 ? 4 : (abs > 0 && abs < 0.1 ? 3 : 2));
+    return `$${usd.toFixed(dec)}${opts.code ? " USD" : ""}`;
+  }
+  const dec = opts.decimals !== undefined ? opts.decimals : 2;
+  return `৳${n.toFixed(dec)}${opts.code ? " BDT" : ""}`;
+}
+function fmtDualCurrency(bdtAmt, currency = "BDT", walletConfig = {}) {
+  const cur = String(currency || "BDT").toUpperCase() === "USD" ? "USD" : "BDT";
+  const other = cur === "USD" ? "BDT" : "USD";
+  return `<b>${fmtCurrency(bdtAmt, cur, walletConfig, { code: true })}</b> (<code>${fmtCurrency(bdtAmt, other, walletConfig)}</code>)`;
+}
 const DEFAULT_REQUIRED_CHANNELS = ["@ROXYSMSNEWS"];
 
 const ADMIN_PERMISSIONS = {
@@ -257,7 +282,7 @@ const DEFAULT_WALLET_CONFIG = {
     Instagram: { global: 0.5, country: {} }, Tiktok: { global: 0.5, country: {} },
   },
   min_withdraw: 10.0, withdraw_enabled: true, referral_percent: 5.0,
-  required_channels: ["@ROXYSMSNEWS"], usd_to_bdt_rate: 128.0, usd_to_bdt_migrated: true,
+  required_channels: ["@ROXYSMSNEWS"], usd_to_bdt_rate: 128.0, default_currency: "BDT", usd_to_bdt_migrated: true,
   oxapay: { api_key: "", currency: "POL", network: "POLYGON", callback_url: "" },
   manual_withdraw: { enabled: true, min_amount: 10.0, instructions: "Send Bkash number to receive manual payment." },
   auto_withdraw_limit_per_day: 3, withdraw_tutorial_url: "",
@@ -281,10 +306,12 @@ const DEFAULT_WALLET_CONFIG = {
 };
 
 const DEFAULT_LEADERBOARD = {
-  daily_stats: {}, history: {}, claims: {},
+  daily_stats: {}, daily_payouts: {}, daily_service_payouts: {}, history: {}, claims: {},
   settings: {
     enabled: true, cycle_type: "weekly", cycle_hours: 168,
     bonus_pool: 500,
+    auto_pool_enabled: true,
+    auto_pool_percent: 10,
     rank_percents: [40, 30, 20, 6, 4],
     reward_text: "",
     rates: { diamond: 0.3, gold: 0.25, silver: 0.15, none: 0.1 },
@@ -691,16 +718,22 @@ class BotDB {
     const now = Date.now();
     const mem = globalThis._kvMemCache;
     const memValid = mem && (now - mem.ts < 60000);
+    const uCache = globalThis._userMemCache || (globalThis._userMemCache = new Map());
+    const uKey = uid ? String(uid) : "";
+    const uCached = uKey ? uCache.get(uKey) : null;
+    const uValid = uCached && (now - uCached.ts < 12000);
     if (memValid) {
       for (const [k, v] of Object.entries(mem.data)) this._cache.set(k, v);
-      if (uid) {
-        const uRow = await this.d1.prepare("SELECT * FROM users WHERE uid = ?").bind(String(uid)).first();
-        this._userCache.set(String(uid), this._rowToUser(uRow));
+      if (uKey) {
+        if (uValid) { this._userCache.set(uKey, uCached.u); return; }
+        const u = this._rowToUser(await this.d1.prepare("SELECT * FROM users WHERE uid = ?").bind(uKey).first());
+        this._userCache.set(uKey, u);
+        uCache.set(uKey, { ts: now, u });
       }
       return;
     }
     const kvPromise = this.d1.prepare("SELECT key, value FROM kv_store WHERE key IN ('wallet_config', 'platforms', 'providers', 'leaderboard')").all();
-    const userPromise = uid ? this.d1.prepare("SELECT * FROM users WHERE uid = ?").bind(String(uid)).first() : Promise.resolve(null);
+    const userPromise = (uKey && !uValid) ? this.d1.prepare("SELECT * FROM users WHERE uid = ?").bind(uKey).first() : Promise.resolve(null);
     const [kvRes, uRow] = await Promise.all([kvPromise, userPromise]);
     const memData = {};
     for (const row of kvRes?.results || []) {
@@ -711,7 +744,15 @@ class BotDB {
     if (!this._cache.has("providers")) { this._cache.set("providers", ["RX SMS"]); memData.providers = ["RX SMS"]; }
     if (!this._cache.has("leaderboard")) { const d = JSON.parse(JSON.stringify(DEFAULT_LEADERBOARD)); this._cache.set("leaderboard", d); memData.leaderboard = d; }
     globalThis._kvMemCache = { ts: now, data: memData };
-    if (uid) this._userCache.set(String(uid), this._rowToUser(uRow));
+    if (uKey) {
+      const u = uValid ? uCached.u : this._rowToUser(uRow);
+      this._userCache.set(uKey, u);
+      if (!uValid) uCache.set(uKey, { ts: now, u });
+    }
+    if (uCache.size > 400) {
+      const firstKey = uCache.keys().next().value;
+      if (firstKey !== undefined) uCache.delete(firstKey);
+    }
   }
   async getKV(key, fallback = null) {
     if (this._cache.has(key)) return this._cache.get(key);
@@ -751,6 +792,8 @@ class BotDB {
   async getLeaderboard() {
     const lb = await this.getKV("leaderboard", DEFAULT_LEADERBOARD);
     if (!lb.daily_stats) lb.daily_stats = {};
+    if (!lb.daily_payouts) lb.daily_payouts = {};
+    if (!lb.daily_service_payouts) lb.daily_service_payouts = {};
     if (!lb.history) lb.history = {};
     if (!lb.claims) lb.claims = {};
     if (!lb.settings) lb.settings = JSON.parse(JSON.stringify(DEFAULT_LEADERBOARD.settings));
@@ -777,12 +820,22 @@ class BotDB {
   async getUser(uid) {
     const k = String(uid);
     if (this._userCache.has(k)) return this._userCache.get(k);
+    const uCache = globalThis._userMemCache;
+    const uc = uCache?.get(k);
+    if (uc && (Date.now() - uc.ts < 12000)) {
+      this._userCache.set(k, uc.u);
+      return uc.u;
+    }
     const u = this._rowToUser(await this.d1.prepare("SELECT * FROM users WHERE uid = ?").bind(k).first());
     this._userCache.set(k, u);
+    if (uCache) uCache.set(k, { ts: Date.now(), u });
     return u;
   }
   async saveUser(uid, u) {
-    this._userCache.set(String(uid), u);
+    const k = String(uid);
+    this._userCache.set(k, u);
+    if (!globalThis._userMemCache) globalThis._userMemCache = new Map();
+    globalThis._userMemCache.set(k, { ts: Date.now(), u });
     const known = new Set(["uid", "name", "username", "joined", "last_seen", "balance", "referred_by", "referral_count", "referral_earnings", "referred_users", "service", "country", "pending_action", "wallets", "otps", "auto_withdraw_history"]);
     const extra = {};
     for (const [k, v] of Object.entries(u)) if (!known.has(k)) extra[k] = v;
@@ -816,25 +869,34 @@ class BotDB {
     return (results || []).map((r) => r.number);
   }
   async popNumbers(svc, cKey, count) {
-    const { results } = await this.d1.prepare("SELECT id, number FROM numbers WHERE service = ? AND country_key = ? ORDER BY id ASC LIMIT ?").bind(svc, cKey, count).all();
-    if (!results || !results.length) return [];
-    const ids = results.map((r) => r.id);
-    const delStmts = [];
-    for (let i = 0; i < ids.length; i += 80) {
-      const ch = ids.slice(i, i + 80);
-      delStmts.push(this.d1.prepare(`DELETE FROM numbers WHERE id IN (${ch.map(() => "?").join(",")})`).bind(...ch));
+    let poppedNums = null;
+    try {
+      const r = await this.d1.prepare("DELETE FROM numbers WHERE id IN (SELECT id FROM numbers WHERE service = ? AND country_key = ? ORDER BY id ASC LIMIT ?) RETURNING number").bind(svc, cKey, count).all();
+      if (r && Array.isArray(r.results)) poppedNums = r.results.map((x) => x.number);
+    } catch {}
+    if (poppedNums === null) {
+      const { results } = await this.d1.prepare("SELECT id, number FROM numbers WHERE service = ? AND country_key = ? ORDER BY id ASC LIMIT ?").bind(svc, cKey, count).all();
+      if (!results || !results.length) return [];
+      const ids = results.map((r) => r.id);
+      const delStmts = [];
+      for (let i = 0; i < ids.length; i += 90) {
+        const ch = ids.slice(i, i + 90);
+        delStmts.push(this.d1.prepare(`DELETE FROM numbers WHERE id IN (${ch.map(() => "?").join(",")})`).bind(...ch));
+      }
+      if (delStmts.length === 1) await delStmts[0].run();
+      else await this.d1.batch(delStmts);
+      poppedNums = results.map((r) => r.number);
     }
-    if (delStmts.length === 1) await delStmts[0].run();
-    else await this.d1.batch(delStmts);
+    if (!poppedNums.length) return [];
     const cache = globalThis._numSummaryCache?.data;
     if (cache?.[svc]?.[cKey] !== undefined) {
-      const remCnt = Math.max(0, Number(cache[svc][cKey]) - results.length);
+      const remCnt = Math.max(0, Number(cache[svc][cKey]) - poppedNums.length);
       if (remCnt > 0) cache[svc][cKey] = remCnt;
       else delete cache[svc][cKey];
     } else {
       this._invalidateNumCache();
     }
-    return results.map((r) => r.number);
+    return poppedNums;
   }
   async addNumbers(svc, cKey, list) {
     if (!list?.length) return 0;
@@ -964,8 +1026,8 @@ class BotDB {
     }
     if (missing.length) {
       const queries = [];
-      for (let i = 0; i < missing.length; i += 80) {
-        const ch = missing.slice(i, i + 80);
+      for (let i = 0; i < missing.length; i += 90) {
+        const ch = missing.slice(i, i + 90);
         queries.push(this.d1.prepare(`SELECT msg_key FROM seen_api_msgs WHERE msg_key IN (${ch.map(() => "?").join(",")})`).bind(...ch).all());
       }
       const resList = await Promise.all(queries);
@@ -984,8 +1046,8 @@ class BotDB {
     if (!globalThis._seenApiMem) globalThis._seenApiMem = new Set();
     const ts = nowTs(), stmt = this.d1.prepare("INSERT OR IGNORE INTO seen_api_msgs (msg_key, ts) VALUES (?, ?)");
     const batches = [];
-    for (let i = 0; i < keys.length; i += 80) {
-      const ch = keys.slice(i, i + 80);
+    for (let i = 0; i < keys.length; i += 90) {
+      const ch = keys.slice(i, i + 90);
       for (const k of ch) globalThis._seenApiMem.add(k);
       batches.push(this.d1.batch(ch.map((k) => stmt.bind(k, ts))));
     }
@@ -1067,9 +1129,12 @@ function countriesKb(svc, cmap, walletConfig) {
   rows.push([btn("Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
   return ikb(rows);
 }
-function walletViewKb(walletConfig) {
+function walletViewKb(walletConfig, user = null) {
+  const cur = getUserCurrency(user, walletConfig);
+  const curLabel = cur === "USD" ? "💱 Currency: 🇺🇸 USD ($) ⇄ BDT" : "💱 Currency: 🇧🇩 BDT (৳) ⇄ USD";
   const rows = [
     [btn("💸 Withdraw", { callback_data: "withdraw_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.withdraw, style: "success" }), btn("⚙️ Set Wallet", { callback_data: "set_wallet_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.set_wallet })],
+    [btn(curLabel, { callback_data: "toggle_currency|wallet", style: "primary" })],
     [btn("👥 Referral", { callback_data: "referral_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.users }), btn("🔄 Refresh", { callback_data: "refresh_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh })],
   ];
   if (walletConfig?.withdraw_tutorial_url) rows.push([btn("📺 Withdraw Tutorial", { url: walletConfig.withdraw_tutorial_url })]);
@@ -1206,22 +1271,37 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
     fullNums.push(fmt);
     soldItems.push({ number: fmt, clean_number: fmt.replace(/[^\d]/g, ""), service: svc, country: ccode, user_id: String(uid), ts: now, expires_at: exp });
   }
-  const [, rem] = await Promise.all([
-    db.addSoldBatch(soldItems),
-    db.getNumbersList(svc, ccode, 1),
-  ]);
+  const cachedCnt = globalThis._numSummaryCache?.data?.[svc]?.[ccode];
+  let hasMore = cachedCnt !== undefined ? Number(cachedCnt) > 0 : null;
+  const prepOps = [db.addSoldBatch(soldItems)];
+  if (hasMore === null) prepOps.push(db.getNumbersList(svc, ccode, 1));
   if (user) {
     user.service = svc; user.country = ccode; user.last_seen = now;
     const saveP = db.saveUser(uid, user);
-    if (ctx?.waitUntil) ctx.waitUntil(saveP); else await saveP;
+    if (ctx?.waitUntil) ctx.waitUntil(saveP); else prepOps.push(saveP);
   }
   const [dial] = splitCountryProvider(ccode);
   const msgHtml = `<blockquote><b>╭──────── ⋆⋅☆⋅⋆ ────────╮</b>\n<b>  ${getCountryFlagEmoji(dial)} ${getCountryDisplayName(ccode)} Fresh Number</b>\n<b>   ${getPlatformEmojiHtml(svc, platforms)} ${svc} • <tg-emoji emoji-id="5978841844673416652">⏳</tg-emoji> ${Math.round(holdSec / 60)}M</b>\n<b>   <tg-emoji emoji-id="6282702779341346176">🔄</tg-emoji> Refreshed: ${new Date().toLocaleTimeString("en-US", { hour12: true })}</b>\n<b>╰──────── ⋆⋅☆⋅⋆ ────────╯</b></blockquote>`;
   const rows = fullNums.map((n) => [btn(n, { copy_text: n, icon_custom_emoji_id: CUSTOM_EMOJIS.number_copy, style: "success" })]);
   const methodVideoUrl = getMethodVideoUrl(walletConfig, svc);
   if (methodVideoUrl) rows.push([btn(`📹 ${svc} Method video`, { url: methodVideoUrl, style: "primary" })]);
+  if (hasMore === null) {
+    const resList = await Promise.all(prepOps);
+    hasMore = Boolean(resList[1]?.length);
+    const rowB = [];
+    if (hasMore) rowB.push(btn("🔄 Change", { callback_data: `refresh|${svc}|${ccode}`, icon_custom_emoji_id: "6282702779341346176" }));
+    rowB.push(btn("🌍 Country", { callback_data: `country_list|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.globe }));
+    rows.push(rowB);
+    if (walletConfig?.show_check_otp_btn !== false && walletConfig?.otp_inbox_api?.enabled && (walletConfig.otp_inbox_api.apis || []).some((a) => a.enabled)) {
+      rows.push([btn("📩 Check OTP", { callback_data: "user_check_otp", style: "primary" })]);
+    }
+    const otpGroupUrl = walletConfig?.channel_logs?.otp_group?.channel_url || "";
+    if (walletConfig?.show_otp_group_btn === true && otpGroupUrl) rows.push([btn("👥 OTP Group", { url: otpGroupUrl, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group })]);
+    if (msgId) await tg.safeEditMessage(chatId, msgId, msgHtml, ikb(rows)); else await tg.sendMessage(chatId, msgHtml, { reply_markup: ikb(rows) });
+    return;
+  }
   const rowB = [];
-  if (rem.length) rowB.push(btn("🔄 Change", { callback_data: `refresh|${svc}|${ccode}`, icon_custom_emoji_id: "6282702779341346176" }));
+  if (hasMore) rowB.push(btn("🔄 Change", { callback_data: `refresh|${svc}|${ccode}`, icon_custom_emoji_id: "6282702779341346176" }));
   rowB.push(btn("🌍 Country", { callback_data: `country_list|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.globe }));
   rows.push(rowB);
   if (walletConfig?.show_check_otp_btn !== false && walletConfig?.otp_inbox_api?.enabled && (walletConfig.otp_inbox_api.apis || []).some((a) => a.enabled)) {
@@ -1229,7 +1309,8 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
   }
   const otpGroupUrl = walletConfig?.channel_logs?.otp_group?.channel_url || "";
   if (walletConfig?.show_otp_group_btn === true && otpGroupUrl) rows.push([btn("👥 OTP Group", { url: otpGroupUrl, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group })]);
-  if (msgId) await tg.safeEditMessage(chatId, msgId, msgHtml, ikb(rows)); else await tg.sendMessage(chatId, msgHtml, { reply_markup: ikb(rows) });
+  const sendP = msgId ? tg.safeEditMessage(chatId, msgId, msgHtml, ikb(rows)) : tg.sendMessage(chatId, msgHtml, { reply_markup: ikb(rows) });
+  await Promise.all([...prepOps, sendP]);
 }
 
 function getBulkCooldownRemaining(user) {
@@ -1324,7 +1405,7 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null) {
   const now = nowTs();
   const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
   const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
-  const lb = await db.getLeaderboard();
+  const [lb, walletConfig] = await Promise.all([db.getLeaderboard(), db.getWalletConfig()]);
   if (lb.settings?.enabled === false) return false;
   if (lb.last_payout_day === yesterdayKey) return false;
   const pool = Math.max(0, Number(lb.settings?.bonus_pool ?? 0));
@@ -1352,12 +1433,13 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null) {
       await db.saveUser(winUid, wu);
       winners.push({ rank: i + 1, uid: String(winUid), otps: Number(winOtps), pct, reward });
       if (tg) {
+        const wCur = getUserCurrency(wu, walletConfig);
         await tg.sendMessage(
           winUid,
           `🏆 <b>Today Leaderboard Bonus Credited!</b>\n\n`
           + `🥇 <b>Rank:</b> #${i + 1} (${winOtps} OTPs)\n`
-          + `🎁 <b>Bonus (${pct}%):</b> +৳${reward.toFixed(2)} BDT\n`
-          + `💰 <b>New Wallet Balance:</b> ৳${wu.balance.toFixed(2)} BDT\n`
+          + `🎁 <b>Bonus (${pct}%):</b> +${fmtDualCurrency(reward, wCur, walletConfig)}\n`
+          + `💰 <b>New Wallet Balance:</b> ${fmtDualCurrency(wu.balance, wCur, walletConfig)}\n`
           + `📅 <b>Cycle Date:</b> <code>${yesterdayKey}</code>`
         ).catch(() => {});
       }
@@ -1367,21 +1449,38 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null) {
   if (winners.length > 0) lb.history[yesterdayKey] = { pool, paid_at: now, winners };
   const hKeys = Object.keys(lb.history).sort();
   if (hKeys.length > 14) for (const k of hKeys.slice(0, hKeys.length - 14)) delete lb.history[k];
-  lb.settings.bonus_pool = 0;
+  for (const mapName of ["daily_stats", "daily_payouts", "daily_service_payouts"]) {
+    const m = lb[mapName];
+    if (m && typeof m === "object") {
+      const ks = Object.keys(m).sort();
+      if (ks.length > 30) for (const k of ks.slice(0, ks.length - 30)) delete m[k];
+    }
+  }
+  const yPayout = Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0));
+  if (cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && yPayout > 0) {
+    lb.settings.bonus_pool = Number(((yPayout * cfg.auto_pool_percent) / 100).toFixed(2));
+  } else {
+    lb.settings.bonus_pool = 0;
+  }
   lb.settings.pool_set_day = "";
   lb.last_payout_day = yesterdayKey;
   await db.saveLeaderboard(lb);
   return true;
 }
+const DEFAULT_LB_PENDING_TEXT = "আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে";
 function getLeaderboardConfig(lb) {
   const st = lb?.settings || {};
   const bonusPool = Math.max(0, Number(st.bonus_pool ?? 500));
   const rawPcts = Array.isArray(st.rank_percents) && st.rank_percents.length >= 5 ? st.rank_percents : [40, 30, 20, 6, 4];
   const rankPercents = rawPcts.slice(0, 5).map((x) => Math.max(0, Number(x || 0)));
+  const pendingText = String(st.pending_text || "").trim() || DEFAULT_LB_PENDING_TEXT;
   return {
     enabled: st.enabled !== false,
     bonus_pool: bonusPool,
+    auto_pool_enabled: st.auto_pool_enabled !== false,
+    auto_pool_percent: Math.max(0, Math.min(100, Number(st.auto_pool_percent ?? 10))),
     rank_percents: rankPercents,
+    pending_text: pendingText,
     top_display_count: 10,
     top_winners_count: 5,
     reward_text: st.reward_text || "",
@@ -1390,15 +1489,20 @@ function getLeaderboardConfig(lb) {
 }
 async function getLeaderboardAppData(db, uid, tg = null) {
   await checkAndAutoPayoutLeaderboard(db, tg).catch(() => {});
-  const lb = await db.getLeaderboard();
+  const [lb, walletConfig] = await Promise.all([db.getLeaderboard(), db.getWalletConfig()]);
   const cfg = getLeaderboardConfig(lb);
+  const usdRate = getUsdRate(walletConfig);
   const now = nowTs();
   const ci = getCycleInfo(now, lb.settings || {});
+  const todayKey = (ci.day_keys && ci.day_keys[0]) || new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
   const aggStats = {};
   for (const dk of ci.day_keys || []) {
     const ds = lb.daily_stats?.[dk] || {};
     for (const [uId, c] of Object.entries(ds)) aggStats[uId] = (aggStats[uId] || 0) + Number(c || 0);
   }
+  const todayOtps = Object.values(lb.daily_stats?.[todayKey] || {}).reduce((s, v) => s + Number(v || 0), 0);
+  const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
+  const todayAutoPool = Number(((todayPayout * cfg.auto_pool_percent) / 100).toFixed(2));
   const sorted = Object.entries(aggStats).filter(([, c]) => c > 0).sort((a, b) => b[1] - a[1]);
   const topSlice = sorted.slice(0, cfg.top_display_count);
   const topUsers = await Promise.all(topSlice.map(([uId]) => db.getUser(uId)));
@@ -1419,11 +1523,20 @@ async function getLeaderboardAppData(db, uid, tg = null) {
   });
   const meUser = uid ? await db.getUser(uid) : null;
   const myRankIdx = uid ? sorted.findIndex(([uId]) => String(uId) === String(uid)) : -1;
+  const cur = getUserCurrency(meUser, walletConfig);
   return {
     ok: true,
     enabled: cfg.enabled,
+    currency: cur,
+    usd_rate: usdRate,
     bonus_pool: cfg.bonus_pool,
+    auto_pool_enabled: cfg.auto_pool_enabled,
+    auto_pool_percent: cfg.auto_pool_percent,
+    today_otps: todayOtps,
+    today_payout: Number(todayPayout.toFixed(2)),
+    today_auto_pool: todayAutoPool,
     rank_percents: cfg.rank_percents,
+    pending_text: cfg.pending_text,
     cycle: ci,
     requirements: cfg.requirements,
     top10,
@@ -1431,6 +1544,7 @@ async function getLeaderboardAppData(db, uid, tg = null) {
       uid: String(uid),
       name: meUser?.name || "User",
       balance: Number(meUser?.balance || 0),
+      currency: cur,
       otps: aggStats[String(uid)] || 0,
       rank: myRankIdx >= 0 ? myRankIdx + 1 : null,
       tier: calculateUserLevel(lb, uid, ci.cycle_key),
@@ -1450,21 +1564,21 @@ function calculateUserLevel(lb, uid, dateStr) {
 async function formatLeaderboardMessage(db, uid, tg = null) {
   const data = await getLeaderboardAppData(db, uid, tg);
   if (!data.enabled) return ["<blockquote>🏆 <b>TODAY OTP LEADERBOARD</b>\n\n⚠️ <i>Paused by Admin.</i></blockquote>", []];
-  const ci = data.cycle;
+  const ci = data.cycle, cur = data.currency || "BDT", wc = { usd_to_bdt_rate: data.usd_rate || USD_TO_BDT };
   const resetStr = `${String(ci.hours_left).padStart(2, "0")}h ${String(ci.mins_left).padStart(2, "0")}m`;
   const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
   const hasPool = Number(data.bonus_pool || 0) > 0;
   const bonusHeader = hasPool
-    ? `<blockquote>🎁 <b>TODAY BONUS POOL: ৳${data.bonus_pool.toFixed(2)} BDT</b>\n`
-      + data.rank_percents.map((pct, i) => `${medals[i]} <b>#${i + 1}:</b> ৳${((data.bonus_pool * pct) / 100).toFixed(2)} (${pct}%)`).join("\n")
+    ? `<blockquote>🎁 <b>TODAY BONUS POOL: ${fmtCurrency(data.bonus_pool, cur, wc, { code: true })}</b>\n`
+      + data.rank_percents.map((pct, i) => `${medals[i]} <b>#${i + 1}:</b> ${fmtCurrency((data.bonus_pool * pct) / 100, cur, wc)} (${pct}%)`).join("\n")
       + `</blockquote>\n`
-    : `<blockquote>🎁 <b>TODAY BONUS</b>\n📊 <i>আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে।</i>\n🏅 <i>Top 5 Split: ${data.rank_percents.join("% / ")}% (Auto credit 12:00 AM)</i></blockquote>\n`;
+    : `<blockquote>🎁 <b>TODAY BONUS</b>\n📊 <i>${escapeHtml(data.pending_text || DEFAULT_LB_PENDING_TEXT)}</i>\n🏅 <i>Top 5 Split: ${data.rank_percents.join("% / ")}% (Auto credit 12:00 AM)</i></blockquote>\n`;
   const lines = [
     bonusHeader,
     `<blockquote>🏆 <b>TOP 10 OTP LEADERBOARD</b>\n⏳ <b>Resets In:</b> <code>${resetStr}</code> • <i>${ci.label}</i></blockquote>\n`,
   ];
   for (const row of data.top10) {
-    const bTag = row.bonus > 0 ? ` • 🎁 ৳${row.bonus.toFixed(2)}` : "";
+    const bTag = row.bonus > 0 ? ` • 🎁 ${fmtCurrency(row.bonus, cur, wc)}` : "";
     lines.push(`${medals[row.rank - 1] || `#${row.rank}`} <b>#${row.rank} ${escapeHtml(row.name)}</b> — <b>${row.otps} OTPs</b>${bTag}`);
   }
   if (!data.top10.length) lines.push("<i>No OTP activity today yet.</i>");
@@ -1495,7 +1609,7 @@ function renderLeaderboardAppHtml() {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>Today Leaderboard</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script async src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:radial-gradient(circle at top,#172554 0%,#0b1120 45%,#050814 100%);color:#f1f5f9;min-height:100vh;padding:12px 12px 92px}
@@ -1507,6 +1621,8 @@ function renderLeaderboardAppHtml() {
   .title{font-size:17px;font-weight:700;color:#fff}
   .live-pill{background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.45);color:#f87171;font-size:10px;font-weight:700;padding:2px 7px;border-radius:99px;letter-spacing:.4px}
   .sub{font-size:11px;color:#94a3b8;margin-top:2px}
+  .hdr-r{display:flex;align-items:center;gap:6px}
+  .cur-btn{height:38px;padding:0 10px;border-radius:11px;background:rgba(30,41,59,.85);border:1px solid rgba(56,189,248,.35);color:#f8fafc;font-size:12px;font-weight:700;cursor:pointer;display:flex;align-items:center;gap:4px}
   .ref-btn{width:38px;height:38px;border-radius:11px;background:rgba(30,41,59,.85);border:1px solid rgba(148,163,184,.2);color:#38bdf8;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center}
   .me-card{background:linear-gradient(135deg,rgba(30,58,138,.45),rgba(15,23,42,.85));border:1px solid rgba(59,130,246,.35);border-radius:16px;padding:11px 13px;display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
   .me-l{display:flex;align-items:center;gap:10px;min-width:0}
@@ -1577,7 +1693,10 @@ function renderLeaderboardAppHtml() {
         <div class="sub">Resets Daily 12:00 AM BD Time • Auto Payout</div>
       </div>
     </div>
-    <button class="ref-btn" onclick="loadBoard()">🔄</button>
+    <div class="hdr-r">
+      <button class="cur-btn" id="curBtn" onclick="toggleCur()">🇧🇩 ৳ BDT</button>
+      <button class="ref-btn" onclick="loadBoard()">🔄</button>
+    </div>
   </div>
   <div class="me-card">
     <div class="me-l">
@@ -1621,12 +1740,32 @@ function renderLeaderboardAppHtml() {
 </div>
 <script>
 const tg = window.Telegram && window.Telegram.WebApp;
-if (tg) { tg.ready(); tg.expand(); }
+if (tg) { try { tg.ready(); tg.expand(); } catch(e){} }
+window.addEventListener("load", () => { try { if (window.Telegram && window.Telegram.WebApp) { window.Telegram.WebApp.ready(); window.Telegram.WebApp.expand(); } } catch(e){} });
 const urlParams = new URLSearchParams(location.search);
 const tgUid = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) ? String(tg.initDataUnsafe.user.id) : "";
 let uid = tgUid || urlParams.get("uid") || "";
 try { if (uid) localStorage.setItem("bot_uid", uid); else uid = localStorage.getItem("bot_uid") || ""; } catch(e){}
-let weekEndTs = 0, cdTimer = null, currentTab = "board";
+let weekEndTs = 0, cdTimer = null, currentTab = "board", curCode = "", usdRate = 128, lastBoardData = null;
+try { curCode = localStorage.getItem("lb_currency") || ""; } catch(e){}
+function fmtMoney(bdt){
+  const n = Number(bdt || 0);
+  if (curCode === "USD") {
+    const u = n / (usdRate > 0 ? usdRate : 128), a = Math.abs(u);
+    return "$" + u.toFixed(a > 0 && a < 0.01 ? 4 : (a > 0 && a < 0.1 ? 3 : 2));
+  }
+  return "৳" + n.toFixed(2);
+}
+function updateCurBtn(){
+  const b = document.getElementById("curBtn");
+  if (b) b.textContent = curCode === "USD" ? "🇺🇸 $ USD" : "🇧🇩 ৳ BDT";
+}
+function toggleCur(){
+  curCode = curCode === "USD" ? "BDT" : "USD";
+  try { localStorage.setItem("lb_currency", curCode); } catch(e){}
+  updateCurBtn();
+  if (lastBoardData) renderBoard(lastBoardData);
+}
 const tierLabels = { diamond: "💎 Diamond", gold: "🥇 Gold", silver: "🥈 Silver", none: "🎖 Regular" };
 const avColors = ["#2563eb","#7c3aed","#db2777","#059669","#d97706","#0891b2","#4f46e5"];
 function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
@@ -1651,12 +1790,21 @@ async function loadBoard(){
     const res = await fetch("/api/leaderboard?uid=" + encodeURIComponent(uid));
     const data = await res.json();
     if (!data.ok) return;
+    lastBoardData = data;
+    usdRate = Number(data.usd_rate || 128);
+    if (!curCode) curCode = data.currency || "BDT";
+    updateCurBtn();
+    renderBoard(data);
+  }catch(e){}
+}
+function renderBoard(data){
     const pool = Number(data.bonus_pool || 0);
+    const pendingMsg = String(data.pending_text || "").trim() || "আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে";
     const poolEl = document.getElementById("poolTxt");
     if (pool > 0) {
-      poolEl.innerHTML = '🏆 TODAY BONUS: <span style="color:#fff">৳' + pool.toFixed(2) + '</span>';
+      poolEl.innerHTML = '🏆 TODAY BONUS: <span style="color:#fff">' + fmtMoney(pool) + ' ' + curCode + '</span>';
     } else {
-      poolEl.innerHTML = '<span class="pool-pending">📊 আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে</span>';
+      poolEl.innerHTML = '<span class="pool-pending">📊 ' + esc(pendingMsg) + '</span>';
     }
     weekEndTs = data.cycle ? data.cycle.week_end_ts : 0;
     tickCd();
@@ -1665,7 +1813,7 @@ async function loadBoard(){
       document.getElementById("meAv").textContent = ini(data.me.name);
       document.getElementById("meName").textContent = data.me.name;
       document.getElementById("meSub").textContent = "Tier: " + (tierLabels[data.me.tier]||"Regular").replace(/^[^ ]+ /,"") + " • ID: " + data.me.uid;
-      document.getElementById("meBal").textContent = "৳" + Number(data.me.balance||0).toFixed(2);
+      document.getElementById("meBal").textContent = fmtMoney(data.me.balance||0);
       document.getElementById("stAv").textContent = ini(data.me.name);
       document.getElementById("stName").textContent = data.me.name;
       document.getElementById("stRank").textContent = data.me.rank ? ("#"+data.me.rank) : "—";
@@ -1690,35 +1838,35 @@ async function loadBoard(){
           +'<div class="rk-badge">#'+u.rank+'</div>'
           +'<div class="pod-name">'+esc(u.name)+'</div>'
           +'<div class="pod-otp">⚡ '+u.otps+' OTP</div>'
-          +(u.bonus>0 ? '<div class="pod-bonus">🎁 ৳'+u.bonus.toFixed(2)+'</div>' : '')
-          +'<div class="pod-bal">💰 ৳'+u.balance.toFixed(2)+'</div>'
+          +(u.bonus>0 ? '<div class="pod-bonus">🎁 '+fmtMoney(u.bonus)+'</div>' : '')
+          +'<div class="pod-bal">💰 '+fmtMoney(u.balance)+'</div>'
           +'</div>';
       }).join("");
       const rest = top10.slice(3);
       listEl.innerHTML = rest.map((u) => {
-        const bonusTxt = u.bonus > 0 ? '<span class="b-amt">🎁 ৳'+u.bonus.toFixed(2)+'</span> • ' : '';
+        const bonusTxt = u.bonus > 0 ? '<span class="b-amt">🎁 '+fmtMoney(u.bonus)+'</span> • ' : '';
         return '<div class="item">'
           +'<div class="item-l"><div class="rk-pill">#'+u.rank+'</div><div class="av" style="background:'+col(u.name)+'">'+esc(ini(u.name))+'</div>'
           +'<div class="item-info"><div class="item-name">'+esc(u.name)+'</div><div class="item-tier">'+(tierLabels[u.tier]||"Regular")+'</div></div></div>'
-          +'<div class="item-r"><div class="item-otp">'+u.otps+' OTP</div><div class="item-sub">'+bonusTxt+'💰 ৳'+u.balance.toFixed(2)+'</div></div>'
+          +'<div class="item-r"><div class="item-otp">'+u.otps+' OTP</div><div class="item-sub">'+bonusTxt+'💰 '+fmtMoney(u.balance)+'</div></div>'
           +'</div>';
       }).join("");
     }
     const pcts = data.rank_percents || [40,30,20,6,4];
     const reqs = data.requirements || {};
     const rulesHeader = pool > 0
-      ? '<h3>🏆 Today Top 5 Bonus Split (Pool: ৳'+pool.toFixed(2)+')</h3>'
-      : '<h3>🏆 আজকের বোনাস</h3><div style="background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);border-radius:10px;padding:10px;color:#fde68a;font-size:12.5px;margin-bottom:8px">📊 আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে। অ্যাডমিন বোনাস সেট করলে এখানে বোনাস অ্যামাউন্ট দেখা যাবে।</div>';
+      ? '<h3>🏆 Today Top 5 Bonus Split (Pool: '+fmtMoney(pool)+' '+curCode+')</h3>'
+      : '<h3>🏆 আজকের বোনাস</h3><div style="background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);border-radius:10px;padding:10px;color:#fde68a;font-size:12.5px;margin-bottom:8px">📊 ' + esc(pendingMsg) + '</div>';
     document.getElementById("viewRules").innerHTML =
       '<div class="rules-card">' + rulesHeader
-      + pcts.map((p, i) => '<div class="rule-row"><span>Rank #'+(i+1)+' ('+p+'%)</span><b style="color:#34d399">'+(pool > 0 ? ('৳'+((pool*p)/100).toFixed(2)+' BDT') : (p+'% of Today Pool'))+'</b></div>').join("")
+      + pcts.map((p, i) => '<div class="rule-row"><span>Rank #'+(i+1)+' ('+p+'%)</span><b style="color:#34d399">'+(pool > 0 ? (fmtMoney((pool*p)/100)+' '+curCode) : (p+'% of Today Pool'))+'</b></div>').join("")
       + '<div class="rule-row"><span>Ranks #6 - #10</span><span style="color:#94a3b8">Displayed on Board</span></div></div>'
       + '<div class="rules-card"><h3>⏰ Auto Payout &amp; Tier Info</h3>'
+      + '<div class="rule-row"><span>Exchange Rate</span><b style="color:#38bdf8">$1 USD = ৳'+usdRate.toFixed(2)+' BDT</b></div>'
       + '<div class="rule-row"><span>Auto Wallet Credit</span><b style="color:#34d399">Daily 12:00 AM BD Time</b></div>'
       + '<div class="rule-row"><span>💎 Diamond</span><b>'+(reqs.diamond_min||31)+'+ OTPs/day</b></div>'
       + '<div class="rule-row"><span>🥇 Gold</span><b>'+(reqs.gold_min||10)+'+ OTPs/day</b></div>'
       + '<div class="rule-row"><span>🥈 Silver</span><b>'+(reqs.silver_min||5)+'+ OTPs/day</b></div></div>';
-  }catch(e){}
 }
 loadBoard();
 </script>
@@ -1968,7 +2116,7 @@ function renderTrafficAppHtml() {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>Nexor Traffic</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script async src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
   body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#ebf1f9;color:#0f172a;min-height:100vh;padding:12px 12px 28px}
@@ -2135,7 +2283,8 @@ function renderTrafficAppHtml() {
 
 <script>
 const tg = window.Telegram && window.Telegram.WebApp;
-if (tg) { tg.ready(); tg.expand(); }
+if (tg) { try { tg.ready(); tg.expand(); } catch(e){} }
+window.addEventListener("load", () => { try { if (window.Telegram && window.Telegram.WebApp) { window.Telegram.WebApp.ready(); window.Telegram.WebApp.expand(); } } catch(e){} });
 const urlParams = new URLSearchParams(location.search);
 const tgUid = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) ? String(tg.initDataUnsafe.user.id) : "";
 let uid = tgUid || urlParams.get("uid") || "";
@@ -2373,11 +2522,12 @@ setInterval(() => loadTraffic(false), 10000);
 }
 
 async function formatWalletMessage(db, uid, walletConfig) {
-  const user = (await db.getUser(uid)) || {}, bal = Number(user.balance || 0), rate = Number(walletConfig.usd_to_bdt_rate || USD_TO_BDT);
+  const user = (await db.getUser(uid)) || {}, bal = Number(user.balance || 0), cur = getUserCurrency(user, walletConfig), usdRate = getUsdRate(walletConfig);
   const wList = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => `${tgEmoji(d.emoji_id || CUSTOM_EMOJIS.set_wallet, "📱")} <b>${escapeHtml(m)}:</b> ${user.wallets?.[m] ? `<code>${escapeHtml(user.wallets[m])}</code> ✅` : "<i>Not Set</i> ⚠️"}`);
   const recent = await db.getWithdrawals(null, uid, 5);
-  const hLines = recent.map((w) => `• <b>৳${Number(w.amount).toFixed(2)}</b> via ${escapeHtml(w.method)} [<b>${w.status}</b>]`);
-  return `<blockquote>${tgEmoji(CUSTOM_EMOJIS.wallet, "💰")} <b>YOUR WALLET</b>\n👤 ${escapeHtml(user.name || uid)} (<code>${uid}</code>)</blockquote>\n\n💵 <b>Balance:</b> <b>৳${bal.toFixed(2)} BDT</b> (<code>$${(bal / rate).toFixed(3)}</code>)\n👥 <b>Referrals:</b> ${user.referral_count || 0} • <b>Earned:</b> ৳${Number(user.referral_earnings || 0).toFixed(2)}\n\n<b>💳 Wallets:</b>\n${wList.join("\n")}\n\n<b>📜 Recent Withdrawals:</b>\n${hLines.length ? hLines.join("\n") : "<i>None yet</i>"}`;
+  const hLines = recent.map((w) => `• <b>${fmtCurrency(w.amount, cur, walletConfig)}</b> via ${escapeHtml(w.method)} [<b>${w.status}</b>]`);
+  const curBadge = cur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)";
+  return `<blockquote>${tgEmoji(CUSTOM_EMOJIS.wallet, "💰")} <b>YOUR WALLET</b>\n👤 ${escapeHtml(user.name || uid)} (<code>${uid}</code>) • <b>${curBadge}</b></blockquote>\n\n💵 <b>Balance:</b> ${fmtDualCurrency(bal, cur, walletConfig)}\n💱 <b>Rate:</b> <code>$1 = ৳${usdRate.toFixed(2)}</code>\n👥 <b>Referrals:</b> ${user.referral_count || 0} • <b>Earned:</b> <b>${fmtCurrency(user.referral_earnings || 0, cur, walletConfig, { code: true })}</b>\n\n<b>💳 Wallets:</b>\n${wList.join("\n")}\n\n<b>📜 Recent Withdrawals:</b>\n${hLines.length ? hLines.join("\n") : "<i>None yet</i>"}`;
 }
 async function formatProfileStatusMessage(db, uid, walletConfig, platforms) {
   const [user, stats, lb] = await Promise.all([
@@ -2387,7 +2537,8 @@ async function formatProfileStatusMessage(db, uid, walletConfig, platforms) {
   ]);
   const u = user || {};
   const bal = Number(u.balance || 0);
-  const usdRate = Number(walletConfig.usd_to_bdt_rate || USD_TO_BDT);
+  const cur = getUserCurrency(u, walletConfig);
+  const curBadge = cur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)";
   const joinedStr = u.joined ? new Date(u.joined * 1000).toISOString().slice(0, 16).replace("T", " ") : "N/A";
   const seenStr = u.last_seen ? new Date(u.last_seen * 1000).toISOString().slice(0, 16).replace("T", " ") : "Now";
   const ci = getCycleInfo(nowTs(), lb.settings || {});
@@ -2404,15 +2555,16 @@ async function formatProfileStatusMessage(db, uid, walletConfig, platforms) {
     `📛 <b>Name:</b> ${escapeHtml(u.name || "User")}\n` +
     `🔗 <b>Username:</b> ${u.username ? "@" + escapeHtml(u.username) : "<i>None</i>"}\n` +
     `🆔 <b>User ID:</b> <code>${uid}</code>\n` +
+    `💱 <b>Currency:</b> <b>${curBadge}</b>\n` +
     `📅 <b>Joined:</b> <code>${joinedStr}</code>\n` +
     `🕒 <b>Last Active:</b> <code>${seenStr}</code>\n\n` +
-    `💰 <b>Balance:</b> <b>৳${bal.toFixed(2)} BDT</b> (<code>$${(bal / usdRate).toFixed(3)}</code>)\n` +
+    `💰 <b>Balance:</b> ${fmtDualCurrency(bal, cur, walletConfig)}\n` +
     `📩 <b>Total OTPs Received:</b> <b>${stats.totalOtps}</b>\n` +
     `📱 <b>Active Numbers:</b> <b>${stats.activeNumbers}</b>\n` +
     `⚙️ <b>Last Selection:</b> ${curSvc} • ${curCty}\n\n` +
     `🏆 <b>Leaderboard Tier:</b> ${lvlNames[lvl] || "Regular"} (<b>${cycleOtps}</b> OTPs this cycle)\n` +
-    `👥 <b>Referrals:</b> <b>${u.referral_count || 0}</b> • <b>Ref Earned:</b> <b>৳${Number(u.referral_earnings || 0).toFixed(2)}</b>\n` +
-    `💸 <b>Withdrawals:</b> <b>${stats.totalWithdrawals}</b> (Paid: <b>৳${stats.totalPaid.toFixed(2)}</b>)\n\n` +
+    `👥 <b>Referrals:</b> <b>${u.referral_count || 0}</b> • <b>Ref Earned:</b> <b>${fmtCurrency(u.referral_earnings || 0, cur, walletConfig, { code: true })}</b>\n` +
+    `💸 <b>Withdrawals:</b> <b>${stats.totalWithdrawals}</b> (Paid: <b>${fmtCurrency(stats.totalPaid, cur, walletConfig, { code: true })}</b>)\n\n` +
     `<b>💳 Saved Wallets:</b>\n${wList.length ? wList.join("\n") : "  <i>None configured</i>"}`
   );
 }
@@ -2454,9 +2606,10 @@ async function formatClaimBonusMessage(db, uid, walletConfig) {
   const filled = Math.floor(pct / 10);
   const bar = "🟩".repeat(filled) + "⬜".repeat(10 - filled);
   const rem = Math.max(0, cur.required_otps - totalOtps);
+  const curSym = getUserCurrency(user, walletConfig);
   const tierLines = cfg.tiers.map((t, i) => {
     const icon = i < tierIdx ? "✅" : (i === tierIdx ? "🎯" : "🔒");
-    return `${icon} <b>Target ${i + 1}:</b> ${t.required_otps} OTPs → <b>৳${t.reward_bdt.toFixed(2)}</b>`;
+    return `${icon} <b>Target ${i + 1}:</b> ${t.required_otps} OTPs → <b>${fmtCurrency(t.reward_bdt, curSym, walletConfig, { code: true })}</b>`;
   }).join("\n");
   const footer = totalOtps >= cur.required_otps
     ? "✅ <i>Target completed! Press Confirm below to claim.</i>"
@@ -2466,7 +2619,7 @@ async function formatClaimBonusMessage(db, uid, walletConfig) {
     `────────────────────\n\n` +
     `🔑 <b>OTP Received:</b> <b>${totalOtps}</b>\n` +
     `🎯 <b>Required:</b> <b>${cur.required_otps}</b>\n` +
-    `💰 <b>Reward:</b> <b>৳${cur.reward_bdt.toFixed(2)} BDT</b>\n\n` +
+    `💰 <b>Reward:</b> ${fmtDualCurrency(cur.reward_bdt, curSym, walletConfig)}\n\n` +
     `${bar} <b>${pct}%</b>\n\n` +
     `${footer}\n\n` +
     `<b>📋 Bonus Targets:</b>\n${tierLines}`
@@ -2480,11 +2633,13 @@ function claimBonusKb(user, walletConfig = {}) {
   ]);
 }
 
-function profileViewKb(walletConfig = {}) {
+function profileViewKb(walletConfig = {}, user = null) {
   const pct = Number(walletConfig?.referral_percent ?? 5);
+  const cur = getUserCurrency(user, walletConfig);
+  const curLabel = cur === "USD" ? "💱 Currency: 🇺🇸 USD ($) ⇄ BDT" : "💱 Currency: 🇧🇩 BDT (৳) ⇄ USD";
   return ikb([
     [btn(`👥 Refer & Earn ${pct}% Commission`, { callback_data: "referral_menu|profile", icon_custom_emoji_id: CUSTOM_EMOJIS.users, style: "success" })],
-    [btn("🔄 Refresh Profile", { callback_data: "refresh_profile", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh, style: "primary" })],
+    [btn(curLabel, { callback_data: "toggle_currency|profile", style: "primary" }), btn("🔄 Refresh Profile", { callback_data: "refresh_profile", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh, style: "primary" })],
     [
       btn("💰 My Wallet", { callback_data: "refresh_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.wallet, style: "primary" }),
       btn("📱 Get Number", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.get_number, style: "success" }),
@@ -2553,6 +2708,12 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
     const lb = await db.getLeaderboard(), ck = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
     if (!lb.daily_stats[ck]) lb.daily_stats[ck] = {};
     lb.daily_stats[ck][String(buyerId)] = (lb.daily_stats[ck][String(buyerId)] || 0) + 1;
+    if (!lb.daily_payouts) lb.daily_payouts = {};
+    lb.daily_payouts[ck] = Number((Number(lb.daily_payouts[ck] || 0) + rate).toFixed(4));
+    if (!lb.daily_service_payouts) lb.daily_service_payouts = {};
+    if (!lb.daily_service_payouts[ck]) lb.daily_service_payouts[ck] = {};
+    const prevSvc = lb.daily_service_payouts[ck][svcName] || { otps: 0, payout: 0 };
+    lb.daily_service_payouts[ck][svcName] = { otps: Number(prevSvc.otps || 0) + 1, payout: Number((Number(prevSvc.payout || 0) + rate).toFixed(4)) };
     const bgOps = [db.saveUser(buyerId, userData), db.saveLeaderboard(lb)];
     if (userData.referred_by && String(userData.referred_by) !== String(buyerId)) {
       const comm = Number((rate * (Number(walletConfig.referral_percent ?? 5) / 100)).toFixed(4));
@@ -2566,7 +2727,8 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
     await Promise.all(bgOps);
   }
   const rate = getRewardRate(walletConfig, svcName, countryCode, userData), [dial] = splitCountryProvider(countryCode);
-  const otpMsg = `${getCountryFlagEmoji(dial)} <b>${getCountryDisplayName(countryCode)} - ${escapeHtml(svcName)}</b>\n📱 <code>${displayNum}</code>\n${tgEmoji(CUSTOM_EMOJIS.money, "💰")} <b>Earned:</b> +৳${rate.toFixed(2)} BDT`;
+  const buyerCur = getUserCurrency(userData, walletConfig);
+  const otpMsg = `${getCountryFlagEmoji(dial)} <b>${getCountryDisplayName(countryCode)} - ${escapeHtml(svcName)}</b>\n📱 <code>${displayNum}</code>\n${tgEmoji(CUSTOM_EMOJIS.money, "💰")} <b>Earned:</b> +${fmtDualCurrency(rate, buyerCur, walletConfig)}`;
   const btns = [];
   if (codeStr !== "N/A") btns.push(btn(codeStr, { copy_text: codeStr, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_copy }));
   if (smsBody) btns.push(btn("Full SMS", { copy_text: smsBody.slice(0, 256), icon_custom_emoji_id: CUSTOM_EMOJIS.clipboard }));
@@ -2624,7 +2786,8 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
       else if (api.token && !url.includes("token=")) url += (url.includes("?") ? "&" : "?") + `token=${encodeURIComponent(api.token)}`;
       if (!url.includes("records=") && api.scheme !== "bearer") url += (url.includes("?") ? "&" : "?") + "records=150";
       const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
-      const timer = ac ? setTimeout(() => ac.abort(), 4500) : null;
+      const timeoutMs = (force && !debugLogs) ? 2600 : 4500;
+      const timer = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
       let res;
       try {
         res = await fetch(url, { headers, ...(ac ? { signal: ac.signal } : {}) });
@@ -2642,7 +2805,7 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
         return;
       }
       if (!res.ok) {
-        if (!force && !debugLogs && res.status === 403) {
+        if (!debugLogs && (res.status === 403 || res.status >= 500)) {
           await db.d1.prepare("INSERT INTO seen_api_msgs (msg_key, ts) VALUES (?, ?) ON CONFLICT(msg_key) DO UPDATE SET ts=excluded.ts").bind(cdKey, now + 120).run();
         }
         if (debugLogs) {
@@ -2737,6 +2900,9 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
 // ============ 7. UPDATE ROUTER (COMMANDS, CALLBACKS, MESSAGES) ============
 async function handleTelegramUpdate(update, env, ctx = null) {
   const db = new BotDB(env.DB), tg = new TelegramAPI(env.BOT_TOKEN);
+  if (update.callback_query && ctx?.waitUntil) {
+    ctx.waitUntil(tg.answerCallbackQuery(update.callback_query.id).catch(() => {}));
+  }
   const actorUid = update.callback_query?.from?.id || update.message?.from?.id || null;
   await db.preloadCore(actorUid);
   const walletConfig = await db.getWalletConfig(), platforms = await db.getPlatforms();
@@ -2756,8 +2922,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
 
   if (update.callback_query) {
     const call = update.callback_query, data = call.data || "", uid = String(call.from.id), chatId = call.message?.chat?.id || uid, msgId = call.message?.message_id;
-    const ackP = tg.answerCallbackQuery(call.id).catch(() => {});
-    if (ctx?.waitUntil) ctx.waitUntil(ackP); else await ackP;
+    if (!ctx?.waitUntil) await tg.answerCallbackQuery(call.id).catch(() => {});
     if (data === "noop") return new Response("OK");
     if (data === "check_join") {
       const un = await getUnjoinedChannels(uid, db, tg, env, walletConfig, true);
@@ -2873,9 +3038,22 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       const cnt = await pollOtpInboxApis(db, tg, walletConfig, platforms, true);
       await tg.sendMessage(chatId, cnt > 0 ? `✅ Delivered <b>${cnt}</b> new OTP(s) to inbox!` : "⏳ No new OTP received yet. Please try again in a few seconds.");
     } else if (data === "refresh_wallet" || data === "wallet_back") {
-      await tg.safeEditMessage(chatId, msgId, await formatWalletMessage(db, uid, walletConfig), walletViewKb(walletConfig));
+      const u = await db.getUser(uid);
+      await tg.safeEditMessage(chatId, msgId, await formatWalletMessage(db, uid, walletConfig), walletViewKb(walletConfig, u));
     } else if (data === "refresh_profile" || data === "profile_back") {
-      await tg.safeEditMessage(chatId, msgId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), profileViewKb(walletConfig));
+      const u = await db.getUser(uid);
+      await tg.safeEditMessage(chatId, msgId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), profileViewKb(walletConfig, u));
+    } else if (data.startsWith("toggle_currency|")) {
+      const src = data.split("|")[1] || "wallet";
+      const u = (await db.getUser(uid)) || {};
+      const nextCur = getUserCurrency(u, walletConfig) === "USD" ? "BDT" : "USD";
+      u.currency = nextCur;
+      await db.saveUser(uid, u);
+      if (src === "profile") {
+        await tg.safeEditMessage(chatId, msgId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), profileViewKb(walletConfig, u));
+      } else {
+        await tg.safeEditMessage(chatId, msgId, await formatWalletMessage(db, uid, walletConfig), walletViewKb(walletConfig, u));
+      }
     } else if (data === "set_wallet_menu") {
       const rows = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => [btn(`Set ${m}`, { callback_data: `set_w|${m}`, icon_custom_emoji_id: d.emoji_id || CUSTOM_EMOJIS.set_wallet })]);
       rows.push([btn("Back", { callback_data: "wallet_back", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
@@ -2885,14 +3063,17 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.sendMessage(chatId, `✏️ Send your <b>${escapeHtml(data.split("|")[1])}</b> wallet/number (or /cancel):`);
     } else if (data === "withdraw_menu") {
       if (!walletConfig.withdraw_enabled) { await tg.sendMessage(chatId, "⚠️ Withdrawals are disabled."); return new Response("OK"); }
-      const rows = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => [btn(`${m} (Min ৳${d.min_withdraw || 10})`, { callback_data: `wd_method|${m}`, style: "success" })]);
+      const u = await db.getUser(uid), cur = getUserCurrency(u, walletConfig);
+      const rows = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => [btn(`${m} (Min ${fmtCurrency(d.min_withdraw || 10, cur, walletConfig)})`, { callback_data: `wd_method|${m}`, style: "success" })]);
       rows.push([btn("Back", { callback_data: "wallet_back", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-      await tg.safeEditMessage(chatId, msgId, "💸 <b>Select Withdrawal Method:</b>", ikb(rows));
+      await tg.safeEditMessage(chatId, msgId, `💸 <b>Select Withdrawal Method</b> (${cur === "USD" ? "🇺🇸 USD $" : "🇧🇩 BDT ৳"}):`, ikb(rows));
     } else if (data.startsWith("wd_method|")) {
       const m = data.split("|")[1], u = await db.getUser(uid);
       if (!u?.wallets?.[m]) { await tg.sendMessage(chatId, `⚠️ Set your <b>${escapeHtml(m)}</b> wallet first!`); return new Response("OK"); }
-      u.pending_action = { action: "withdraw_amount", method: m }; await db.saveUser(uid, u);
-      await tg.sendMessage(chatId, `💸 Enter BDT amount to withdraw via <b>${escapeHtml(m)}</b> (Balance: ৳${Number(u.balance || 0).toFixed(2)}):`);
+      const cur = getUserCurrency(u, walletConfig), minW = Number(walletConfig.withdraw_methods?.[m]?.min_withdraw ?? 10);
+      u.pending_action = { action: "withdraw_amount", method: m, currency: cur }; await db.saveUser(uid, u);
+      const minExample = cur === "USD" ? fmtCurrency(minW, "USD", walletConfig) : `৳${minW}`;
+      await tg.sendMessage(chatId, `💸 Enter <b>${cur}</b> amount to withdraw via <b>${escapeHtml(m)}</b>:\n💰 <b>Balance:</b> ${fmtDualCurrency(u.balance || 0, cur, walletConfig)}\n📌 <b>Min Withdraw:</b> <b>${minExample}</b>\n\nSend /cancel to abort.`);
     } else if (data === "referral_menu" || data.startsWith("referral_menu|")) {
       const fromProfile = data.endsWith("|profile");
       if (!globalThis._botUsername) {
@@ -2900,10 +3081,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         if (me.ok && me.result?.username) globalThis._botUsername = me.result.username;
       }
       const uname = globalThis._botUsername || "bot", u = (await db.getUser(uid)) || {};
+      const cur = getUserCurrency(u, walletConfig);
       const pct = Number(walletConfig.referral_percent ?? 5);
       const link = `https://t.me/${uname}?start=ref_${uid}`;
       const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(`Join this bot to get virtual numbers & instant OTPs!`)}`;
-      const refText = `<blockquote>👥 <b>Refer &amp; Earn ${pct}% Commission</b></blockquote>\n\n🔗 <b>Your Referral Link:</b>\n<code>${link}</code>\n\n🎁 <b>Commission:</b> <b>${pct}%</b> lifetime on every OTP your referrals receive!\n👤 <b>Total Referrals:</b> <b>${u.referral_count || 0}</b>\n💰 <b>Total Ref Earned:</b> <b>৳${Number(u.referral_earnings || 0).toFixed(2)} BDT</b>`;
+      const refText = `<blockquote>👥 <b>Refer &amp; Earn ${pct}% Commission</b></blockquote>\n\n🔗 <b>Your Referral Link:</b>\n<code>${link}</code>\n\n🎁 <b>Commission:</b> <b>${pct}%</b> lifetime on every OTP your referrals receive!\n👤 <b>Total Referrals:</b> <b>${u.referral_count || 0}</b>\n💰 <b>Total Ref Earned:</b> ${fmtDualCurrency(u.referral_earnings || 0, cur, walletConfig)}`;
       await tg.safeEditMessage(chatId, msgId, refText, ikb([
         [btn("📋 Copy Link", { copy_text: link, style: "success" }), btn("📤 Share Link", { url: shareUrl, style: "primary" })],
         [btn("🔙 Back", { callback_data: fromProfile ? "profile_back" : "wallet_back", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
@@ -2919,7 +3101,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       if (cl && String(cl.user_id) === uid && cl.status === "pending" && nowTs() <= (cl.expires_at || 0)) {
         cl.status = "claimed"; await db.saveLeaderboard(lb);
         const u = await db.getUser(uid); if (u) { u.balance = Number(((u.balance || 0) + Number(cl.amount || 0)).toFixed(2)); await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, `🎉 Claimed <b>৳${Number(cl.amount).toFixed(2)} BDT</b>!`);
+        const cur = getUserCurrency(u, walletConfig);
+        await tg.sendMessage(chatId, `🎉 Claimed ${fmtDualCurrency(cl.amount, cur, walletConfig)}!`);
       } else await tg.sendMessage(chatId, "⚠️ Claim unavailable or expired.");
     } else if (data === "refresh_claim_bonus") {
       const u = await db.getUser(uid);
@@ -2938,10 +3121,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.sendMessage(chatId, "💎 Bonus feature completed for your account!", { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), false, globalThis._appOrigin, uid) });
         return new Response("OK");
       }
-      const cur = cfg.tiers[tierIdx];
+      const cur = cfg.tiers[tierIdx], uCur = getUserCurrency(u, walletConfig);
       const totalOtps = Math.max(0, Number(stats?.totalOtps || 0));
       if (totalOtps < cur.required_otps) {
-        await tg.sendMessage(chatId, `⏳ You need <b>${cur.required_otps - totalOtps}</b> more OTP(s) to claim Target ${tierIdx + 1} (<b>৳${cur.reward_bdt.toFixed(2)} BDT</b>)!`);
+        await tg.sendMessage(chatId, `⏳ You need <b>${cur.required_otps - totalOtps}</b> more OTP(s) to claim Target ${tierIdx + 1} (${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)})!`);
         return new Response("OK");
       }
       u.bonus_tier = tierIdx + 1;
@@ -2950,16 +3133,31 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       u.bonus_total_earned = Number(((u.bonus_total_earned || 0) + cur.reward_bdt).toFixed(2));
       await db.saveUser(uid, u);
       if (u.bonus_tier >= cfg.tiers.length) {
-        await tg.safeEditMessage(chatId, msgId, `🎉 <b>Final Bonus Claimed (Target 3/3)!</b>\n\n💰 <b>Added:</b> +৳${cur.reward_bdt.toFixed(2)} BDT\n💵 <b>New Balance:</b> <b>৳${u.balance.toFixed(2)} BDT</b>\n\n🏆 <i>All 3 targets completed!</i>`);
+        await tg.safeEditMessage(chatId, msgId, `🎉 <b>Final Bonus Claimed (Target 3/3)!</b>\n\n💰 <b>Added:</b> +${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)}\n💵 <b>New Balance:</b> ${fmtDualCurrency(u.balance, uCur, walletConfig)}\n\n🏆 <i>All 3 targets completed!</i>`);
         await tg.sendMessage(chatId, "🏆 অভিনন্দন! আপনি ৩টি টার্গেটই কমপ্লিট করেছেন!", { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), false, globalThis._appOrigin, uid) });
       } else {
-        await tg.safeEditMessage(chatId, msgId, `🎉 <b>Bonus Claimed (Target ${tierIdx + 1}/3)!</b>\n\n💰 <b>Added:</b> +৳${cur.reward_bdt.toFixed(2)} BDT\n💵 <b>New Balance:</b> <b>৳${u.balance.toFixed(2)} BDT</b>`, ikb([[btn(`🎯 Next Target (${u.bonus_tier + 1}/3)`, { callback_data: "refresh_claim_bonus", style: "success" })]]));
+        await tg.safeEditMessage(chatId, msgId, `🎉 <b>Bonus Claimed (Target ${tierIdx + 1}/3)!</b>\n\n💰 <b>Added:</b> +${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)}\n💵 <b>New Balance:</b> ${fmtDualCurrency(u.balance, uCur, walletConfig)}`, ikb([[btn(`🎯 Next Target (${u.bonus_tier + 1}/3)`, { callback_data: "refresh_claim_bonus", style: "success" })]]));
       }
     } else if (data === "start_live_support") {
       const u = await db.getUser(uid); if (u) { u.pending_action = { action: "live_support" }; await db.saveUser(uid, u); }
       await tg.sendMessage(chatId, "💬 Send your message for Admin Support (or /cancel):");
     } else if (isAdminUser(uid, env, walletConfig)) {
       if (data === "adm_panel") await tg.safeEditMessage(chatId, msgId, "👑 <b>Admin Control Hub</b>", adminPanelKb(uid, env, walletConfig));
+      else if (data === "adm_manage_admins_menu" && isSuperAdmin(uid, env)) {
+        const subs = walletConfig.sub_admins || {};
+        const rows = Object.entries(subs).map(([id, info]) => [btn(`🗑️ Remove Admin ${info?.name || id}`, { callback_data: `adm_del_subadmin|${id}`, style: "danger" })]);
+        rows.push([btn("➕ Add Sub-Admin", { callback_data: "adm_add_subadmin", style: "success" })]);
+        rows.push([btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        await tg.safeEditMessage(chatId, msgId, `👑 <b>Manage Sub-Admins (${Object.keys(subs).length})</b>\n\nAdd or remove sub-admins:`, ikb(rows));
+      } else if (data === "adm_add_subadmin" && isSuperAdmin(uid, env)) {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_add_subadmin" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, "👑 Enter the <b>Telegram User ID</b> to make Sub-Admin:\n\nSend /cancel to abort.");
+      } else if (data.startsWith("adm_del_subadmin|") && isSuperAdmin(uid, env)) {
+        const sid = data.slice("adm_del_subadmin|".length);
+        if (walletConfig.sub_admins) delete walletConfig.sub_admins[sid];
+        await db.saveWalletConfig(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, `🗑️ Removed Sub-Admin <code>${escapeHtml(sid)}</code>.`, ikb([[btn("👑 Back to Manage Admins", { callback_data: "adm_manage_admins_menu" })]]));
+      }
       else if (data === "adm_menu_platforms") await tg.safeEditMessage(chatId, msgId, "🌐 <b>Platforms, Services & Providers</b>", ikb([[btn("🌐 Manage Services", { callback_data: "adm_platforms_menu", style: "success" }), btn("📦 Manage Providers", { callback_data: "adm_providers_menu" })], [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       else if (data === "adm_method_videos_menu") {
         const enabled = walletConfig?.method_videos_enabled !== false;
@@ -3366,21 +3564,171 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       else if (data === "adm_lb_settings_menu") {
         const lb = await db.getLeaderboard();
         const cfg = getLeaderboardConfig(lb);
-        const poolTxt = cfg.bonus_pool > 0 ? `<b>৳${cfg.bonus_pool.toFixed(2)} BDT</b>` : `<i>Not Set (Pending Supply Notice)</i>`;
+        const now = nowTs();
+        const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+        const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
+        const todayOtps = Object.values(lb.daily_stats?.[todayKey] || {}).reduce((s, v) => s + Number(v || 0), 0);
+        const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
+        const autoPct = cfg.auto_pool_percent;
+        const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
+        const yOtps = Object.values(lb.daily_stats?.[yesterdayKey] || {}).reduce((s, v) => s + Number(v || 0), 0);
+        const yPayout = Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0));
+        const yShare = Number(((yPayout * autoPct) / 100).toFixed(2));
+        const poolTxt = cfg.bonus_pool > 0 ? fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig) : `<i>Not Set (Pending Supply Notice)</i>`;
         const splitLines = cfg.rank_percents.map((p, i) => `  • Top #${i + 1}: <b>${p}%</b>` + (cfg.bonus_pool > 0 ? ` (৳${((cfg.bonus_pool * p) / 100).toFixed(2)})` : "")).join("\n");
+        const quickApplyRow = [];
+        if (todayShare > 0) quickApplyRow.push(btn(`⚡ Use Today ${autoPct}% (৳${todayShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|set", style: "primary" }));
+        if (yShare > 0) quickApplyRow.push(btn(`📅 Use Yday ${autoPct}% (৳${yShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|yday", style: "primary" }));
         const kb = ikb([
-          [btn(cfg.enabled ? "🟢 Leaderboard: ON" : "🔴 Leaderboard: OFF", { callback_data: "adm_lb_toggle", style: cfg.enabled ? "success" : "danger" })],
           [
-            btn(`💰 Set Bonus Pool (${cfg.bonus_pool > 0 ? "৳" + cfg.bonus_pool.toFixed(0) : "Pending"})`, { callback_data: "adm_lb_set_pool", style: "success" }),
+            btn(cfg.enabled ? "🟢 Leaderboard: ON" : "🔴 Leaderboard: OFF", { callback_data: "adm_lb_toggle", style: cfg.enabled ? "success" : "danger" }),
+            btn(cfg.auto_pool_enabled ? `🤖 Auto ${autoPct}%: ON` : `🤖 Auto ${autoPct}%: OFF`, { callback_data: "adm_lb_auto_pool_toggle", style: cfg.auto_pool_enabled ? "success" : "danger" }),
+          ],
+          [
+            btn(`📊 Today OTP & ${autoPct}%`, { callback_data: "adm_lb_today_otp_report", style: "primary" }),
+            btn(`📈 Pool % (${autoPct}%)`, { callback_data: "adm_lb_set_auto_pct", style: "primary" }),
+          ],
+          ...(quickApplyRow.length ? [quickApplyRow] : []),
+          [
+            btn(`💰 Set Bonus Pool (${cfg.bonus_pool > 0 ? "৳" + cfg.bonus_pool.toFixed(2) : "Pending"})`, { callback_data: "adm_lb_set_pool", style: "success" }),
             ...(cfg.bonus_pool > 0 ? [btn("🗑️ Remove Bonus", { callback_data: "adm_lb_remove_pool", style: "danger" })] : []),
           ],
           [btn(`📊 Set Top 5 % (${cfg.rank_percents.join("/")})`, { callback_data: "adm_lb_set_pcts", style: "primary" })],
+          [btn("✏️ Custom Pending Text", { callback_data: "adm_lb_set_pending_text", style: "primary" })],
           [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, `🏆 <b>Leaderboard Manage</b>\n\n• <b>Status:</b> ${cfg.enabled ? "🟢 ON" : "🔴 OFF"}\n• <b>Cycle:</b> Daily (Auto Payout 12:00 AM BD)\n• <b>Display:</b> Top 10 (Top 5 get Bonus)\n• <b>Today Bonus Pool:</b> ${poolTxt}\n\n<b>📊 Top 5 Split:</b>\n${splitLines}`, kb);
+        const yLine = yOtps > 0 ? `\n• <b>Yesterday (${yesterdayKey}):</b> ${yOtps} OTPs • Paid ${fmtDualCurrency(yPayout, "BDT", walletConfig)} → <b>${autoPct}%:</b> ${fmtDualCurrency(yShare, "BDT", walletConfig)}` : "";
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `🏆 <b>Leaderboard Manage</b>\n\n`
+          + `• <b>Status:</b> ${cfg.enabled ? "🟢 ON" : "🔴 OFF"} • <b>Auto Rollover:</b> ${cfg.auto_pool_enabled ? `🟢 ON (${autoPct}%)` : "🔴 OFF"}\n`
+          + `• <b>Today Bonus Pool:</b> ${poolTxt}\n\n`
+          + `📊 <b>Today OTP &amp; Pool Calc (<code>${todayKey}</code>):</b>\n`
+          + `• <b>Today OTPs:</b> <b>${todayOtps} OTPs</b>\n`
+          + `• <b>Total OTP Payout:</b> ${fmtDualCurrency(todayPayout, "BDT", walletConfig)}\n`
+          + `• <b>${autoPct}% Leaderboard Pool Share:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}${yLine}\n\n`
+          + `<b>📊 Top 5 Split:</b>\n${splitLines}\n• <b>Pending Text:</b> <i>${escapeHtml(cfg.pending_text)}</i>`,
+          kb
+        );
+      } else if (data === "adm_lb_today_otp_report") {
+        const lb = await db.getLeaderboard();
+        const cfg = getLeaderboardConfig(lb);
+        const now = nowTs();
+        const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+        const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
+        const autoPct = cfg.auto_pool_percent;
+        const todayOtps = Object.values(lb.daily_stats?.[todayKey] || {}).reduce((s, v) => s + Number(v || 0), 0);
+        const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
+        const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
+        const yOtps = Object.values(lb.daily_stats?.[yesterdayKey] || {}).reduce((s, v) => s + Number(v || 0), 0);
+        const yPayout = Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0));
+        const yShare = Number(((yPayout * autoPct) / 100).toFixed(2));
+        const svcMap = lb.daily_service_payouts?.[todayKey] || {};
+        const svcLines = Object.entries(svcMap).sort((a, b) => (b[1]?.payout || 0) - (a[1]?.payout || 0)).map(([s, d]) => {
+          const sp = Number(d?.payout || 0), sc = Number(d?.otps || 0);
+          const sShare = Number(((sp * autoPct) / 100).toFixed(4));
+          return `  • <b>${escapeHtml(s)}:</b> ${sc} OTPs → ৳${sp.toFixed(2)} (<b>${autoPct}%:</b> ৳${sShare.toFixed(2)})`;
+        });
+        const rows = [];
+        if (todayShare > 0) {
+          rows.push([
+            btn(`➕ Add +৳${todayShare.toFixed(2)} to Pool`, { callback_data: "adm_lb_apply_pool|add", style: "success" }),
+            btn(`⚡ Set Pool = ৳${todayShare.toFixed(2)}`, { callback_data: "adm_lb_apply_pool|set", style: "primary" }),
+          ]);
+        }
+        if (yShare > 0) {
+          rows.push([btn(`📅 Set Pool = Yesterday ${autoPct}% (৳${yShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|yday", style: "primary" })]);
+        }
+        rows.push([btn(`📈 Change Pool % (${autoPct}%)`, { callback_data: "adm_lb_set_auto_pct", style: "primary" }), btn("🔄 Refresh", { callback_data: "adm_lb_today_otp_report", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh })]);
+        rows.push([btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `📊 <b>Daily OTP &amp; ${autoPct}% Leaderboard Pool</b>\n\n`
+          + `📅 <b>Today (<code>${todayKey}</code>):</b>\n`
+          + `• <b>Total OTPs:</b> <b>${todayOtps}</b>\n`
+          + `• <b>Total OTP Payout:</b> ${fmtDualCurrency(todayPayout, "BDT", walletConfig)}\n`
+          + `• <b>${autoPct}% Bonus Share:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}\n\n`
+          + `<b>🏷️ Service Breakdown (Today):</b>\n${svcLines.length ? svcLines.join("\n") : "<i>No OTP payouts recorded today yet.</i>"}\n\n`
+          + `📅 <b>Yesterday (<code>${yesterdayKey}</code>):</b> ${yOtps} OTPs • Paid ৳${yPayout.toFixed(2)} • <b>${autoPct}%:</b> ৳${yShare.toFixed(2)}\n`
+          + `🎁 <b>Current Active Today Pool:</b> ${fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig)}\n\n`
+          + `<i>Auto Rollover ${cfg.auto_pool_enabled ? "ON: রাত ১২টায় আজকের " + autoPct + "% অটোমেটিক আগামীকালের লিডারবোর্ড পুল হবে" : "OFF (ম্যানুয়াল মোড)"}।</i>`,
+          ikb(rows)
+        );
+      } else if (data === "adm_lb_auto_pool_toggle") {
+        const lb = await db.getLeaderboard();
+        lb.settings.auto_pool_enabled = lb.settings.auto_pool_enabled === false;
+        await db.saveLeaderboard(lb);
+        const onNow = lb.settings.auto_pool_enabled !== false;
+        const pct = Number(lb.settings.auto_pool_percent ?? 10);
+        await tg.safeEditMessage(chatId, msgId, `✅ Daily Auto <b>${pct}%</b> Leaderboard Pool Rollover is now <b>${onNow ? "🟢 ON" : "🔴 OFF"}</b>.`, ikb([[btn("🏆 Back to Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data === "adm_lb_set_auto_pct") {
+        const lb = await db.getLeaderboard();
+        const curPct = Number(lb.settings?.auto_pool_percent ?? 10);
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_auto_pct" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `📈 Enter <b>Leaderboard Pool %</b> calculated from daily OTP payouts (Current: <b>${curPct}%</b>, e.g. <code>10</code> or <code>20</code>):\n\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_lb_apply_pool|")) {
+        const mode = data.split("|")[1];
+        const lb = await db.getLeaderboard();
+        const cfg = getLeaderboardConfig(lb);
+        const now = nowTs();
+        const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+        const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
+        const refKey = mode === "yday" ? yesterdayKey : todayKey;
+        const basePayout = Math.max(0, Number(lb.daily_payouts?.[refKey] || 0));
+        const share = Number(((basePayout * cfg.auto_pool_percent) / 100).toFixed(2));
+        if (mode === "add") lb.settings.bonus_pool = Number((cfg.bonus_pool + share).toFixed(2));
+        else lb.settings.bonus_pool = share;
+        lb.settings.pool_set_day = lb.settings.bonus_pool > 0 ? todayKey : "";
+        await db.saveLeaderboard(lb);
+        const au = await db.getUser(uid); if (au?.pending_action) { au.pending_action = null; await db.saveUser(uid, au); }
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `✅ Active Today Bonus Pool updated to ${fmtDualCurrency(lb.settings.bonus_pool, "BDT", walletConfig)}!`,
+          ikb([[btn("📊 Back to Report", { callback_data: "adm_lb_today_otp_report" }), btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]])
+        );
+      } else if (data === "adm_lb_set_pending_text") {
+        const lb = await db.getLeaderboard();
+        const cfg = getLeaderboardConfig(lb);
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_pending_text" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `✏️ <b>Custom Pending Bonus Message</b>\n\nবোনাস সেট করা না থাকলে লিডারবোর্ডে যে লেখাটি দেখাবে তা পাঠান।\n\n• <b>Current:</b> <i>${escapeHtml(cfg.pending_text)}</i>\n• <b>Default:</b> <i>${escapeHtml(DEFAULT_LB_PENDING_TEXT)}</i>\n\nনতুন যেকোনো টেক্সট পাঠান (বা আগের ডিফল্ট ফিরিয়ে আনতে <code>reset</code> লিখুন / নিচের বাটন চাপুন)। বাতিল করতে /cancel।`, {
+          reply_markup: ikb([
+            [btn("🔄 Reset to Default", { callback_data: "adm_lb_reset_pending_text", style: "danger" })],
+            [btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          ]),
+        });
+      } else if (data === "adm_lb_reset_pending_text") {
+        const lb = await db.getLeaderboard();
+        lb.settings.pending_text = "";
+        await db.saveLeaderboard(lb);
+        const u = await db.getUser(uid); if (u) { u.pending_action = null; await db.saveUser(uid, u); }
+        await tg.safeEditMessage(chatId, msgId, `✅ Pending bonus text reset to default:\n\n📊 <i>${escapeHtml(DEFAULT_LB_PENDING_TEXT)}</i>`, ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_lb_set_pool") {
+        const lb = await db.getLeaderboard();
+        const cfg = getLeaderboardConfig(lb);
+        const now = nowTs();
+        const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+        const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
+        const autoPct = cfg.auto_pool_percent;
+        const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
+        const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
+        const yPayout = Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0));
+        const yShare = Number(((yPayout * autoPct) / 100).toFixed(2));
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_pool" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, `💰 Enter <b>Today's Bonus Pool (BDT)</b> (e.g. <code>500</code>, or <code>0</code> for pending message):\n\nSend /cancel to abort.`);
+        const qBtns = [];
+        if (todayShare > 0) qBtns.push(btn(`⚡ Use Today ${autoPct}% (৳${todayShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|set", style: "success" }));
+        if (yShare > 0) qBtns.push(btn(`📅 Use Yesterday ${autoPct}% (৳${yShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|yday", style: "primary" }));
+        await tg.sendMessage(
+          chatId,
+          `💰 <b>Set Bonus Pool (BDT)</b>\n\n`
+          + `📊 <b>Suggested (${autoPct}% of OTP Payouts):</b>\n`
+          + `• Today (<code>${todayKey}</code>): ${fmtDualCurrency(todayShare, "BDT", walletConfig)} <i>(from ৳${todayPayout.toFixed(2)})</i>\n`
+          + `• Yesterday (<code>${yesterdayKey}</code>): ${fmtDualCurrency(yShare, "BDT", walletConfig)} <i>(from ৳${yPayout.toFixed(2)})</i>\n\n`
+          + `নিচের বাটনে ট্যাপ করে সরাসরি সেট করতে পারেন, অথবা নিজের ইচ্ছামতো কম-বেশি যেকোনো BDT অ্যামাউন্ট লিখে পাঠান (যেমন <code>500</code>, বা পেন্ডিং রাখতে <code>0</code>):\n\nSend /cancel to abort.`,
+          qBtns.length ? { reply_markup: ikb([qBtns]) } : {}
+        );
       } else if (data === "adm_lb_remove_pool") {
         const lb = await db.getLeaderboard();
         lb.settings.bonus_pool = 0;
@@ -3405,8 +3753,29 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, `✅ Leaderboard cycle switched to <b>${wasWeekly ? "Daily (24h)" : "Weekly (7 Days)"}</b>.`, ikb([[btn("🏆 Back to Settings", { callback_data: "adm_lb_settings_menu" })]]));
       }
       else if (data === "adm_menu_wallet") {
-        const wSummary = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => `• <b>${escapeHtml(m)}:</b> ৳${Number(d.min_withdraw ?? 10).toFixed(2)}`).join("\n");
-        await tg.safeEditMessage(chatId, msgId, `💰 <b>Wallet & Withdraw</b>\n\n<b>💳 Current Minimum Withdraw:</b>\n${wSummary || "৳10.00"}`, ikb([[btn("Withdraw Requests", { callback_data: "adm_withdraw_requests" }), btn("💳 Min Withdraw", { callback_data: "adm_min_withdraw_menu", style: "primary" })], [btn("Rate Settings", { callback_data: "adm_rate_settings" })], [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        const usdRate = getUsdRate(walletConfig);
+        const defCur = String(walletConfig.default_currency || "BDT").toUpperCase() === "USD" ? "USD" : "BDT";
+        const wSummary = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => `• <b>${escapeHtml(m)}:</b> ৳${Number(d.min_withdraw ?? 10).toFixed(2)} (${fmtCurrency(d.min_withdraw ?? 10, "USD", walletConfig)})`).join("\n");
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `💰 <b>Wallet &amp; Withdraw</b>\n\n💱 <b>USD Exchange Rate:</b> <code>$1 USD = ৳${usdRate.toFixed(2)} BDT</code>\n🌐 <b>Default Currency:</b> <b>${defCur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)"}</b>\n\n<b>💳 Current Minimum Withdraw:</b>\n${wSummary || "৳10.00"}`,
+          ikb([
+            [btn("Withdraw Requests", { callback_data: "adm_withdraw_requests" }), btn("💳 Min Withdraw", { callback_data: "adm_min_withdraw_menu", style: "primary" })],
+            [btn(`💱 USD Rate (৳${usdRate.toFixed(2)})`, { callback_data: "adm_set_usd_rate", style: "primary" }), btn(`🌐 Default: ${defCur}`, { callback_data: "adm_toggle_default_currency", style: "success" })],
+            [btn("Rate Settings", { callback_data: "adm_rate_settings" })],
+            [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          ])
+        );
+      } else if (data === "adm_set_usd_rate") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_usd_rate" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `💱 Enter how many <b>BDT (৳)</b> equal <b>$1 USD</b> (Current: <code>${getUsdRate(walletConfig).toFixed(2)}</code>, e.g. <code>128</code>):\n\nSend /cancel to abort.`);
+      } else if (data === "adm_toggle_default_currency") {
+        const prev = String(walletConfig.default_currency || "BDT").toUpperCase() === "USD" ? "USD" : "BDT";
+        walletConfig.default_currency = prev === "USD" ? "BDT" : "USD";
+        await db.saveWalletConfig(walletConfig);
+        const nowCur = walletConfig.default_currency;
+        await tg.safeEditMessage(chatId, msgId, `✅ Default currency for new/unset users set to <b>${nowCur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)"}</b>.`, ikb([[btn("💰 Back to Wallet & Withdraw", { callback_data: "adm_menu_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_min_withdraw_menu") {
         const methods = walletConfig.withdraw_methods || {};
         const rows = Object.entries(methods).map(([m, d]) => [btn(`${m} (Min ৳${Number(d.min_withdraw ?? 10).toFixed(2)})`, { callback_data: `adm_set_min_wd|${m}`, style: "primary" })]);
@@ -3576,16 +3945,22 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data === "adm_withdraw_requests") {
         const list = await db.getWithdrawals("pending_manual", null, 10);
         if (!list.length) await tg.sendMessage(chatId, "✅ No pending withdrawals.");
-        for (const w of list) await tg.sendMessage(chatId, `💳 <code>${w.id}</code>\n👤 <code>${w.user_id}</code>\n🏦 ${escapeHtml(w.method)}: <code>${escapeHtml(w.account)}</code>\n💰 <b>৳${Number(w.amount).toFixed(2)}</b>`, { reply_markup: ikb([[btn("✅ Approve", { callback_data: `wd_approve|${w.id}`, style: "success" }), btn("❌ Reject", { callback_data: `wd_reject|${w.id}`, style: "danger" })]]) });
+        for (const w of list) await tg.sendMessage(chatId, `💳 <code>${w.id}</code>\n👤 <code>${w.user_id}</code>\n🏦 ${escapeHtml(w.method)}: <code>${escapeHtml(w.account)}</code>\n💰 ${fmtDualCurrency(w.amount, w.currency || "BDT", walletConfig)}`, { reply_markup: ikb([[btn("✅ Approve", { callback_data: `wd_approve|${w.id}`, style: "success" }), btn("❌ Reject", { callback_data: `wd_reject|${w.id}`, style: "danger" })]]) });
       } else if (data.startsWith("wd_approve|")) {
         const w = await db.updateWithdrawal(data.split("|")[1], { status: "completed" });
-        if (w) { await tg.sendMessage(w.user_id, `✅ Withdrawal <code>${w.id}</code> (৳${Number(w.amount).toFixed(2)}) approved!`).catch(() => {}); await tg.safeEditMessage(chatId, msgId, `✅ Approved <code>${w.id}</code>`); }
+        if (w) {
+          const wu = await db.getUser(w.user_id);
+          const uCur = getUserCurrency(wu, walletConfig);
+          await tg.sendMessage(w.user_id, `✅ Withdrawal <code>${w.id}</code> (${fmtDualCurrency(w.amount, uCur, walletConfig)}) approved!`).catch(() => {});
+          await tg.safeEditMessage(chatId, msgId, `✅ Approved <code>${w.id}</code> (${fmtDualCurrency(w.amount, "BDT", walletConfig)})`);
+        }
       } else if (data.startsWith("wd_reject|")) {
         const w = await db.getWithdrawal(data.split("|")[1]);
         if (w && w.status === "pending_manual") {
           await db.updateWithdrawal(w.id, { status: "rejected" });
           const u = await db.getUser(w.user_id); if (u) { u.balance = Number(((u.balance || 0) + Number(w.amount)).toFixed(2)); await db.saveUser(w.user_id, u); }
-          await tg.sendMessage(w.user_id, `❌ Withdrawal <code>${w.id}</code> rejected & refunded.`).catch(() => {});
+          const uCur = getUserCurrency(u, walletConfig);
+          await tg.sendMessage(w.user_id, `❌ Withdrawal <code>${w.id}</code> (${fmtDualCurrency(w.amount, uCur, walletConfig)}) rejected &amp; refunded.`).catch(() => {});
           await tg.safeEditMessage(chatId, msgId, `❌ Rejected <code>${w.id}</code>`);
         }
       } else if (data === "adm_rate_settings") {
@@ -3701,7 +4076,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     }
     if (cmd === "/profile" || cmd === "/me") {
       if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
-      await tg.sendMessage(chatId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), { reply_markup: profileViewKb(walletConfig) });
+      await tg.sendMessage(chatId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), { reply_markup: profileViewKb(walletConfig, await db.getUser(uid)) });
       return new Response("OK");
     }
     if ((cmd === "/testotp" || cmd === "/simotp") && isAdminUser(uid, env, walletConfig)) {
@@ -3731,7 +4106,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     return new Response("OK");
   }
   if (text.includes("𝐖𝐚𝐥𝐥𝐞𝐭") || text.toUpperCase().includes("WALLET")) {
-    await tg.sendMessage(chatId, await formatWalletMessage(db, uid, walletConfig), { reply_markup: walletViewKb(walletConfig) });
+    await tg.sendMessage(chatId, await formatWalletMessage(db, uid, walletConfig), { reply_markup: walletViewKb(walletConfig, await db.getUser(uid)) });
     return new Response("OK");
   }
   if (text.toUpperCase().includes("CLAIM BONUS") || text === "/bonus") {
@@ -3753,7 +4128,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   }
   if (text.toUpperCase().includes("PROFILE STATUS") || text === "/profile" || text === "/me") {
     if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
-    await tg.sendMessage(chatId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), { reply_markup: profileViewKb(walletConfig) });
+    await tg.sendMessage(chatId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), { reply_markup: profileViewKb(walletConfig, await db.getUser(uid)) });
     return new Response("OK");
   }
   if (text.includes("𝐒𝐮𝐩𝐩𝐨𝐫𝐭") || text.toUpperCase().includes("SUPPORT")) {
@@ -3931,13 +4306,19 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     if (!u.wallets) u.wallets = {}; u.wallets[pa.method] = text; u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Saved <b>${escapeHtml(pa.method)}</b>: <code>${escapeHtml(text)}</code>`);
   } else if (pa.action === "withdraw_amount") {
-    const amt = parseFloat(text), minW = Number(walletConfig.withdraw_methods?.[pa.method]?.min_withdraw ?? 10);
-    if (isNaN(amt) || amt < minW || amt > u.balance) { await tg.sendMessage(chatId, `❌ Invalid amount (Min ৳${minW}, Balance ৳${u.balance.toFixed(2)}).`); return new Response("OK"); }
-    u.balance = Number((u.balance - amt).toFixed(2)); u.pending_action = null; await db.saveUser(uid, u);
+    const rawAmt = parseFloat(text), cur = pa.currency || getUserCurrency(u, walletConfig), rate = getUsdRate(walletConfig);
+    const minW = Number(walletConfig.withdraw_methods?.[pa.method]?.min_withdraw ?? 10);
+    const bdtAmt = cur === "USD" ? Number((rawAmt * rate).toFixed(2)) : rawAmt;
+    if (isNaN(rawAmt) || rawAmt <= 0 || bdtAmt < (minW - 0.001) || bdtAmt > (Number(u.balance || 0) + 0.001)) {
+      await tg.sendMessage(chatId, `❌ Invalid <b>${cur}</b> amount!\n📌 <b>Min:</b> ${fmtCurrency(minW, cur, walletConfig, { code: true })} • <b>Balance:</b> ${fmtDualCurrency(u.balance || 0, cur, walletConfig)}`);
+      return new Response("OK");
+    }
+    const finalBdt = Math.min(Number(u.balance || 0), bdtAmt);
+    u.balance = Math.max(0, Number((Number(u.balance || 0) - finalBdt).toFixed(2))); u.pending_action = null; await db.saveUser(uid, u);
     const wId = `W${nowTs()}${Math.floor(Math.random() * 900 + 100)}`;
-    await db.addWithdrawal({ id: wId, user_id: uid, method: pa.method, amount: amt, account: u.wallets[pa.method], status: "pending_manual", ts: nowTs(), type: "manual" });
-    await tg.sendMessage(adminId, `💳 <b>Withdraw</b> <code>${wId}</code>\n👤 <code>${uid}</code>\n🏦 ${escapeHtml(pa.method)}: <code>${escapeHtml(u.wallets[pa.method])}</code>\n💰 ৳${amt.toFixed(2)}`, { reply_markup: ikb([[btn("✅ Approve", { callback_data: `wd_approve|${wId}`, style: "success" }), btn("❌ Reject", { callback_data: `wd_reject|${wId}`, style: "danger" })]]) });
-    await tg.sendMessage(chatId, `✅ Request <code>${wId}</code> submitted!`);
+    await db.addWithdrawal({ id: wId, user_id: uid, method: pa.method, amount: finalBdt, currency: cur, requested_amount: rawAmt, account: u.wallets[pa.method], status: "pending_manual", ts: nowTs(), type: "manual" });
+    await tg.sendMessage(adminId, `💳 <b>Withdraw</b> <code>${wId}</code>\n👤 <code>${uid}</code>\n🏦 ${escapeHtml(pa.method)}: <code>${escapeHtml(u.wallets[pa.method])}</code>\n💰 ${fmtDualCurrency(finalBdt, cur, walletConfig)}`, { reply_markup: ikb([[btn("✅ Approve", { callback_data: `wd_approve|${wId}`, style: "success" }), btn("❌ Reject", { callback_data: `wd_reject|${wId}`, style: "danger" })]]) });
+    await tg.sendMessage(chatId, `✅ Request <code>${wId}</code> submitted!\n💰 <b>Amount:</b> ${fmtDualCurrency(finalBdt, cur, walletConfig)}`);
   } else if (pa.action === "adm_set_rate" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text);
     if (!isNaN(val) && val >= 0) {
@@ -4001,6 +4382,16 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     u.pending_action = null; await db.saveUser(uid, u);
     const label = pa.method === "ALL" ? "ALL Withdraw Methods" : pa.method;
     await tg.sendMessage(chatId, `✅ Minimum withdraw for <b>${escapeHtml(label)}</b> saved to <b>৳${val.toFixed(2)} BDT</b>!`, { reply_markup: ikb([[btn("💳 Min Withdraw Settings", { callback_data: "adm_min_withdraw_menu" })], [btn("🔙 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]) });
+  } else if (pa.action === "adm_set_usd_rate" && isAdminUser(uid, env, walletConfig)) {
+    const val = parseFloat(text.trim());
+    if (isNaN(val) || val <= 0 || val > 10000) {
+      await tg.sendMessage(chatId, "❌ Invalid rate! Enter a positive number for ৳ per $1 USD (e.g. <code>128</code>) or /cancel.");
+      return new Response("OK");
+    }
+    walletConfig.usd_to_bdt_rate = Number(val.toFixed(2));
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ USD exchange rate updated to <b>$1 USD = ৳${walletConfig.usd_to_bdt_rate.toFixed(2)} BDT</b>!`, { reply_markup: ikb([[btn("💰 Wallet & Withdraw", { callback_data: "adm_menu_wallet" })], [btn("🔙 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]) });
   } else if (pa.action === "bulk_custom_qty") {
     const qty = parseInt(text.trim(), 10);
     const limit = Math.floor(Number(u.bulk_limit || 0));
@@ -4141,6 +4532,19 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveLeaderboard(lb);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Updated Leaderboard Reward:\n\n<blockquote>${escapeHtml(finalRewardText)}</blockquote>`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
+  } else if (pa.action === "adm_lb_set_pending_text" && isAdminUser(uid, env, walletConfig)) {
+    const val = text.trim();
+    if (!val) {
+      await tg.sendMessage(chatId, "❌ Empty text. Send your custom notice text (or <code>reset</code> / /cancel).");
+      return new Response("OK");
+    }
+    const lb = await db.getLeaderboard();
+    const isReset = val.toLowerCase() === "reset";
+    lb.settings.pending_text = isReset ? "" : val.slice(0, 220);
+    await db.saveLeaderboard(lb);
+    u.pending_action = null; await db.saveUser(uid, u);
+    const shown = isReset ? DEFAULT_LB_PENDING_TEXT : lb.settings.pending_text;
+    await tg.sendMessage(chatId, `✅ Leaderboard pending text ${isReset ? "reset to default" : "updated"}!\n\n📊 <i>${escapeHtml(shown)}</i>`, { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
   } else if (pa.action === "adm_lb_set_pool" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text.trim());
     if (isNaN(val) || val < 0) {
@@ -4168,6 +4572,17 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     const pool = Number(lb.settings.bonus_pool ?? 500);
     const preview = nums.map((p, i) => `• Top #${i + 1}: <b>${p}%</b> (৳${((pool * p) / 100).toFixed(2)})`).join("\n");
     await tg.sendMessage(chatId, `✅ Updated Top 5 Percentages!\n\n${preview}`, { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
+  } else if (pa.action === "adm_lb_set_auto_pct" && isAdminUser(uid, env, walletConfig)) {
+    const val = parseFloat(text.trim());
+    if (isNaN(val) || val < 0 || val > 100) {
+      await tg.sendMessage(chatId, "❌ Invalid percentage. Enter a number between <code>0</code> and <code>100</code> (e.g. <code>10</code> or <code>20</code>) or /cancel.");
+      return new Response("OK");
+    }
+    const lb = await db.getLeaderboard();
+    lb.settings.auto_pool_percent = Number(val.toFixed(2));
+    await db.saveLeaderboard(lb);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ Daily Leaderboard Pool % updated to <b>${lb.settings.auto_pool_percent}%</b> of OTP payouts!`, { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
   } else if (pa.action === "adm_u_rate_svc" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text);
     if (isNaN(val) || val < 0) { await tg.sendMessage(chatId, "❌ Invalid rate. Enter a valid number or /cancel."); return new Response("OK"); }
@@ -4261,6 +4676,15 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ OTP Source Chat ID updated to: <code>${escapeHtml(cid)}</code>`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
+  } else if (pa.action === "adm_add_subadmin" && isSuperAdmin(uid, env)) {
+    const sid = text.trim();
+    if (!/^\d{5,16}$/.test(sid)) { await tg.sendMessage(chatId, "❌ Invalid User ID. Send numeric Telegram User ID or /cancel."); return new Response("OK"); }
+    if (!walletConfig.sub_admins || typeof walletConfig.sub_admins !== "object") walletConfig.sub_admins = {};
+    const targetU = await db.getUser(sid);
+    walletConfig.sub_admins[sid] = { name: targetU?.name || sid, permissions: ["numbers", "stats", "wallet", "platforms", "broadcast", "otp_inbox"] };
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ Added Sub-Admin <code>${escapeHtml(sid)}</code>!`, { reply_markup: ikb([[btn("👑 Manage Admins", { callback_data: "adm_manage_admins_menu" })]]) });
   } else if (pa.action === "adm_broadcast" && isAdminUser(uid, env, walletConfig)) {
     u.pending_action = null; await db.saveUser(uid, u);
     const ids = await db.getAllUserIds(); let sent = 0;
