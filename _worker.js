@@ -1666,7 +1666,7 @@ async function formatLeaderboardMessage(db, uid, tg = null) {
   const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
   const hasPool = Number(data.bonus_pool || 0) > 0;
   const bonusHeader = hasPool
-    ? `<blockquote>🎁 <b>TODAY BONUS POOL: ${fmtCurrency(data.bonus_pool, cur, wc, { code: true })}</b>\n`
+    ? `<blockquote>🎁 <b>TODAY BONUS POOL: ${fmtCurrency(data.bonus_pool, cur, wc, { code: true })}</b>\n<i>⏳ ওটিপি কাউন্ট হচ্ছে... (রাত ১২:০০ AM পর্যন্ত)</i>\n\n`
       + data.rank_percents.map((pct, i) => `${medals[i]} <b>#${i + 1}:</b> ${fmtCurrency((data.bonus_pool * pct) / 100, cur, wc)} (${pct}%)`).join("\n")
       + `</blockquote>\n`
     : `<blockquote>🎁 <b>TODAY BONUS</b>\n📊 <i>${escapeHtml(data.pending_text || DEFAULT_LB_PENDING_TEXT)}</i>\n🏅 <i>Top 5 Split: ${data.rank_percents.join("% / ")}% (Auto credit 12:00 AM)</i></blockquote>\n`;
@@ -1780,6 +1780,14 @@ function renderLeaderboardAppHtml() {
   .my-otp span{font-size:9px;color:#94a3b8}
   .gift-sq{width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,#f59e0b,#ea580c);display:flex;align-items:center;justify-content:center;font-size:19px}
   .empty{text-align:center;padding:32px 12px;color:#94a3b8;font-size:13px}
+  .cur-modal{position:fixed;inset:0;background:rgba(2,6,23,.78);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:16px;z-index:50}
+  .cur-modal.open{display:flex}
+  .cur-box{width:100%;max-width:340px;background:linear-gradient(160deg,#0f172a,#1e293b);border:1px solid rgba(56,189,248,.35);border-radius:18px;padding:18px;box-shadow:0 16px 40px rgba(0,0,0,.6);text-align:center}
+  .cur-box h4{font-size:15px;color:#fff;margin-bottom:6px}
+  .cur-box p{font-size:12.5px;color:#cbd5e1;line-height:1.45;margin-bottom:14px}
+  .cur-acts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .cur-cancel{padding:10px;border-radius:11px;border:1px solid rgba(148,163,184,.28);background:rgba(30,41,59,.9);color:#cbd5e1;font-size:13px;font-weight:600;cursor:pointer}
+  .cur-ok{padding:10px;border-radius:11px;border:0;background:linear-gradient(135deg,#10b981,#059669);color:#fff;font-size:13px;font-weight:700;cursor:pointer}
 </style>
 </head>
 <body>
@@ -1838,6 +1846,16 @@ function renderLeaderboardAppHtml() {
     </div>
   </div>
 </div>
+<div class="cur-modal" id="curModal">
+  <div class="cur-box">
+    <h4>💱 কারেন্সি পরিবর্তন</h4>
+    <p id="curModalTxt">কারেন্সি পরিবর্তন করতে চান?</p>
+    <div class="cur-acts">
+      <button class="cur-cancel" onclick="closeCurModal()">❌ Cancel</button>
+      <button class="cur-ok" onclick="confirmCur()">✅ Confirm</button>
+    </div>
+  </div>
+</div>
 <script>
 const tg = window.Telegram && window.Telegram.WebApp;
 if (tg) { try { tg.ready(); tg.expand(); } catch(e){} }
@@ -1847,7 +1865,6 @@ const tgUid = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataU
 let uid = tgUid || urlParams.get("uid") || "";
 try { if (uid) localStorage.setItem("bot_uid", uid); else uid = localStorage.getItem("bot_uid") || ""; } catch(e){}
 let weekEndTs = 0, cdTimer = null, currentTab = "board", curCode = "", usdRate = 128, lastBoardData = null;
-try { curCode = localStorage.getItem("lb_currency") || ""; } catch(e){}
 function fmtMoney(bdt){
   const n = Number(bdt || 0);
   if (curCode === "USD") {
@@ -1861,9 +1878,18 @@ function updateCurBtn(){
   if (b) b.textContent = curCode === "USD" ? "$ USD" : "৳ BDT";
 }
 function toggleCur(){
+  const next = curCode === "USD" ? "BDT" : "USD";
+  const label = next === "USD" ? "🇺🇸 US Dollar ($ USD)" : "🇧🇩 BD Taka (৳ BDT)";
+  document.getElementById("curModalTxt").innerHTML = "আপনার ডিসপ্লে কারেন্সি <b>" + label + "</b>-এ পরিবর্তন করতে চান?<br><span style='color:#93c5fd;font-size:11.5px'>Rate: $1 USD = ৳" + usdRate.toFixed(2) + " BDT</span>";
+  document.getElementById("curModal").classList.add("open");
+}
+function closeCurModal(){
+  document.getElementById("curModal").classList.remove("open");
+}
+function confirmCur(){
   curCode = curCode === "USD" ? "BDT" : "USD";
-  try { localStorage.setItem("lb_currency", curCode); } catch(e){}
   updateCurBtn();
+  closeCurModal();
   if (lastBoardData) renderBoard(lastBoardData);
 }
 const tierLabels = { diamond: "💎 Diamond", gold: "🥇 Gold", silver: "🥈 Silver", none: "🎖 Regular" };
@@ -1903,7 +1929,8 @@ function renderBoard(data){
     const pendingMsg = (!rawPending || rawPending === "আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে") ? "ওটিপি কাউন্ট হচ্ছে..." : rawPending;
     const poolEl = document.getElementById("poolTxt");
     if (pool > 0) {
-      poolEl.innerHTML = '🏆 TODAY BONUS: <span style="color:#fff">' + fmtMoney(pool) + ' ' + curCode + '</span>';
+      poolEl.innerHTML = '🏆 TODAY BONUS: <span style="color:#fff">' + fmtMoney(pool) + ' ' + curCode + '</span>'
+        + '<div style="font-size:10.5px;color:#93c5fd;margin-top:2px;font-weight:600;display:flex;align-items:center;gap:5px"><span class="pool-dot" style="width:6px;height:6px"></span>ওটিপি কাউন্ট হচ্ছে... (রাত ১২টা পর্যন্ত)</div>';
     } else {
       poolEl.innerHTML = '<span class="pool-pending"><span class="pool-dot"></span>' + esc(pendingMsg) + '</span>';
     }
@@ -3147,7 +3174,30 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     } else if (data.startsWith("toggle_currency|")) {
       const src = data.split("|")[1] || "wallet";
       const u = (await db.getUser(uid)) || {};
-      const nextCur = getUserCurrency(u, walletConfig) === "USD" ? "BDT" : "USD";
+      const curNow = getUserCurrency(u, walletConfig);
+      const nextCur = curNow === "USD" ? "BDT" : "USD";
+      const curBadge = curNow === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)";
+      const nextBadge = nextCur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)";
+      const usdRate = getUsdRate(walletConfig);
+      const bal = Number(u.balance || 0);
+      await tg.safeEditMessage(
+        chatId,
+        msgId,
+        `💱 <b>Change Currency Confirmation</b>\n\n`
+        + `• <b>Current:</b> ${curBadge}\n`
+        + `• <b>Switch To:</b> <b>${nextBadge}</b>\n`
+        + `• <b>Exchange Rate:</b> <code>$1 USD = ৳${usdRate.toFixed(2)} BDT</code>\n`
+        + `• <b>Balance Preview:</b> <b>${fmtCurrency(bal, curNow, walletConfig, { code: true })}</b> → <b>${fmtCurrency(bal, nextCur, walletConfig, { code: true })}</b>\n\n`
+        + `কারেন্সি পরিবর্তন নিশ্চিত করতে নিচের <b>Confirm</b> বাটনে চাপুন:`,
+        ikb([
+          [btn(`✅ Confirm Switch to ${nextCur}`, { callback_data: `confirm_currency|${src}|${nextCur}`, style: "success" })],
+          [btn("❌ Cancel", { callback_data: src === "profile" ? "profile_back" : "wallet_back", style: "danger" })],
+        ])
+      );
+    } else if (data.startsWith("confirm_currency|")) {
+      const [, src = "wallet", rawCur = "BDT"] = data.split("|");
+      const nextCur = String(rawCur).toUpperCase() === "USD" ? "USD" : "BDT";
+      const u = (await db.getUser(uid)) || {};
       u.currency = nextCur;
       await db.saveUser(uid, u);
       if (src === "profile") {
@@ -3712,6 +3762,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           msgId,
           `🏆 <b>Leaderboard Manage</b> <i>(24h • Top 10 • Top 5 Bonus)</i>\n\n`
           + `• <b>Active Pool:</b> ${liveStateTxt}\n`
+          + `  <i>⏳ কাউন্ট হচ্ছে... (রাত ১২:০০ AM পর্যন্ত আজকের OTP কাউন্ট চলবে)</i>\n`
           + `• <b>Today OTPs:</b> <b>${todayOtps}</b> • <b>Paid:</b> ${fmtDualCurrency(todayPayout, "BDT", walletConfig)}\n`
           + `• <b>Today ${autoPct}% Pool Calc:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}\n`
           + `• <b>Top 5 Split:</b> <code>${pctSummary}</code>\n\n`
