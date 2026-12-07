@@ -1000,12 +1000,12 @@ class BotDB {
 function mainMenuKb(isAdmin = false, showClaimBonus = true, appOrigin = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const row2 = [{ text: "💰 My Wallet", style: "primary" }];
+  const row2 = [{ text: "💰 My Wallet", style: "success" }];
   if (showClaimBonus) row2.push({ text: "💎 Claim Bonus", style: "primary" });
   const rows = [
     [
-      { text: "📞 Get Number", style: "primary" },
-      { text: "📊 Live Traffic", web_app: { url: `${origin}/traffic-app` }, style: "primary" },
+      { text: "📞 Get Number", style: "success" },
+      { text: "📊 Live Traffic", web_app: { url: `${origin}/traffic-app` }, style: "success" },
     ],
     row2,
     [
@@ -1013,11 +1013,11 @@ function mainMenuKb(isAdmin = false, showClaimBonus = true, appOrigin = "") {
       { text: "👤 Profile Status", style: "primary" },
     ],
     [
-      { text: "💬 Support", style: "primary" },
+      { text: "💬 Support", style: "danger" },
     ],
   ];
   if (isAdmin) {
-    rows[3].push({ text: "👑 Admin Panel", style: "primary" });
+    rows[3].push({ text: "👑 Admin Panel" });
   }
   return rkb(rows);
 }
@@ -1734,6 +1734,8 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   const todayStartBdMs = Date.UTC(bdDate.getUTCFullYear(), bdDate.getUTCMonth(), bdDate.getUTCDate());
   const todayStartUtc = Math.floor(todayStartBdMs / 1000) - 6 * 3600;
   const liveCutoff = now - 600; // Last 10 minutes = working right now
+  const liveSpanStart = now - 900; // 15-min window for 12-point live waveform
+  const todaySpan = Math.max(3600, now - todayStartUtc);
 
   const [evRes, lastRow, summary] = await Promise.all([
     db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE ts >= ? AND inbox = 1 ORDER BY ts DESC LIMIT 3000").bind(todayStartUtc).all(),
@@ -1774,13 +1776,25 @@ async function getTrafficAppData(db, walletConfig, platforms) {
         count: 0,
         live_count: 0,
         first_ts: ts,
+        live_first_ts: ts >= liveCutoff ? ts : 0,
         latest_ts: ts,
         has_stock: Number(summary?.[svc]?.[stockKey] || 0) > 0,
+        live_buckets: new Array(12).fill(0),
+        today_buckets: new Array(12).fill(0),
       };
       groups.set(gKey, row);
     }
     row.count++;
-    if (ts >= liveCutoff) row.live_count++;
+    if (ts >= liveCutoff) {
+      row.live_count++;
+      if (!row.live_first_ts || ts < row.live_first_ts) row.live_first_ts = ts;
+    }
+    if (ts >= liveSpanStart) {
+      const lb = Math.min(11, Math.max(0, Math.floor(((ts - liveSpanStart) / 900) * 12)));
+      row.live_buckets[lb]++;
+    }
+    const tb = Math.min(11, Math.max(0, Math.floor(((ts - todayStartUtc) / todaySpan) * 12)));
+    row.today_buckets[tb]++;
     if (ts < row.first_ts) row.first_ts = ts;
     if (ts > row.latest_ts) row.latest_ts = ts;
   }
@@ -1790,7 +1804,9 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   const formatted = allRows.map((r) => ({
     ...r,
     is_live: r.latest_ts >= liveCutoff,
+    speed: r.live_count >= 6 ? "fast" : (r.live_count >= 3 ? "med" : "slow"),
     start_time: formatBdClock(r.first_ts),
+    live_start_time: formatBdClock(r.live_first_ts || r.first_ts),
     latest_time: formatBdClock(r.latest_ts),
     bar_pct: Math.max(16, Math.min(100, Math.round((r.count / maxCount) * 100))),
   }));
@@ -1852,8 +1868,9 @@ function renderTrafficAppHtml() {
   .brand-title span{color:#fbbf24}
   .hero-r{display:flex;align-items:center;gap:8px}
   .crown{font-size:22px;filter:drop-shadow(0 2px 4px rgba(0,0,0,.3))}
-  .bell-btn{width:34px;height:34px;border-radius:50%;background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);color:#fff;font-size:16px;display:flex;align-items:center;justify-content:center;cursor:pointer}
+  .bell-btn{width:34px;height:34px;border-radius:50%;background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);color:#fff;font-size:16px;display:flex;align-items:center;justify-content:center;cursor:pointer;position:relative}
   .bell-btn.muted{opacity:.55}
+  .bell-badge{position:absolute;top:-4px;right:-4px;min-width:16px;height:16px;padding:0 4px;border-radius:99px;background:#ef4444;color:#fff;font-size:10px;font-weight:800;display:none;align-items:center;justify-content:center;border:1.5px solid #1e3a8a}
   .ticker{background:linear-gradient(180deg,rgba(15,23,42,.55),rgba(15,23,42,.72));background-image:linear-gradient(rgba(255,255,255,.04) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.04) 1px,transparent 1px);background-size:24px 24px;border:1px solid rgba(255,255,255,.14);border-radius:14px;padding:12px 14px;margin-bottom:12px;min-height:66px;display:flex;flex-direction:column;justify-content:center}
   .tk-lbl{display:flex;align-items:center;gap:6px;font-size:10.5px;font-weight:700;letter-spacing:.7px;color:#93c5fd;margin-bottom:4px}
   .tk-dot{width:7px;height:7px;border-radius:50%;background:#22c55e;box-shadow:0 0 8px #22c55e;animation:pulse 1.5s infinite}
@@ -1901,6 +1918,30 @@ function renderTrafficAppHtml() {
   .try-btn{background:#fff;border:1.5px solid #3b82f6;color:#2563eb;font-size:12px;font-weight:700;padding:4px 12px;border-radius:99px;cursor:pointer;white-space:nowrap}
   .try-btn:active{background:#eff6ff;transform:scale(.96)}
   .try-btn:disabled{opacity:.55}
+  .live-stack{display:flex;flex-direction:column;gap:10px}
+  .live-card{background:#fff;border-radius:18px;border:1px solid #dbeafe;padding:12px 13px;box-shadow:0 4px 16px rgba(37,99,235,.08)}
+  .lc-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
+  .lc-l{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+  .lc-country{font-size:15px;font-weight:800;color:#0f172a}
+  .lc-svc{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:700;color:#334155}
+  .spd-pill{display:flex;align-items:center;gap:6px;padding:4px 10px;border-radius:12px;border:1px solid #fde68a;background:#fffbeb;flex-shrink:0}
+  .spd-pill.med{border-color:#bfdbfe;background:#eff6ff}
+  .spd-pill.fast{border-color:#bbf7d0;background:#f0fdf4}
+  .spd-meta{line-height:1.1}
+  .spd-lbl{font-size:8.5px;font-weight:800;color:#64748b;letter-spacing:.5px}
+  .spd-val{font-size:11.5px;font-weight:800;color:#d97706}
+  .spd-pill.med .spd-val{color:#2563eb}
+  .spd-pill.fast .spd-val{color:#16a34a}
+  .lc-wave{width:100%;height:38px;margin:2px 0 6px}
+  .lc-bot{display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .lc-stat{flex:1;min-width:0}
+  .lc-recv{display:flex;align-items:center;gap:5px;font-size:11.5px;font-weight:700;color:#15803d;margin-bottom:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .prog-stripe{height:5px;border-radius:99px;background:repeating-linear-gradient(125deg,#dbeafe 0 8px,#eff6ff 8px 16px);overflow:hidden}
+  .prog-stripe i{display:block;height:100%;width:68%;border-radius:99px;background:linear-gradient(90deg,#60a5fa,#3b82f6)}
+  .get-num-btn{background:linear-gradient(135deg,#8b5cf6,#6d28d9);border:0;color:#fff;font-size:12.5px;font-weight:800;padding:8px 14px;border-radius:99px;cursor:pointer;white-space:nowrap;box-shadow:0 4px 12px rgba(109,40,217,.3)}
+  .get-num-btn:active{transform:scale(.96)}
+  .get-num-btn:disabled{opacity:.6}
+  .mini-wave{width:76px;height:26px;flex-shrink:0}
   .toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#0f172a;color:#fff;padding:8px 16px;border-radius:99px;font-size:12.5px;font-weight:600;display:none;z-index:50;box-shadow:0 6px 20px rgba(0,0,0,.25)}
 </style>
 </head>
@@ -1915,7 +1956,7 @@ function renderTrafficAppHtml() {
       </div>
       <div class="hero-r">
         <span class="crown">👑</span>
-        <button class="bell-btn" id="bellBtn" onclick="toggleMute()" title="Sound">🔔</button>
+        <button class="bell-btn" id="bellBtn" onclick="toggleMute()" title="Sound">🔔<span class="bell-badge" id="bellBadge">0</span></button>
       </div>
     </div>
     <div class="ticker">
@@ -1951,10 +1992,10 @@ function renderTrafficAppHtml() {
 
   <div class="sec-hdr">
     <div class="sec-l"><span class="tk-dot" style="width:10px;height:10px"></span> Live now</div>
-    <div class="sec-r">tap Try now to start</div>
+    <div class="sec-r">tap Get Number to start</div>
   </div>
-  <div class="card" id="liveBox">
-    <div class="empty-box">No country is giving OTPs right now.<br>The moment one starts, it shows up here.</div>
+  <div id="liveBox">
+    <div class="card"><div class="empty-box">No country is giving OTPs right now.<br>The moment one starts, it shows up here.</div></div>
   </div>
 
   <div class="sec-hdr">
@@ -2038,14 +2079,57 @@ function setPlat(p){
   activePlat = p;
   if (cachedData) renderView(cachedData);
 }
+function sparkSvg(pts, w, h, endDot){
+  const arr = Array.isArray(pts) && pts.length >= 2 ? pts : [0,0,0,0,0,0];
+  const maxV = Math.max(1, ...arr), pad = 4, uw = w - (endDot ? 10 : 4), uh = h - pad * 2;
+  const coords = arr.map((v, i) => {
+    const x = 2 + (i / (arr.length - 1)) * uw;
+    const y = h - pad - (v / maxV) * uh;
+    return [x, y];
+  });
+  let d = "M" + coords[0][0].toFixed(1) + "," + coords[0][1].toFixed(1);
+  for (let i = 1; i < coords.length; i++) {
+    const xc = ((coords[i - 1][0] + coords[i][0]) / 2).toFixed(1);
+    const yc = ((coords[i - 1][1] + coords[i][1]) / 2).toFixed(1);
+    d += " Q" + coords[i - 1][0].toFixed(1) + "," + coords[i - 1][1].toFixed(1) + " " + xc + "," + yc;
+  }
+  const last = coords[coords.length - 1];
+  d += " L" + last[0].toFixed(1) + "," + last[1].toFixed(1);
+  const area = d + " L" + last[0].toFixed(1) + "," + h + " L" + coords[0][0].toFixed(1) + "," + h + " Z";
+  const dot = endDot ? '<circle cx="'+last[0].toFixed(1)+'" cy="'+last[1].toFixed(1)+'" r="4" fill="#fff" stroke="#2563eb" stroke-width="2.2"/>' : "";
+  return '<svg viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none" style="width:100%;height:100%;display:block">'
+    + '<path d="'+area+'" fill="rgba(59,130,246,0.10)"/>'
+    + '<path d="'+d+'" fill="none" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>'
+    + dot + '</svg>';
+}
+function speedGauge(spd){
+  const cfg = spd === "fast" ? { cls: "fast", txt: "⚡ Fast", rot: 45, stroke: "#16a34a" }
+    : (spd === "med" ? { cls: "med", txt: "⚡ Medium", rot: 0, stroke: "#2563eb" }
+    : { cls: "", txt: "⚡ Slow", rot: -45, stroke: "#d97706" });
+  return '<div class="spd-pill '+cfg.cls+'">'
+    + '<svg width="26" height="18" viewBox="0 0 26 18"><path d="M3 15 A10 10 0 0 1 23 15" fill="none" stroke="#e2e8f0" stroke-width="3" stroke-linecap="round"/><path d="M3 15 A10 10 0 0 1 13 5" fill="none" stroke="'+cfg.stroke+'" stroke-width="3" stroke-linecap="round"/><g transform="translate(13,15) rotate('+cfg.rot+')"><line x1="0" y1="0" x2="0" y2="-8" stroke="#0f172a" stroke-width="1.8" stroke-linecap="round"/></g><circle cx="13" cy="15" r="2" fill="#0f172a"/></svg>'
+    + '<div class="spd-meta"><div class="spd-lbl">SPEED</div><div class="spd-val">'+cfg.txt+'</div></div></div>';
+}
+function liveCardHtml(r){
+  return '<div class="live-card">'
+    + '<div class="lc-top"><div class="lc-l">' + flagHtml(r)
+    + '<span class="lc-country">' + esc(r.name) + '</span>'
+    + '<span class="lc-svc">' + svcBadge(r.service) + '<span>' + esc(r.service) + '</span></span></div>'
+    + speedGauge(r.speed) + '</div>'
+    + '<div class="lc-wave">' + sparkSvg(r.live_buckets, 300, 38, true) + '</div>'
+    + '<div class="lc-bot"><div class="lc-stat">'
+    + '<div class="lc-recv">✅ <span>Receiving OTP &middot; started ' + esc(r.live_start_time || r.start_time) + '</span></div>'
+    + '<div class="prog-stripe"><i></i></div></div>'
+    + '<button class="get-num-btn" data-svc="' + esc(r.service) + '" data-country="' + esc(r.country) + '">⚡ Get Number &rarr;</button>'
+    + '</div></div>';
+}
 function rowHtml(r){
-  const actTxt = r.is_live ? ("🔥 Live (" + r.live_count + ")") : ("▶ Start " + esc(r.start_time));
   return '<div class="row">'
     + '<div class="row-l">' + flagHtml(r)
     + '<div class="c-info"><div class="c-name">' + esc(r.name) + '</div>'
     + '<div class="c-svc">' + svcBadge(r.service) + '<span>' + esc(r.service) + '</span></div></div></div>'
-    + '<div class="mid-bar"><div class="mid-fill" style="width:' + r.bar_pct + '%"></div></div>'
-    + '<div class="row-r"><div class="start-t">' + actTxt + '</div>'
+    + '<div class="mini-wave">' + sparkSvg(r.today_buckets, 76, 26, false) + '</div>'
+    + '<div class="row-r"><div class="start-t">▶ Start ' + esc(r.start_time) + '</div>'
     + '<button class="try-btn" data-svc="' + esc(r.service) + '" data-country="' + esc(r.country) + '">Try now &rarr;</button></div>'
     + '</div>';
 }
@@ -2063,10 +2147,17 @@ function renderView(data){
   document.getElementById("lastTime").textContent = data.last_otp_time || "—";
   document.getElementById("todayCnt").textContent = (data.today_countries || 0) + (data.today_countries === 1 ? " country today" : " countries today");
 
+  const badge = document.getElementById("bellBadge");
+  if (badge) {
+    const cnt = liveRows.length;
+    badge.textContent = String(cnt);
+    badge.style.display = cnt > 0 ? "flex" : "none";
+  }
+
   const liveEl = document.getElementById("liveBox");
   liveEl.innerHTML = liveRows.length
-    ? liveRows.map(rowHtml).join("")
-    : '<div class="empty-box">No country is giving OTPs right now.<br>The moment one starts, it shows up here.</div>';
+    ? '<div class="live-stack">' + liveRows.map(liveCardHtml).join("") + '</div>'
+    : '<div class="card"><div class="empty-box">No country is giving OTPs right now.<br>The moment one starts, it shows up here.</div></div>';
 
   const todayEl = document.getElementById("todayBox");
   todayEl.innerHTML = todayRows.length
@@ -2074,11 +2165,12 @@ function renderView(data){
     : '<div class="empty-box">No OTP traffic recorded today yet.</div>';
 }
 async function tryNow(btnEl, svc, country){
+  const origHtml = btnEl.innerHTML;
   btnEl.disabled = true; btnEl.textContent = "Sending...";
   try{
     if (!uid) {
       showToast("Open inside Telegram bot to get numbers");
-      btnEl.disabled = false; btnEl.innerHTML = "Try now &rarr;";
+      btnEl.disabled = false; btnEl.innerHTML = origHtml;
       return;
     }
     const res = await fetch("/api/traffic-try", {
@@ -2092,10 +2184,10 @@ async function tryNow(btnEl, svc, country){
       if (tg) setTimeout(() => { try { tg.close(); } catch(e){} }, 350);
     } else {
       showToast(out.error || "Check bot chat");
-      btnEl.disabled = false; btnEl.innerHTML = "Try now &rarr;";
+      btnEl.disabled = false; btnEl.innerHTML = origHtml;
     }
   }catch(e){
-    btnEl.disabled = false; btnEl.innerHTML = "Try now &rarr;";
+    btnEl.disabled = false; btnEl.innerHTML = origHtml;
   }
 }
 async function loadTraffic(manual){
@@ -2122,7 +2214,7 @@ async function loadTraffic(manual){
 document.addEventListener("click", function(ev){
   const pBtn = ev.target.closest("[data-plat]");
   if (pBtn) { setPlat(pBtn.getAttribute("data-plat") || "ALL"); return; }
-  const tBtn = ev.target.closest(".try-btn[data-svc]");
+  const tBtn = ev.target.closest("[data-svc]");
   if (tBtn) { tryNow(tBtn, tBtn.getAttribute("data-svc") || "", tBtn.getAttribute("data-country") || ""); }
 });
 renderEq();
