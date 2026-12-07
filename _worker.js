@@ -1734,7 +1734,9 @@ function renderLeaderboardAppHtml() {
   .pool-bar{background:rgba(30,41,59,.75);border:1px solid rgba(245,158,11,.28);border-radius:14px;padding:9px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px}
   .pool-txt{font-size:12px;font-weight:700;color:#fbbf24;flex:1;min-width:0;line-height:1.35}
   .pool-pending{color:#fde68a;font-size:12.5px;font-weight:700;display:inline-flex;align-items:center;gap:6px}
-  .pool-dot{width:8px;height:8px;border-radius:50%;background:#fbbf24;box-shadow:0 0 8px #fbbf24;flex-shrink:0}
+  .pool-counting{color:#7dd3fc;font-size:10.5px;margin-top:3px;font-weight:600;display:flex;align-items:center;gap:5px}
+  @keyframes pulseDot{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.38;transform:scale(.8)}}
+  .pool-dot{width:8px;height:8px;border-radius:50%;background:#fbbf24;box-shadow:0 0 8px #fbbf24;flex-shrink:0;animation:pulseDot 1.4s ease-in-out infinite}
   .cd-wrap{display:flex;gap:4px;flex-shrink:0}
   .cd-box{background:rgba(15,23,42,.9);border:1px solid rgba(148,163,184,.2);border-radius:7px;padding:3px 6px;font-size:11px;font-weight:700;color:#e2e8f0}
   .podium{display:grid;grid-template-columns:1fr 1.12fr 1fr;gap:8px;align-items:end;margin-bottom:14px}
@@ -1930,7 +1932,7 @@ function renderBoard(data){
     const poolEl = document.getElementById("poolTxt");
     if (pool > 0) {
       poolEl.innerHTML = '🏆 TODAY BONUS: <span style="color:#fff">' + fmtMoney(pool) + ' ' + curCode + '</span>'
-        + '<div style="font-size:10.5px;color:#93c5fd;margin-top:2px;font-weight:600;display:flex;align-items:center;gap:5px"><span class="pool-dot" style="width:6px;height:6px"></span>ওটিপি কাউন্ট হচ্ছে... (রাত ১২টা পর্যন্ত)</div>';
+        + '<div class="pool-counting"><span class="pool-dot" style="background:#34d399;box-shadow:0 0 8px #34d399;width:6px;height:6px"></span>ওটিপি কাউন্ট হচ্ছে... (রাত ১২টা পর্যন্ত)</div>';
     } else {
       poolEl.innerHTML = '<span class="pool-pending"><span class="pool-dot"></span>' + esc(pendingMsg) + '</span>';
     }
