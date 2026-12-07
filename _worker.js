@@ -309,9 +309,11 @@ const DEFAULT_LEADERBOARD = {
   daily_stats: {}, daily_payouts: {}, daily_service_payouts: {}, history: {}, claims: {},
   settings: {
     enabled: true, cycle_type: "weekly", cycle_hours: 168,
-    bonus_pool: 500,
+    bonus_pool: 0,
     auto_pool_enabled: true,
     auto_pool_percent: 10,
+    auto_live_time: "17:00",
+    auto_live_day: "",
     rank_percents: [40, 30, 20, 6, 4],
     reward_text: "",
     rates: { diamond: 0.3, gold: 0.25, silver: 0.15, none: 0.1 },
@@ -1411,7 +1413,10 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null) {
   const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
   const [lb, walletConfig] = await Promise.all([db.getFreshLeaderboard(), db.getWalletConfig()]);
   if (lb.settings?.enabled === false) return false;
-  if (lb.last_payout_day === yesterdayKey) return false;
+  if (lb.last_payout_day === yesterdayKey) {
+    await ensureTodayAutoLivePool(db, lb, walletConfig, now);
+    return false;
+  }
   await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [yesterdayKey]);
   const pool = Math.max(0, Number(lb.settings?.bonus_pool ?? 0));
   const poolSetDay = String(lb.settings?.pool_set_day || "");
@@ -1461,21 +1466,61 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null) {
       if (ks.length > 30) for (const k of ks.slice(0, ks.length - 30)) delete m[k];
     }
   }
-  const yPayout = Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0));
-  if (cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && yPayout > 0) {
-    lb.settings.bonus_pool = Number(((yPayout * cfg.auto_pool_percent) / 100).toFixed(2));
-  } else {
-    lb.settings.bonus_pool = 0;
-  }
+  lb.settings.bonus_pool = 0;
   lb.settings.pool_set_day = "";
+  lb.settings.auto_live_day = "";
   lb.last_payout_day = yesterdayKey;
+  await db.saveLeaderboard(lb);
+  await ensureTodayAutoLivePool(db, lb, walletConfig, now);
+  return true;
+}
+function parseLiveTime(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  const m = s.match(/^(\d{1,2})(?::(\d{1,2}))?\s*(am|pm)?$/);
+  if (!m) return null;
+  let h = parseInt(m[1], 10);
+  const min = m[2] !== undefined ? parseInt(m[2], 10) : 0;
+  const ap = m[3] || "";
+  if (isNaN(h) || isNaN(min) || min < 0 || min > 59) return null;
+  if (ap) {
+    if (h < 1 || h > 12) return null;
+    if (ap === "pm" && h < 12) h += 12;
+    if (ap === "am" && h === 12) h = 0;
+  } else if (h < 0 || h > 23) {
+    return null;
+  }
+  return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+}
+function formatLiveTime12h(hhmm) {
+  const norm = parseLiveTime(hhmm) || "17:00";
+  const [hh, mm] = norm.split(":").map(Number);
+  const ap = hh >= 12 ? "PM" : "AM";
+  const h12 = hh % 12 === 0 ? 12 : hh % 12;
+  return `${h12}:${String(mm).padStart(2, "0")} ${ap}`;
+}
+async function ensureTodayAutoLivePool(db, lb, walletConfig, now = nowTs()) {
+  const cfg = getLeaderboardConfig(lb);
+  if (!cfg.enabled || !cfg.auto_pool_enabled || cfg.auto_pool_percent <= 0) return false;
+  const bdDate = new Date((now + 6 * 3600) * 1000);
+  const todayKey = bdDate.toISOString().slice(0, 10);
+  if (String(lb.settings?.pool_set_day || "") === todayKey) return false;
+  if (String(lb.settings?.auto_live_day || "") === todayKey) return false;
+  const [lh, lm] = cfg.auto_live_time.split(":").map(Number);
+  const nowBdMins = bdDate.getUTCHours() * 60 + bdDate.getUTCMinutes();
+  const liveMins = lh * 60 + lm;
+  if (nowBdMins < liveMins) return false;
+  await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey]);
+  const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
+  const share = Number(((todayPayout * cfg.auto_pool_percent) / 100).toFixed(2));
+  lb.settings.bonus_pool = share;
+  lb.settings.auto_live_day = todayKey;
   await db.saveLeaderboard(lb);
   return true;
 }
 const DEFAULT_LB_PENDING_TEXT = "আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে";
 function getLeaderboardConfig(lb) {
   const st = lb?.settings || {};
-  const bonusPool = Math.max(0, Number(st.bonus_pool ?? 500));
+  const bonusPool = Math.max(0, Number(st.bonus_pool ?? 0));
   const rawPcts = Array.isArray(st.rank_percents) && st.rank_percents.length >= 5 ? st.rank_percents : [40, 30, 20, 6, 4];
   const rankPercents = rawPcts.slice(0, 5).map((x) => Math.max(0, Number(x || 0)));
   const pendingText = String(st.pending_text || "").trim() || DEFAULT_LB_PENDING_TEXT;
@@ -1484,6 +1529,8 @@ function getLeaderboardConfig(lb) {
     bonus_pool: bonusPool,
     auto_pool_enabled: st.auto_pool_enabled !== false,
     auto_pool_percent: Math.max(0, Math.min(100, Number(st.auto_pool_percent ?? 10))),
+    auto_live_time: parseLiveTime(st.auto_live_time) || "17:00",
+    auto_live_day: String(st.auto_live_day || ""),
     rank_percents: rankPercents,
     pending_text: pendingText,
     top_display_count: 10,
@@ -1531,7 +1578,8 @@ async function syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, dayKeys = [])
 }
 async function getLeaderboardAppData(db, uid, tg = null) {
   await checkAndAutoPayoutLeaderboard(db, tg).catch(() => {});
-  const [lb, walletConfig] = await Promise.all([db.getLeaderboard(), db.getWalletConfig()]);
+  const [lb, walletConfig] = await Promise.all([db.getFreshLeaderboard(), db.getWalletConfig()]);
+  await ensureTodayAutoLivePool(db, lb, walletConfig, nowTs()).catch(() => {});
   const cfg = getLeaderboardConfig(lb);
   const usdRate = getUsdRate(walletConfig);
   const now = nowTs();
@@ -3623,7 +3671,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         );
         const yPayout = Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0));
         const yShare = Number(((yPayout * autoPct) / 100).toFixed(2));
-        const poolTxt = cfg.bonus_pool > 0 ? fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig) : `<i>Not Set (Pending Supply Notice)</i>`;
+        const liveTimeStr = formatLiveTime12h(cfg.auto_live_time);
+        const liveStateTxt = cfg.bonus_pool > 0
+          ? (lb.settings?.pool_set_day === todayKey ? "🟢 Live (Admin Set)" : `🟢 Live (${liveTimeStr} Auto)`)
+          : `⏳ Pending until ${liveTimeStr} BD`;
+        const poolTxt = cfg.bonus_pool > 0 ? fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig) : `<i>Pending (${escapeHtml(cfg.pending_text)})</i>`;
         const splitLines = cfg.rank_percents.map((p, i) => `  • Top #${i + 1}: <b>${p}%</b>` + (cfg.bonus_pool > 0 ? ` (৳${((cfg.bonus_pool * p) / 100).toFixed(2)})` : "")).join("\n");
         const quickApplyRow = [];
         if (todayShare > 0) quickApplyRow.push(btn(`⚡ Use Today ${autoPct}% (৳${todayShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|set", style: "primary" }));
@@ -3637,6 +3689,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
             btn(`📊 Today OTP & ${autoPct}%`, { callback_data: "adm_lb_today_otp_report", style: "primary" }),
             btn(`📈 Pool % (${autoPct}%)`, { callback_data: "adm_lb_set_auto_pct", style: "primary" }),
           ],
+          [btn(`⏰ Live Time: ${liveTimeStr} BD`, { callback_data: "adm_lb_set_live_time", style: "primary" })],
           ...(quickApplyRow.length ? [quickApplyRow] : []),
           [
             btn(`💰 Set Bonus Pool (${cfg.bonus_pool > 0 ? "৳" + cfg.bonus_pool.toFixed(2) : "Pending"})`, { callback_data: "adm_lb_set_pool", style: "success" }),
@@ -3651,7 +3704,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           chatId,
           msgId,
           `🏆 <b>Leaderboard Manage</b>\n\n`
-          + `• <b>Status:</b> ${cfg.enabled ? "🟢 ON" : "🔴 OFF"} • <b>Auto Rollover:</b> ${cfg.auto_pool_enabled ? `🟢 ON (${autoPct}%)` : "🔴 OFF"}\n`
+          + `• <b>Status:</b> ${cfg.enabled ? "🟢 ON" : "🔴 OFF"} • <b>Auto Live (${liveTimeStr}):</b> ${cfg.auto_pool_enabled ? `🟢 ON (${autoPct}%)` : "🔴 OFF"}\n`
+          + `• <b>User Display Now:</b> ${liveStateTxt}\n`
           + `• <b>Today Bonus Pool:</b> ${poolTxt}\n\n`
           + `📊 <b>Today OTP &amp; Pool Calc (<code>${todayKey}</code>):</b>\n`
           + `• <b>Today OTPs:</b> <b>${todayOtps} OTPs</b>\n`
@@ -3708,8 +3762,9 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           + `• <b>${autoPct}% Bonus Share:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}\n\n`
           + `<b>🏷️ Service Breakdown (Today):</b>\n${svcLines.length ? svcLines.join("\n") : "<i>No OTP payouts recorded today yet.</i>"}\n\n`
           + `📅 <b>Yesterday (<code>${yesterdayKey}</code>):</b> ${yOtps} OTPs • Paid ৳${yPayout.toFixed(2)} • <b>${autoPct}%:</b> ৳${yShare.toFixed(2)}\n`
-          + `🎁 <b>Current Active Today Pool:</b> ${fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig)}\n\n`
-          + `<i>Auto Rollover ${cfg.auto_pool_enabled ? "ON: রাত ১২টায় আজকের " + autoPct + "% অটোমেটিক আগামীকালের লিডারবোর্ড পুল হবে" : "OFF (ম্যানুয়াল মোড)"}।</i>`,
+          + `🎁 <b>Current Active Today Pool:</b> ${fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig)}\n`
+          + `⏰ <b>Daily Auto Live Time:</b> <b>${formatLiveTime12h(cfg.auto_live_time)} BD</b>\n\n`
+          + `<i>Auto Mode ${cfg.auto_pool_enabled ? `ON: ${formatLiveTime12h(cfg.auto_live_time)} BD-র আগে পেন্ডিং মেসেজ দেখাবে ও ঠিক ${formatLiveTime12h(cfg.auto_live_time)}-এ আজকের ${autoPct}% অটো লাইভ হবে` : "OFF (ম্যানুয়াল মোড)"}।</i>`,
           ikb(rows)
         );
       } else if (data === "adm_lb_auto_pool_toggle") {
@@ -3724,6 +3779,43 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const curPct = Number(lb.settings?.auto_pool_percent ?? 10);
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_auto_pct" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `📈 Enter <b>Leaderboard Pool %</b> calculated from daily OTP payouts (Current: <b>${curPct}%</b>, e.g. <code>10</code> or <code>20</code>):\n\nSend /cancel to abort.`);
+      } else if (data === "adm_lb_set_live_time") {
+        const lb = await db.getFreshLeaderboard();
+        const cfg = getLeaderboardConfig(lb);
+        const curT = formatLiveTime12h(cfg.auto_live_time);
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_live_time" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(
+          chatId,
+          `⏰ <b>Daily Leaderboard Bonus Live Time (BD Time)</b>\n\n• <b>Current Time:</b> <b>${curT} BD</b>\n\nএই সময়ের আগে ইউজাররা বোনাস ব্যালেন্সের বদলে পেন্ডিং মেসেজ (<i>"${escapeHtml(cfg.pending_text)}"</i>) দেখবে, এবং ঠিক <b>${curT}</b>-এ আজকের OTP পে-আউটের <b>${cfg.auto_pool_percent}%</b> স্বয়ংক্রিয়ভাবে লাইভ হয়ে যাবে।\n\nনিচের সময় থেকে বাছাই করুন অথবা নিজের সময় লিখে পাঠান (যেমন <code>5 PM</code>, <code>8 PM</code>, <code>18:30</code> বা <code>20:00</code>)। বাতিল করতে /cancel।`,
+          {
+            reply_markup: ikb([
+              [btn("🕔 5:00 PM", { callback_data: "adm_lb_quick_live|17:00", style: "success" }), btn("🕕 6:00 PM", { callback_data: "adm_lb_quick_live|18:00", style: "primary" }), btn("🕖 7:00 PM", { callback_data: "adm_lb_quick_live|19:00", style: "primary" })],
+              [btn("🕗 8:00 PM", { callback_data: "adm_lb_quick_live|20:00", style: "primary" }), btn("🕘 9:00 PM", { callback_data: "adm_lb_quick_live|21:00", style: "primary" }), btn("🕙 10:00 PM", { callback_data: "adm_lb_quick_live|22:00", style: "primary" })],
+              [btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+            ]),
+          }
+        );
+      } else if (data.startsWith("adm_lb_quick_live|")) {
+        const norm = parseLiveTime(data.split("|")[1]) || "17:00";
+        const lb = await db.getFreshLeaderboard();
+        const now = nowTs();
+        const bdDate = new Date((now + 6 * 3600) * 1000);
+        const nowBdMins = bdDate.getUTCHours() * 60 + bdDate.getUTCMinutes();
+        const [nh, nm] = norm.split(":").map(Number);
+        lb.settings.auto_live_time = norm;
+        lb.settings.pool_set_day = "";
+        lb.settings.auto_live_day = "";
+        if (nowBdMins < nh * 60 + nm) lb.settings.bonus_pool = 0;
+        await db.saveLeaderboard(lb);
+        if (nowBdMins >= nh * 60 + nm) await ensureTodayAutoLivePool(db, lb, walletConfig, now);
+        const au = await db.getUser(uid); if (au?.pending_action) { au.pending_action = null; await db.saveUser(uid, au); }
+        const disp = formatLiveTime12h(norm);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `✅ Daily Auto Live Time set to <b>${disp} BD</b>!\n\n${nowBdMins < nh * 60 + nm ? `⏳ ইউজাররা এখন পেন্ডিং মেসেজ দেখবে এবং <b>${disp} BD</b>-এ বোনাস অটো লাইভ হবে।` : `🟢 সময় পেরিয়ে যাওয়ায় আজকের বোনাস পুল (${fmtDualCurrency(lb.settings.bonus_pool || 0, "BDT", walletConfig)}) লাইভ হয়েছে।`}`,
+          ikb([[btn("🏆 Back to Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
+        );
       } else if (data.startsWith("adm_lb_apply_pool|")) {
         const mode = data.split("|")[1];
         const lb = await db.getFreshLeaderboard();
@@ -3788,9 +3880,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           qBtns.length ? { reply_markup: ikb([qBtns]) } : {}
         );
       } else if (data === "adm_lb_remove_pool") {
-        const lb = await db.getLeaderboard();
+        const lb = await db.getFreshLeaderboard();
+        const todayKey = new Date((nowTs() + 6 * 3600) * 1000).toISOString().slice(0, 10);
         lb.settings.bonus_pool = 0;
-        lb.settings.pool_set_day = "";
+        lb.settings.pool_set_day = todayKey;
+        lb.settings.auto_live_day = "";
         await db.saveLeaderboard(lb);
         await tg.safeEditMessage(chatId, msgId, `🗑️ Today's Leaderboard Bonus Pool has been removed!\n\n📊 <i>লিডারবোর্ডে এখন পেন্ডিং মেসেজ ("আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে") দেখাবে।</i>`, ikb([[btn("🏆 Back to Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_lb_set_pcts") {
@@ -4609,10 +4703,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.sendMessage(chatId, "❌ Invalid amount. Enter a positive number (e.g. <code>500</code>) or /cancel.");
       return new Response("OK");
     }
-    const lb = await db.getLeaderboard();
+    const lb = await db.getFreshLeaderboard();
     const todayKey = new Date((nowTs() + 6 * 3600) * 1000).toISOString().slice(0, 10);
     lb.settings.bonus_pool = val;
-    lb.settings.pool_set_day = val > 0 ? todayKey : "";
+    lb.settings.pool_set_day = todayKey;
+    lb.settings.auto_live_day = "";
     await db.saveLeaderboard(lb);
     u.pending_action = null; await db.saveUser(uid, u);
     const poolStatusMsg = val > 0 ? `<b>৳${val.toFixed(2)} BDT</b> (Auto-payout after 12:00 AM BD)` : `<b>Pending (৳0)</b> — Mini App will show supply notice`;
@@ -4641,6 +4736,30 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveLeaderboard(lb);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Daily Leaderboard Pool % updated to <b>${lb.settings.auto_pool_percent}%</b> of OTP payouts!`, { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
+  } else if (pa.action === "adm_lb_set_live_time" && isAdminUser(uid, env, walletConfig)) {
+    const norm = parseLiveTime(text.trim());
+    if (!norm) {
+      await tg.sendMessage(chatId, "❌ Invalid time format! Send like <code>5 PM</code>, <code>8 PM</code>, <code>17:00</code>, or <code>20:30</code> (BD Time), or /cancel.");
+      return new Response("OK");
+    }
+    const lb = await db.getFreshLeaderboard();
+    const now = nowTs();
+    const bdDate = new Date((now + 6 * 3600) * 1000);
+    const nowBdMins = bdDate.getUTCHours() * 60 + bdDate.getUTCMinutes();
+    const [nh, nm] = norm.split(":").map(Number);
+    lb.settings.auto_live_time = norm;
+    lb.settings.pool_set_day = "";
+    lb.settings.auto_live_day = "";
+    if (nowBdMins < nh * 60 + nm) lb.settings.bonus_pool = 0;
+    await db.saveLeaderboard(lb);
+    if (nowBdMins >= nh * 60 + nm) await ensureTodayAutoLivePool(db, lb, walletConfig, now);
+    u.pending_action = null; await db.saveUser(uid, u);
+    const disp = formatLiveTime12h(norm);
+    await tg.sendMessage(
+      chatId,
+      `✅ Daily Auto Live Time updated to <b>${disp} BD</b>!\n\n${nowBdMins < nh * 60 + nm ? `⏳ এখন ইউজাররা পেন্ডিং মেসেজ দেখবে এবং ঠিক <b>${disp}</b>-এ বোনাস লাইভ হবে।` : `🟢 আজকের বোনাস পুল (${fmtDualCurrency(lb.settings.bonus_pool || 0, "BDT", walletConfig)}) লাইভ হয়েছে।`}`,
+      { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) }
+    );
   } else if (pa.action === "adm_u_rate_svc" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text);
     if (isNaN(val) || val < 0) { await tg.sendMessage(chatId, "❌ Invalid rate. Enter a valid number or /cancel."); return new Response("OK"); }
