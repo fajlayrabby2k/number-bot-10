@@ -674,6 +674,7 @@ const SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_sold_user_exp ON sold(user_id, expires_at)`,
   `CREATE TABLE IF NOT EXISTS otp_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, country TEXT, service TEXT, user_id TEXT, inbox INTEGER DEFAULT 0, number TEXT, code TEXT, sms TEXT, digits INTEGER DEFAULT 0, lang TEXT, duplicate INTEGER DEFAULT 0)`,
   `CREATE INDEX IF NOT EXISTS idx_otp_events_ts ON otp_events(ts)`,
+  `CREATE INDEX IF NOT EXISTS idx_otp_events_inbox_ts ON otp_events(inbox, ts)`,
   `CREATE TABLE IF NOT EXISTS withdrawals (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, method TEXT, amount REAL DEFAULT 0.0, account TEXT, status TEXT, ts INTEGER, type TEXT, extra TEXT DEFAULT '{}')`,
   `CREATE TABLE IF NOT EXISTS filtered_numbers (clean TEXT PRIMARY KEY, number TEXT, ts INTEGER, service TEXT, country TEXT, code TEXT)`,
   `CREATE TABLE IF NOT EXISTS seen_api_msgs (msg_key TEXT PRIMARY KEY, ts INTEGER NOT NULL)`,
@@ -689,7 +690,7 @@ class BotDB {
   async preloadCore(uid = null) {
     const now = Date.now();
     const mem = globalThis._kvMemCache;
-    const memValid = mem && (now - mem.ts < 30000);
+    const memValid = mem && (now - mem.ts < 60000);
     if (memValid) {
       for (const [k, v] of Object.entries(mem.data)) this._cache.set(k, v);
       if (uid) {
@@ -804,7 +805,7 @@ class BotDB {
   }
   async getAllNumbersSummary() {
     const now = Date.now(), c = globalThis._numSummaryCache;
-    if (c && now - c.ts < 5000) return c.data;
+    if (c && now - c.ts < 15000) return c.data;
     const { results } = await this.d1.prepare("SELECT service, country_key, COUNT(*) as cnt FROM numbers GROUP BY service, country_key").all();
     const out = {}; for (const r of results || []) { if (!out[r.service]) out[r.service] = {}; out[r.service][r.country_key] = r.cnt; }
     globalThis._numSummaryCache = { ts: now, data: out };
@@ -825,7 +826,14 @@ class BotDB {
     }
     if (delStmts.length === 1) await delStmts[0].run();
     else await this.d1.batch(delStmts);
-    this._invalidateNumCache();
+    const cache = globalThis._numSummaryCache?.data;
+    if (cache?.[svc]?.[cKey] !== undefined) {
+      const remCnt = Math.max(0, Number(cache[svc][cKey]) - results.length);
+      if (remCnt > 0) cache[svc][cKey] = remCnt;
+      else delete cache[svc][cKey];
+    } else {
+      this._invalidateNumCache();
+    }
     return results.map((r) => r.number);
   }
   async addNumbers(svc, cKey, list) {
@@ -839,8 +847,19 @@ class BotDB {
   async removeNumbersByService(svc) { const r = await this.d1.prepare("DELETE FROM numbers WHERE service = ?").bind(svc).run(); this._invalidateNumCache(); return r.meta?.changes || 0; }
   async removeNumbersByCleanList(cleanSet) {
     if (!cleanSet?.size) return 0;
-    const { results } = await this.d1.prepare("SELECT id, number FROM numbers").all();
-    const del = (results || []).filter((r) => cleanSet.has(String(r.number).replace(/[^\d]/g, ""))).map((r) => r.id);
+    let rows = [];
+    if (cleanSet.size <= 10) {
+      const suffixes = [...new Set([...cleanSet].map((x) => String(x).slice(-6)).filter(Boolean))];
+      if (suffixes.length) {
+        const cond = suffixes.map(() => "number LIKE ?").join(" OR ");
+        const res = await this.d1.prepare(`SELECT id, number FROM numbers WHERE ${cond}`).bind(...suffixes.map((s) => `%${s}`)).all();
+        rows = res?.results || [];
+      }
+    } else {
+      const res = await this.d1.prepare("SELECT id, number FROM numbers").all();
+      rows = res?.results || [];
+    }
+    const del = rows.filter((r) => cleanSet.has(String(r.number).replace(/[^\d]/g, ""))).map((r) => r.id);
     for (let i = 0; i < del.length; i += 80) { const c = del.slice(i, i + 80); await this.d1.prepare(`DELETE FROM numbers WHERE id IN (${c.map(() => "?").join(",")})`).bind(...c).run(); }
     if (del.length) this._invalidateNumCache();
     return del.length;
@@ -2489,15 +2508,16 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
   const codeStr = String(otpCode || "N/A").trim() || "N/A", now = nowTs();
   const matches = await db.findActiveSoldByCandidates([cleanNum, `+${cleanNum}`], now);
   const matched = matches.find((r) => service !== "Unknown" && normalizeServiceName(r.service) === normalizeServiceName(service)) || matches[0];
-
-  if (walletConfig.number_filter?.enabled && cleanNum.length >= 7 && cleanNum !== codeStr) {
-    await db.addFilteredNumber({ clean: cleanNum, number: cleanNum, ts: now, service, country: matched?.country || "", code: codeStr });
-    await db.removeNumbersByCleanList(new Set([cleanNum]));
-  }
+  const doFilter = Boolean(walletConfig.number_filter?.enabled && cleanNum.length >= 7 && cleanNum !== codeStr);
 
   if (!matched) {
     const [cc] = extractCountryCode(cleanNum);
-    await db.addOtpEvent({ ts: now, country: cc, service, user_id: "No User", inbox: 0, number: cleanNum, code: codeStr, sms: smsBody });
+    const missOps = [db.addOtpEvent({ ts: now, country: cc, service, user_id: "No User", inbox: 0, number: cleanNum, code: codeStr, sms: smsBody })];
+    if (doFilter) {
+      missOps.push(db.addFilteredNumber({ clean: cleanNum, number: cleanNum, ts: now, service, country: "", code: codeStr }));
+      missOps.push(db.removeNumbersByCleanList(new Set([cleanNum])));
+    }
+    await Promise.all(missOps);
     return false;
   }
 
@@ -2548,10 +2568,16 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
   const btns = [];
   if (codeStr !== "N/A") btns.push(btn(codeStr, { copy_text: codeStr, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_copy }));
   if (smsBody) btns.push(btn("Full SMS", { copy_text: smsBody.slice(0, 256), icon_custom_emoji_id: CUSTOM_EMOJIS.clipboard }));
-  await Promise.all([
+  const postOps = [
     db.addOtpEvent({ ts: now, country: countryCode, service: svcName, user_id: buyerId, inbox: 1, number: displayNum, code: codeStr, sms: smsBody, duplicate: false }),
     tg.sendMessage(buyerId, otpMsg, { reply_markup: btns.length ? ikb([btns]) : null }).catch(() => {}),
-  ]);
+  ];
+  if (doFilter) {
+    postOps.push(db.addFilteredNumber({ clean: cleanNum, number: cleanNum, ts: now, service, country: matched?.country || "", code: codeStr }));
+    postOps.push(db.removeNumbersByCleanList(new Set([cleanNum])));
+  }
+  await Promise.all(postOps);
+  globalThis._trafficApiCache = null;
   return true;
 }
 
@@ -2562,6 +2588,7 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
   if (!apis.length) return 0;
   const now = nowTs();
   const activeLast4 = await db.getActiveSoldLast4Set(now);
+  if (!force && !debugLogs && activeLast4.size === 0) return 0;
   let total = 0;
   await Promise.all(apis.map(async (api) => {
     if (!api.enabled || !api.url) {
@@ -2594,7 +2621,14 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
       if (api.scheme === "bearer" && api.token) headers.Authorization = `Bearer ${api.token}`;
       else if (api.token && !url.includes("token=")) url += (url.includes("?") ? "&" : "?") + `token=${encodeURIComponent(api.token)}`;
       if (!url.includes("records=") && api.scheme !== "bearer") url += (url.includes("?") ? "&" : "?") + "records=150";
-      const res = await fetch(url, { headers });
+      const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = ac ? setTimeout(() => ac.abort(), 4500) : null;
+      let res;
+      try {
+        res = await fetch(url, { headers, ...(ac ? { signal: ac.signal } : {}) });
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
       if (res.status === 429) {
         const raRaw = parseInt(res.headers.get("retry-after") || "0", 10);
         const waitSec = (!isNaN(raRaw) && raRaw > 0) ? Math.min(180, Math.max(30, raRaw)) : 65;
@@ -2606,6 +2640,9 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
         return;
       }
       if (!res.ok) {
+        if (!force && !debugLogs && res.status === 403) {
+          await db.d1.prepare("INSERT INTO seen_api_msgs (msg_key, ts) VALUES (?, ?) ON CONFLICT(msg_key) DO UPDATE SET ts=excluded.ts").bind(cdKey, now + 120).run();
+        }
         if (debugLogs) {
           const errSnip = (await res.text().catch(() => "")).replace(/\s+/g, " ").slice(0, 60);
           debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> HTTP ${res.status}${errSnip ? ` (<code>${escapeHtml(errSnip)}</code>)` : ""}`);
@@ -3638,9 +3675,12 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         }
         await db.saveUser(uid, u);
       } else {
-        u.last_seen = nowTs(); u.name = name;
-        const p = db.saveUser(uid, u);
-        if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
+        const now = nowTs();
+        if ((now - Number(u.last_seen || 0)) > 120 || u.name !== name) {
+          u.last_seen = now; u.name = name;
+          const p = db.saveUser(uid, u);
+          if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
+        }
       }
       if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
       if (arg.startsWith("d_")) {
@@ -4237,15 +4277,21 @@ export default {
     }
 
     if (path === "/traffic-app") {
-      return new Response(renderTrafficAppHtml(), { headers: { "Content-Type": "text/html; charset=utf-8" } });
+      return new Response(renderTrafficAppHtml(), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=180" } });
     }
 
     if (path === "/api/traffic") {
       if (!env.DB) return new Response(JSON.stringify({ ok: false, error: "Missing DB" }), { status: 500, headers: { "Content-Type": "application/json" } });
+      const nowMs = Date.now(), tc = globalThis._trafficApiCache;
+      if (tc && (nowMs - tc.ts < 8000)) {
+        return new Response(tc.json, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      }
       const db = new BotDB(env.DB);
       await db.preloadCore();
       const data = await getTrafficAppData(db, await db.getWalletConfig(), await db.getPlatforms());
-      return new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      const json = JSON.stringify(data);
+      globalThis._trafficApiCache = { ts: nowMs, json };
+      return new Response(json, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
 
     if (request.method === "POST" && path === "/api/traffic-try") {
@@ -4284,7 +4330,7 @@ export default {
     }
 
     if (path === "/leaderboard-app") {
-      return new Response(renderLeaderboardAppHtml(), { headers: { "Content-Type": "text/html; charset=utf-8" } });
+      return new Response(renderLeaderboardAppHtml(), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=180" } });
     }
 
     if (path === "/api/leaderboard") {
@@ -4308,9 +4354,17 @@ export default {
       const secret = url.searchParams.get("secret") || "";
       if (env.CRON_SECRET && secret !== env.CRON_SECRET) return new Response("Unauthorized", { status: 401 });
       const db = new BotDB(env.DB), tg = new TelegramAPI(env.BOT_TOKEN);
-      const polled = await pollOtpInboxApis(db, tg, await db.getWalletConfig(), await db.getPlatforms(), false);
-      const lbPaid = await checkAndAutoPayoutLeaderboard(db, tg);
-      await db.cleanupExpiredSold(); await db.cleanupSeenApiMsgs();
+      await db.preloadCore();
+      const [walletConfig, platforms] = await Promise.all([db.getWalletConfig(), db.getPlatforms()]);
+      const [polled, lbPaid] = await Promise.all([
+        pollOtpInboxApis(db, tg, walletConfig, platforms, false),
+        checkAndAutoPayoutLeaderboard(db, tg).catch(() => false),
+      ]);
+      const nowMs = Date.now();
+      if (!globalThis._lastCronCleanupTs || (nowMs - globalThis._lastCronCleanupTs) >= 300000) {
+        globalThis._lastCronCleanupTs = nowMs;
+        await Promise.all([db.cleanupExpiredSold(), db.cleanupSeenApiMsgs()]);
+      }
       return new Response(JSON.stringify({ ok: true, polled, lbPaid }), { headers: { "Content-Type": "application/json" } });
     }
 
