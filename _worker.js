@@ -799,6 +799,10 @@ class BotDB {
     if (!lb.settings) lb.settings = JSON.parse(JSON.stringify(DEFAULT_LEADERBOARD.settings));
     return lb;
   }
+  async getFreshLeaderboard() {
+    this._cache.delete("leaderboard");
+    return this.getLeaderboard();
+  }
   saveLeaderboard(lb) { return this.setKV("leaderboard", lb); }
   async getBulkRequests() { const arr = await this.getKV("bulk_requests", []); return Array.isArray(arr) ? arr : []; }
   saveBulkRequests(list) { return this.setKV("bulk_requests", Array.isArray(list) ? list : []); }
@@ -1405,9 +1409,10 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null) {
   const now = nowTs();
   const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
   const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
-  const [lb, walletConfig] = await Promise.all([db.getLeaderboard(), db.getWalletConfig()]);
+  const [lb, walletConfig] = await Promise.all([db.getFreshLeaderboard(), db.getWalletConfig()]);
   if (lb.settings?.enabled === false) return false;
   if (lb.last_payout_day === yesterdayKey) return false;
+  await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [yesterdayKey]);
   const pool = Math.max(0, Number(lb.settings?.bonus_pool ?? 0));
   const poolSetDay = String(lb.settings?.pool_set_day || "");
   if (poolSetDay === todayKey) {
@@ -1486,6 +1491,43 @@ function getLeaderboardConfig(lb) {
     reward_text: st.reward_text || "",
     requirements: st.requirements || DEFAULT_LEADERBOARD.settings.requirements,
   };
+}
+async function syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, dayKeys = []) {
+  if (!lb || !dayKeys.length) return lb;
+  let dirty = false;
+  for (const dk of dayKeys) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dk || ""))) continue;
+    const statCount = Object.values(lb.daily_stats?.[dk] || {}).reduce((s, v) => s + Number(v || 0), 0);
+    const curSvcMap = lb.daily_service_payouts?.[dk] || {};
+    const recordedSvcCount = Object.values(curSvcMap).reduce((s, d) => s + Number(d?.otps || 0), 0);
+    const recordedPayout = Math.max(0, Number(lb.daily_payouts?.[dk] || 0));
+    if (recordedSvcCount > 0 && recordedSvcCount >= statCount && recordedPayout > 0) continue;
+    const startSec = Math.floor(Date.parse(`${dk}T00:00:00Z`) / 1000) - 6 * 3600;
+    const endSec = startSec + 86400;
+    const res = await db.d1.prepare("SELECT country, service, user_id FROM otp_events WHERE inbox = 1 AND ts >= ? AND ts < ?").bind(startSec, endSec).all().catch(() => null);
+    const rows = res?.results || [];
+    if (!rows.length || (rows.length <= recordedSvcCount && recordedPayout > 0)) continue;
+    const uIds = [...new Set(rows.map((r) => String(r.user_id || "")).filter((id) => id && id !== "No User"))];
+    const uPairs = await Promise.all(uIds.map(async (id) => [id, await db.getUser(id).catch(() => null)]));
+    const uMap = Object.fromEntries(uPairs);
+    let totalPayout = 0;
+    const newSvcMap = {};
+    for (const r of rows) {
+      const svc = normalizeServiceName(r.service || "Unknown");
+      const uData = uMap[String(r.user_id || "")] || null;
+      const rate = getRewardRate(walletConfig, svc, r.country || "", uData);
+      totalPayout += rate;
+      const prev = newSvcMap[svc] || { otps: 0, payout: 0 };
+      newSvcMap[svc] = { otps: prev.otps + 1, payout: Number((prev.payout + rate).toFixed(4)) };
+    }
+    if (!lb.daily_payouts) lb.daily_payouts = {};
+    if (!lb.daily_service_payouts) lb.daily_service_payouts = {};
+    lb.daily_payouts[dk] = Number(totalPayout.toFixed(4));
+    lb.daily_service_payouts[dk] = newSvcMap;
+    dirty = true;
+  }
+  if (dirty) await db.saveLeaderboard(lb);
+  return lb;
 }
 async function getLeaderboardAppData(db, uid, tg = null) {
   await checkAndAutoPayoutLeaderboard(db, tg).catch(() => {});
@@ -2705,7 +2747,7 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
     };
     const rate = getRewardRate(walletConfig, svcName, countryCode, userData);
     userData.balance = Number(((userData.balance || 0) + rate).toFixed(2));
-    const lb = await db.getLeaderboard(), ck = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+    const lb = await db.getFreshLeaderboard(), ck = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
     if (!lb.daily_stats[ck]) lb.daily_stats[ck] = {};
     lb.daily_stats[ck][String(buyerId)] = (lb.daily_stats[ck][String(buyerId)] || 0) + 1;
     if (!lb.daily_payouts) lb.daily_payouts = {};
@@ -3562,16 +3604,23 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       }
       else if (data === "adm_menu_stats") await tg.safeEditMessage(chatId, msgId, "📊 <b>Traffic & Stats</b>", ikb([[btn("📊 Stats", { callback_data: "adm_stats" }), btn("🔍 Search User", { callback_data: "adm_search_user" })], [btn("🏆 Leaderboard Settings", { callback_data: "adm_lb_settings_menu", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       else if (data === "adm_lb_settings_menu") {
-        const lb = await db.getLeaderboard();
+        const lb = await db.getFreshLeaderboard();
         const cfg = getLeaderboardConfig(lb);
         const now = nowTs();
         const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
         const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
-        const todayOtps = Object.values(lb.daily_stats?.[todayKey] || {}).reduce((s, v) => s + Number(v || 0), 0);
+        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey, yesterdayKey]);
+        const todayOtps = Math.max(
+          Object.values(lb.daily_stats?.[todayKey] || {}).reduce((s, v) => s + Number(v || 0), 0),
+          Object.values(lb.daily_service_payouts?.[todayKey] || {}).reduce((s, d) => s + Number(d?.otps || 0), 0)
+        );
         const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
         const autoPct = cfg.auto_pool_percent;
         const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
-        const yOtps = Object.values(lb.daily_stats?.[yesterdayKey] || {}).reduce((s, v) => s + Number(v || 0), 0);
+        const yOtps = Math.max(
+          Object.values(lb.daily_stats?.[yesterdayKey] || {}).reduce((s, v) => s + Number(v || 0), 0),
+          Object.values(lb.daily_service_payouts?.[yesterdayKey] || {}).reduce((s, d) => s + Number(d?.otps || 0), 0)
+        );
         const yPayout = Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0));
         const yShare = Number(((yPayout * autoPct) / 100).toFixed(2));
         const poolTxt = cfg.bonus_pool > 0 ? fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig) : `<i>Not Set (Pending Supply Notice)</i>`;
@@ -3612,16 +3661,23 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           kb
         );
       } else if (data === "adm_lb_today_otp_report") {
-        const lb = await db.getLeaderboard();
+        const lb = await db.getFreshLeaderboard();
         const cfg = getLeaderboardConfig(lb);
         const now = nowTs();
         const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
         const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
+        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey, yesterdayKey]);
         const autoPct = cfg.auto_pool_percent;
-        const todayOtps = Object.values(lb.daily_stats?.[todayKey] || {}).reduce((s, v) => s + Number(v || 0), 0);
+        const todayOtps = Math.max(
+          Object.values(lb.daily_stats?.[todayKey] || {}).reduce((s, v) => s + Number(v || 0), 0),
+          Object.values(lb.daily_service_payouts?.[todayKey] || {}).reduce((s, d) => s + Number(d?.otps || 0), 0)
+        );
         const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
         const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
-        const yOtps = Object.values(lb.daily_stats?.[yesterdayKey] || {}).reduce((s, v) => s + Number(v || 0), 0);
+        const yOtps = Math.max(
+          Object.values(lb.daily_stats?.[yesterdayKey] || {}).reduce((s, v) => s + Number(v || 0), 0),
+          Object.values(lb.daily_service_payouts?.[yesterdayKey] || {}).reduce((s, d) => s + Number(d?.otps || 0), 0)
+        );
         const yPayout = Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0));
         const yShare = Number(((yPayout * autoPct) / 100).toFixed(2));
         const svcMap = lb.daily_service_payouts?.[todayKey] || {};
@@ -3670,11 +3726,12 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.sendMessage(chatId, `📈 Enter <b>Leaderboard Pool %</b> calculated from daily OTP payouts (Current: <b>${curPct}%</b>, e.g. <code>10</code> or <code>20</code>):\n\nSend /cancel to abort.`);
       } else if (data.startsWith("adm_lb_apply_pool|")) {
         const mode = data.split("|")[1];
-        const lb = await db.getLeaderboard();
+        const lb = await db.getFreshLeaderboard();
         const cfg = getLeaderboardConfig(lb);
         const now = nowTs();
         const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
         const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
+        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey, yesterdayKey]);
         const refKey = mode === "yday" ? yesterdayKey : todayKey;
         const basePayout = Math.max(0, Number(lb.daily_payouts?.[refKey] || 0));
         const share = Number(((basePayout * cfg.auto_pool_percent) / 100).toFixed(2));
@@ -3706,11 +3763,12 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const u = await db.getUser(uid); if (u) { u.pending_action = null; await db.saveUser(uid, u); }
         await tg.safeEditMessage(chatId, msgId, `✅ Pending bonus text reset to default:\n\n📊 <i>${escapeHtml(DEFAULT_LB_PENDING_TEXT)}</i>`, ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_lb_set_pool") {
-        const lb = await db.getLeaderboard();
+        const lb = await db.getFreshLeaderboard();
         const cfg = getLeaderboardConfig(lb);
         const now = nowTs();
         const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
         const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
+        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey, yesterdayKey]);
         const autoPct = cfg.auto_pool_percent;
         const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
         const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
