@@ -682,8 +682,33 @@ function rkb(rows) { return { keyboard: rows.map((r) => r.map((x) => typeof x ==
 class TelegramAPI {
   constructor(token) { this.token = token; this.baseUrl = `https://api.telegram.org/bot${token}`; }
   async call(method, payload = {}) {
-    const res = await fetch(`${this.baseUrl}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-    return res.json().catch(() => ({ ok: false }));
+    const post = async (bodyObj) => {
+      const res = await fetch(`${this.baseUrl}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bodyObj) });
+      return res.json().catch(() => ({ ok: false }));
+    };
+    let r = await post(payload);
+    if (!r?.ok && (method === "sendMessage" || method === "editMessageText")) {
+      const desc = String(r?.description || "").toLowerCase();
+      const stripKb = (rm, dropStyle = false) => rm?.inline_keyboard ? {
+        ...rm,
+        inline_keyboard: rm.inline_keyboard.map((row) => row.map(({ icon_custom_emoji_id, style, ...rest }) => dropStyle ? rest : (style ? { ...rest, style } : rest))),
+      } : rm;
+      const stripTgEmojiTags = (s) => String(s || "").replace(/<tg-emoji[^>]*>([\s\S]*?)<\/tg-emoji>/gi, "$1");
+      if (payload?.reply_markup?.inline_keyboard && (desc.includes("emoji") || desc.includes("button") || desc.includes("style") || desc.includes("document") || desc.includes("bad request"))) {
+        r = await post({ ...payload, reply_markup: stripKb(payload.reply_markup, desc.includes("style")) });
+        if (!r?.ok) r = await post({ ...payload, text: stripTgEmojiTags(payload.text), reply_markup: stripKb(payload.reply_markup, true) });
+      }
+      if (!r?.ok && /<tg-emoji/i.test(String(payload.text || ""))) {
+        r = await post({ ...payload, text: stripTgEmojiTags(payload.text), ...(payload.reply_markup ? { reply_markup: stripKb(payload.reply_markup, true) } : {}) });
+      }
+      if (!r?.ok && payload.parse_mode) {
+        const plain = { ...payload, text: stripTgEmojiTags(payload.text) };
+        delete plain.parse_mode;
+        if (plain.reply_markup) plain.reply_markup = stripKb(plain.reply_markup, true);
+        r = await post(plain);
+      }
+    }
+    return r;
   }
   sendMessage(chatId, text, opts = {}) {
     return this.call("sendMessage", { chat_id: chatId, text: String(text), parse_mode: opts.parse_mode ?? "HTML", ...(opts.reply_markup ? { reply_markup: opts.reply_markup } : {}), ...(opts.disable_web_page_preview ? { disable_web_page_preview: true } : {}) });
@@ -1088,6 +1113,16 @@ class BotDB {
   }
 
   async isFilteredNumber(clean) { return !!(await this.d1.prepare("SELECT clean FROM filtered_numbers WHERE clean = ?").bind(clean).first()); }
+  async getFilteredNumbersSet(cleanList = []) {
+    const out = new Set();
+    const uniq = [...new Set((cleanList || []).map((x) => String(x || "").trim()).filter(Boolean))];
+    for (let i = 0; i < uniq.length; i += 80) {
+      const ch = uniq.slice(i, i + 80);
+      const res = await this.d1.prepare(`SELECT clean FROM filtered_numbers WHERE clean IN (${ch.map(() => "?").join(",")})`).bind(...ch).all();
+      for (const r of res?.results || []) if (r.clean) out.add(String(r.clean));
+    }
+    return out;
+  }
   addFilteredNumber(e) { return this.d1.prepare("INSERT INTO filtered_numbers (clean, number, ts, service, country, code) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(clean) DO UPDATE SET ts=excluded.ts, code=excluded.code").bind(e.clean, e.number || "", e.ts, e.service || "", e.country || "", e.code || "").run(); }
   async countFilteredNumbers() { const r = await this.d1.prepare("SELECT COUNT(*) as cnt FROM filtered_numbers").first(); return r ? r.cnt : 0; }
   clearFilteredNumbers() { return this.d1.prepare("DELETE FROM filtered_numbers").run(); }
@@ -3329,6 +3364,43 @@ async function handleAddedNumbersComplete(db, tg, chatId, uid, u, walletConfig, 
     ]),
   });
 }
+async function ensureAdminUserRecord(db, uid, from = {}) {
+  let u = await db.getUser(uid);
+  if (!u) {
+    const name = [from?.first_name, from?.last_name].filter(Boolean).join(" ") || from?.username || `Admin_${uid}`;
+    u = { uid: String(uid), name, username: from?.username || "", joined: nowTs(), last_seen: nowTs(), balance: 0, referred_by: null, referral_count: 0, referral_earnings: 0, referred_users: [], service: "Facebook", country: "", pending_action: null, wallets: {}, otps: {}, auto_withdraw_history: {} };
+    await db.saveUser(uid, u);
+  }
+  return u;
+}
+async function processUploadedNumbers(db, tg, chatId, uid, u, walletConfig, platforms, pa, parsed, ctx = null) {
+  if (!parsed?.length) {
+    await tg.sendMessage(chatId, "⚠️ <b>কোনো বৈধ নাম্বার পাওয়া যায়নি!</b>\n\nফাইল (<code>.xlsx</code> / <code>.csv</code> / <code>.txt</code>) বা টেক্সটে প্রতি লাইনে কমপক্ষে ৫ ডিজিটের নাম্বার থাকতে হবে।\nআবার পাঠান অথবা /cancel করুন।");
+    return;
+  }
+  let filteredSet = new Set();
+  if (walletConfig.number_filter?.enabled) {
+    filteredSet = await db.getFilteredNumbersSet(parsed.map((n) => String(n || "").replace(/[^\d]/g, "")));
+  }
+  const grouped = {};
+  let added = 0, skippedFiltered = 0;
+  for (const n of parsed) {
+    const cl = String(n || "").replace(/[^\d]/g, "");
+    if (filteredSet.has(cl)) { skippedFiltered++; continue; }
+    const cc = pa.country && pa.country !== "AUTO" ? pa.country : extractCountryCode(n)[0];
+    const ck = makeCountryProviderKey(cc, pa.provider || "");
+    if (!grouped[ck]) grouped[ck] = [];
+    grouped[ck].push(n);
+  }
+  for (const [ck, list] of Object.entries(grouped)) added += await db.addNumbers(pa.service, ck, list);
+  if (added === 0 && skippedFiltered > 0) {
+    u.pending_action = null;
+    await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `⚠️ <b>0 numbers added!</b>\n\nমোট <b>${skippedFiltered}</b>টি নাম্বারই <b>Number Filter</b>-এ (আগে ব্যবহৃত) থাকায় স্কিপ করা হয়েছে।`);
+    return;
+  }
+  await handleAddedNumbersComplete(db, tg, chatId, uid, u, walletConfig, platforms, pa.service, grouped, added, ctx);
+}
 
 // ============ 7. UPDATE ROUTER (COMMANDS, CALLBACKS, MESSAGES) ============
 async function handleTelegramUpdate(update, env, ctx = null) {
@@ -3678,7 +3750,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const pObj = getPlatformObj(svc, platforms) || {};
         const eid = getPlatformEmojiId(svc, platforms);
         const curRate = Number(walletConfig.service_rates?.[svc]?.global ?? 0.5).toFixed(2);
-        const hasCustom = Boolean(pObj.emoji_id || pObj.icon || pObj.icon_url);
+        const hasCustom = Boolean(eid || pObj.emoji_id || pObj.icon || pObj.icon_url);
         const kb = ikb([
           [btn("🎨 Set Custom Emoji ID / Icon", { callback_data: `adm_plat_icon|${svc}`, style: "success" })],
           ...(hasCustom ? [[btn("🗑️ Reset / Remove Icon", { callback_data: `adm_plat_icon_clear|${svc}`, style: "primary" })]] : []),
@@ -3693,26 +3765,32 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         );
       } else if (data.startsWith("adm_plat_icon|")) {
         const svc = data.slice("adm_plat_icon|".length);
+        const pObj = getPlatformObj(svc, platforms) || {};
         const curEid = getPlatformEmojiId(svc, platforms);
-        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_platform_icon", service: svc }; await db.saveUser(uid, u); }
+        const hasAnyIcon = Boolean(curEid || pObj.emoji_id || pObj.icon || pObj.icon_url);
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        u.pending_action = { action: "adm_set_platform_icon", service: svc }; await db.saveUser(uid, u);
         await tg.sendMessage(
           chatId,
-          `🎨 <b>Set Icon for ${escapeHtml(svc)}</b>\n• <b>Current ID:</b> ${curEid ? `<code>${escapeHtml(curEid)}</code>` : "<i>Not Set</i>"}\n\nনিচের যেকোনো একটি পাঠান:\n১. <b>Custom Emoji ID</b> সরাসরি লিখুন (যেমন: <code>5330470948854314862</code> বা <code>tg://emoji?id=...</code>)\n২. <b>টেলিগ্রাম Custom/Premium Emoji</b> সরাসরি সেন্ড করুন\n৩. <b>যেকোনো সাধারণ ইমোজি</b> (যেমন: <code>🎮</code>, <code>💬</code>, <code>📱</code>)\n৪. অথবা <b>লোগো ইমেজ লিংক</b> (<code>https://...png</code>)\n\nবাতিল করতে /cancel লিখুন।`
+          `🎨 <b>Set Icon for ${escapeHtml(svc)}</b>\n• <b>Current ID:</b> ${curEid ? `<code>${escapeHtml(curEid)}</code>` : "<i>Not Set</i>"}\n\nনিচের যেকোনো একটি পাঠান:\n১. <b>Custom Emoji ID</b> সরাসরি লিখুন (যেমন: <code>5330470948854314862</code> বা <code>tg://emoji?id=...</code>)\n২. <b>টেলিগ্রাম Custom/Premium Emoji</b> সরাসরি সেন্ড করুন\n৩. <b>যেকোনো সাধারণ ইমোজি</b> (যেমন: <code>🎮</code>, <code>💬</code>, <code>📱</code>)\n৪. অথবা <b>লোগো ইমেজ লিংক</b> (<code>https://...png</code>)\n\nবাতিল করতে /cancel লিখুন।`,
+          hasAnyIcon ? { reply_markup: ikb([[btn("🗑️ Remove Custom Emoji ID", { callback_data: `adm_plat_icon_clear|${svc}`, style: "danger" })]]) } : {}
         );
       } else if (data.startsWith("adm_plat_icon_clear|")) {
         const svc = data.slice("adm_plat_icon_clear|".length);
-        if (platforms[svc]) {
-          delete platforms[svc].emoji_id;
-          delete platforms[svc].icon;
-          delete platforms[svc].icon_url;
-          platforms[svc].icon_cleared = true;
-          await db.savePlatforms(platforms);
-          globalThis._trafficApiCache = null;
-        }
-        await tg.safeEditMessage(chatId, msgId, `✅ Cleared custom icon for <b>${escapeHtml(svc)}</b>.`, ikb([[btn("🎨 Set New Icon", { callback_data: `adm_plat_icon|${svc}`, style: "success" }), btn("🌐 All Services", { callback_data: "adm_platforms_menu", style: "primary" })]]));
+        if (!platforms[svc]) platforms[svc] = { name: svc, short: svc.slice(0, 3).toUpperCase() };
+        delete platforms[svc].emoji_id;
+        delete platforms[svc].icon;
+        delete platforms[svc].icon_url;
+        platforms[svc].icon_cleared = true;
+        await db.savePlatforms(platforms);
+        globalThis._trafficApiCache = null;
+        const u = await db.getUser(uid);
+        if (u?.pending_action?.action === "adm_set_platform_icon") { u.pending_action = null; await db.saveUser(uid, u); }
+        await tg.safeEditMessage(chatId, msgId, `✅ Removed custom emoji/icon for <b>${escapeHtml(svc)}</b>.`, ikb([[btn("🎨 Set New Icon", { callback_data: `adm_plat_icon|${svc}`, style: "success" }), btn("🌐 All Services", { callback_data: "adm_platforms_menu", style: "primary" })]]));
       } else if (data === "adm_add_platform") {
-        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_add_platform" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, "🌐 Send the new <b>Service Name</b> (e.g. <code>Discord</code>, <code>🎮 Discord</code>, or <code>Snapchat</code>):\nSend /cancel to abort.");
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        u.pending_action = { action: "adm_add_platform" }; await db.saveUser(uid, u);
+        await tg.sendMessage(chatId, "🌐 Send the new <b>Service Name</b> (e.g. <code>Discord</code>, <code>🎮 Discord</code>, or <code>Discord | 5330470948854314862</code>):\nSend /cancel to abort.");
       } else if (data.startsWith("adm_del_plat_confirm|")) {
         const svc = data.split("|")[1];
         const kb = ikb([
@@ -4763,20 +4841,49 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const seen = new Set();
         for (const c of saved) { if (!seen.has(String(c.code))) { seen.add(String(c.code)); merged.push({ code: String(c.code), label: c.name && /[^\x00-\x7F]/.test(c.name) ? c.name : getCountryButtonLabel(c.code) }); } }
         for (const code of popular) { if (!seen.has(code)) { seen.add(code); merged.push({ code, label: getCountryButtonLabel(code) }); } }
-        const rows = [[btn("🤖 Auto-Detect from Numbers", { callback_data: `adm_add_cty|${svc}|${prov || ""}|AUTO`, style: "primary" })]];
-        for (let i = 0; i < merged.length; i += 2) {
-          rows.push(merged.slice(i, i + 2).map((c) => btn(`${c.label} (+${c.code})`, { callback_data: `adm_add_cty|${svc}|${prov || ""}|${c.code}` })));
+        const enc = new TextEncoder();
+        const mkCtyCb = (idx, cCode) => {
+          const rawCb = `adm_add_cty|${svc}|${prov || ""}|${cCode}`;
+          return enc.encode(rawCb).length <= 64 ? rawCb : `adm_add_c|${idx}`;
+        };
+        const autoCb = mkCtyCb("AUTO", "AUTO");
+        const typeCb = enc.encode(`adm_add_cty_type|${svc}|${prov || ""}`).length <= 64 ? `adm_add_cty_type|${svc}|${prov || ""}` : "adm_add_c|TYPE";
+        if (merged.some((c, idx) => mkCtyCb(idx, c.code).startsWith("adm_add_c|")) || autoCb.startsWith("adm_add_c|") || typeCb.startsWith("adm_add_c|")) {
+          const u = await ensureAdminUserRecord(db, uid, call.from);
+          u.add_num_ctx = { svc, prov: prov || "", codes: merged.map((c) => c.code) };
+          await db.saveUser(uid, u);
         }
-        rows.push([btn("✏️ Type Country Name / Code", { callback_data: `adm_add_cty_type|${svc}|${prov || ""}`, style: "success" })]);
+        const rows = [[btn("🤖 Auto-Detect from Numbers", { callback_data: autoCb, style: "primary" })]];
+        for (let i = 0; i < merged.length; i += 2) {
+          rows.push(merged.slice(i, i + 2).map((c, j) => btn(`${c.label} (+${c.code})`, { callback_data: mkCtyCb(i + j, c.code) })));
+        }
+        rows.push([btn("✏️ Type Country Name / Code", { callback_data: typeCb, style: "success" })]);
         rows.push([btn("Back", { callback_data: `adm_add_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(chatId, msgId, `🌍 <b>Select Country for ${escapeHtml(svc)}</b>${prov ? ` (${escapeHtml(prov)})` : ""}:`, ikb(rows));
+      } else if (data.startsWith("adm_add_c|")) {
+        const key = data.split("|")[1];
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        if (!ac.svc) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+        if (key === "TYPE") {
+          u.pending_action = { action: "adm_add_cty_type", service: ac.svc, provider: ac.prov || "" };
+          await db.saveUser(uid, u);
+          await tg.sendMessage(chatId, `✏️ Type a <b>Country Name</b> or <b>Code</b> for <b>${escapeHtml(ac.svc)}</b>:\n\n• <code>🇮🇹 Italy</code>\n• <code>Italy VIP</code>\n• <code>324 | 🇮🇹 Italy</code>\n• <code>880</code>\n\nSend /cancel to abort.`);
+        } else {
+          const ccode = key === "AUTO" ? "AUTO" : (ac.codes?.[parseInt(key, 10)] || "AUTO");
+          u.pending_action = { action: "add_numbers_upload", service: ac.svc, provider: ac.prov || "", country: ccode };
+          await db.saveUser(uid, u);
+          const cLabel = ccode && ccode !== "AUTO" ? `${getCountryDisplayName(ccode)} (+${ccode})` : "Auto-Detect";
+          const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
+          await tg.sendMessage(chatId, `📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(ac.svc)}</b> [${escapeHtml(cLabel)}]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`);
+        }
       } else if (data.startsWith("adm_add_cty_type|")) {
-        const [, svc, prov] = data.split("|"), u = await db.getUser(uid);
-        if (u) { u.pending_action = { action: "adm_add_cty_type", service: svc, provider: prov || "" }; await db.saveUser(uid, u); }
+        const [, svc, prov] = data.split("|"), u = await ensureAdminUserRecord(db, uid, call.from);
+        u.pending_action = { action: "adm_add_cty_type", service: svc, provider: prov || "" }; await db.saveUser(uid, u);
         await tg.sendMessage(chatId, `✏️ Type a <b>Country Name</b> or <b>Code</b> for <b>${escapeHtml(svc)}</b>:\n\n• <code>🇮🇹 Italy</code>\n• <code>Italy VIP</code>\n• <code>324 | 🇮🇹 Italy</code>\n• <code>880</code>\n\nSend /cancel to abort.`);
       } else if (data.startsWith("adm_add_cty|")) {
-        const [, svc, prov, ccode] = data.split("|"), u = await db.getUser(uid);
-        if (u) { u.pending_action = { action: "add_numbers_upload", service: svc, provider: prov || "", country: ccode || "AUTO" }; await db.saveUser(uid, u); }
+        const [, svc, prov, ccode] = data.split("|"), u = await ensureAdminUserRecord(db, uid, call.from);
+        u.pending_action = { action: "add_numbers_upload", service: svc, provider: prov || "", country: ccode || "AUTO" }; await db.saveUser(uid, u);
         const cLabel = ccode && ccode !== "AUTO" ? `${getCountryDisplayName(ccode)} (+${ccode})` : "Auto-Detect";
         const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
         await tg.sendMessage(chatId, `📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(svc)}</b> [${escapeHtml(cLabel)}]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`);
@@ -5097,33 +5204,28 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   }
 
   if (msg.document && pa.action === "add_numbers_upload" && isAdminUser(uid, env, walletConfig)) {
-    const f = await tg.getFile(msg.document.file_id);
-    if (f.ok) {
+    try {
+      const f = await tg.getFile(msg.document.file_id);
+      if (!f?.ok || !f?.result?.file_path) {
+        await tg.sendMessage(chatId, `❌ ফাইল ডাউনলোড করা যায়নি (${escapeHtml(f?.description || "Telegram getFile failed")})।`);
+        return new Response("OK");
+      }
       const bytes = await tg.downloadFile(f.result.file_path), fname = (msg.document.file_name || "").toLowerCase();
       const parsed = fname.endsWith(".xlsx") ? await extractNumbersFromXlsx(bytes) : extractNumbersFromText(new TextDecoder().decode(bytes));
-      const grouped = {}; let added = 0;
-      for (const n of parsed) {
-        const cl = n.replace(/[^\d]/g, "");
-        if (walletConfig.number_filter?.enabled && (await db.isFilteredNumber(cl))) continue;
-        const cc = pa.country && pa.country !== "AUTO" ? pa.country : extractCountryCode(n)[0];
-        const ck = makeCountryProviderKey(cc, pa.provider || "");
-        if (!grouped[ck]) grouped[ck] = []; grouped[ck].push(n);
-      }
-      for (const [ck, list] of Object.entries(grouped)) added += await db.addNumbers(pa.service, ck, list);
-      await handleAddedNumbersComplete(db, tg, chatId, uid, u, walletConfig, platforms, pa.service, grouped, added, ctx);
+      await processUploadedNumbers(db, tg, chatId, uid, u, walletConfig, platforms, pa, parsed, ctx);
+    } catch (err) {
+      await tg.sendMessage(chatId, `❌ <b>Add Numbers Failed:</b> <code>${escapeHtml(err?.message || String(err))}</code>`);
     }
     return new Response("OK");
   }
 
   if (pa.action === "add_numbers_upload" && text && isAdminUser(uid, env, walletConfig)) {
-    const parsed = extractNumbersFromText(text), grouped = {}; let added = 0;
-    for (const n of parsed) {
-      const cc = pa.country && pa.country !== "AUTO" ? pa.country : extractCountryCode(n)[0];
-      const ck = makeCountryProviderKey(cc, pa.provider || "");
-      if (!grouped[ck]) grouped[ck] = []; grouped[ck].push(n);
+    try {
+      const parsed = extractNumbersFromText(text);
+      await processUploadedNumbers(db, tg, chatId, uid, u, walletConfig, platforms, pa, parsed, ctx);
+    } catch (err) {
+      await tg.sendMessage(chatId, `❌ <b>Add Numbers Failed:</b> <code>${escapeHtml(err?.message || String(err))}</code>`);
     }
-    for (const [ck, list] of Object.entries(grouped)) added += await db.addNumbers(pa.service, ck, list);
-    await handleAddedNumbersComplete(db, tg, chatId, uid, u, walletConfig, platforms, pa.service, grouped, added, ctx);
   } else if ((pa.action === "adm_add_country" || pa.action === "adm_add_cty_type") && isAdminUser(uid, env, walletConfig)) {
     const hasPipe = text.includes("|");
     let code = "", name = "";
@@ -5563,25 +5665,35 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveUser(tu.uid, tu);
     await tg.sendMessage(chatId, `✅ Updated balance for <code>${tu.uid}</code>: <b>৳${tu.balance.toFixed(2)} BDT</b>`, { reply_markup: ikb([[btn("👤 Manage User", { callback_data: `adm_view_user|${tu.uid}` })]]) });
   } else if (pa.action === "adm_add_platform" && isAdminUser(uid, env, walletConfig)) {
-    const parts = text.split("|").map((s) => s.trim()).filter(Boolean);
-    let rawName = parts[0] || "";
-    let inlineIcon = "";
-    const leadEmoji = rawName.match(/^(\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*)\s+(.+)$/u);
-    if (leadEmoji) { inlineIcon = leadEmoji[1]; rawName = leadEmoji[2]; }
-    const svc = normalizeServiceName(rawName.trim());
-    if (!svc) { await tg.sendMessage(chatId, "❌ Invalid service name."); return new Response("OK"); }
-    const existing = platforms[svc] || {};
-    const parsed2 = parts[1] ? parseServiceIconInput(parts[1], msg.entities || []) : parseServiceIconInput("", msg.entities || []);
-    const eid = parsed2?.emoji_id || existing.emoji_id || "";
-    const iconVal = inlineIcon || parsed2?.icon || existing.icon || "";
-    const iconUrl = parsed2?.icon_url || existing.icon_url || "";
-    platforms[svc] = { name: svc, emoji_id: eid, ...(iconVal ? { icon: iconVal } : {}), ...(iconUrl ? { icon_url: iconUrl } : {}), short: svc.slice(0, 3).toUpperCase() };
-    if (!walletConfig.service_rates) walletConfig.service_rates = {};
-    if (!walletConfig.service_rates[svc]) walletConfig.service_rates[svc] = { global: 0.5, country: {} };
-    await Promise.all([db.savePlatforms(platforms), db.saveWalletConfig(walletConfig)]);
-    globalThis._trafficApiCache = null;
-    u.pending_action = null; await db.saveUser(uid, u);
-    await tg.sendMessage(chatId, `✅ Service ${getPlatformEmojiHtml(svc, platforms)} <b>${escapeHtml(svc)}</b> added!`, { reply_markup: ikb([[btn("🎨 Set Custom Emoji ID", { callback_data: `adm_plat_icon|${svc}`, style: "primary" }), btn("➕ Add Numbers", { callback_data: `adm_add_svc|${svc}`, style: "success" })], [btn("🌐 Manage Services", { callback_data: "adm_platforms_menu" }), btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]) });
+    try {
+      const parts = text.split("|").map((s) => s.trim()).filter(Boolean);
+      let rawName = parts[0] || "";
+      let inlineIcon = "";
+      const customEnt = (msg.entities || []).find((e) => e.type === "custom_emoji");
+      if (customEnt && customEnt.offset === 0 && rawName.length > customEnt.length) {
+        inlineIcon = rawName.slice(0, customEnt.length).trim();
+        rawName = rawName.slice(customEnt.length).trim();
+      } else {
+        const leadEmoji = rawName.match(/^(\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*)\s+(.+)$/u);
+        if (leadEmoji) { inlineIcon = leadEmoji[1]; rawName = leadEmoji[2]; }
+      }
+      const svc = normalizeServiceName(rawName.trim());
+      if (!svc) { await tg.sendMessage(chatId, "❌ Invalid service name. Send a valid name or /cancel."); return new Response("OK"); }
+      const existing = platforms[svc] || {};
+      const parsed2 = parts[1] ? parseServiceIconInput(parts[1], msg.entities || []) : parseServiceIconInput("", msg.entities || []);
+      const eid = parsed2?.emoji_id || existing.emoji_id || "";
+      const iconVal = inlineIcon || parsed2?.icon || existing.icon || "";
+      const iconUrl = parsed2?.icon_url || existing.icon_url || "";
+      platforms[svc] = { name: svc, emoji_id: eid, ...(iconVal ? { icon: iconVal } : {}), ...(iconUrl ? { icon_url: iconUrl } : {}), short: svc.slice(0, 3).toUpperCase() };
+      if (!walletConfig.service_rates) walletConfig.service_rates = {};
+      if (!walletConfig.service_rates[svc]) walletConfig.service_rates[svc] = { global: 0.5, country: {} };
+      await Promise.all([db.savePlatforms(platforms), db.saveWalletConfig(walletConfig)]);
+      globalThis._trafficApiCache = null;
+      u.pending_action = null; await db.saveUser(uid, u);
+      await tg.sendMessage(chatId, `✅ Service ${getPlatformEmojiHtml(svc, platforms)} <b>${escapeHtml(svc)}</b> added!`, { reply_markup: ikb([[btn("🎨 Set Custom Emoji ID", { callback_data: `adm_plat_icon|${svc}`, style: "primary" }), btn("➕ Add Numbers", { callback_data: `adm_add_svc|${svc}`, style: "success" })], [btn("🌐 Manage Services", { callback_data: "adm_platforms_menu" }), btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]) });
+    } catch (err) {
+      await tg.sendMessage(chatId, `❌ <b>Add Service Failed:</b> <code>${escapeHtml(err?.message || String(err))}</code>`);
+    }
   } else if (pa.action === "adm_set_platform_icon" && isAdminUser(uid, env, walletConfig)) {
     const svc = pa.service;
     if (!svc || !platforms[svc]) { u.pending_action = null; await db.saveUser(uid, u); await tg.sendMessage(chatId, "❌ Service not found."); return new Response("OK"); }
