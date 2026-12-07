@@ -404,14 +404,46 @@ function normalizeServiceName(svcName) {
   const sl = s.toLowerCase();
   return SERVICE_NORM_MAP[sl] || (s === sl ? s.charAt(0).toUpperCase() + s.slice(1) : s);
 }
+function getPlatformObj(platName, platforms = {}) {
+  const norm = normalizeServiceName(platName);
+  return platforms?.[platName] || platforms?.[norm] || null;
+}
 function getPlatformEmojiHtml(platName, platforms = {}, fallback = "🌐") {
   const norm = normalizeServiceName(platName);
-  const eid = platforms?.[norm]?.emoji_id || PLATFORM_EMOJIS[norm] || CUSTOM_EMOJIS.mobile;
+  const pObj = getPlatformObj(platName, platforms);
+  if (pObj?.emoji_id) return `<tg-emoji emoji-id="${pObj.emoji_id}">${escapeHtml(pObj.icon || fallback)}</tg-emoji>`;
+  if (pObj?.icon) return escapeHtml(pObj.icon);
+  const eid = PLATFORM_EMOJIS[norm] || CUSTOM_EMOJIS.mobile;
   return `<tg-emoji emoji-id="${eid}">${fallback}</tg-emoji>`;
 }
 function getPlatformEmojiId(platName, platforms = {}) {
   const norm = normalizeServiceName(platName);
-  return platforms?.[norm]?.emoji_id || PLATFORM_EMOJIS[norm] || "";
+  const pObj = getPlatformObj(platName, platforms);
+  if (pObj?.emoji_id) return String(pObj.emoji_id);
+  if (pObj?.icon || pObj?.icon_cleared) return "";
+  return PLATFORM_EMOJIS[norm] || "";
+}
+function serviceBtnProps(svc, platforms = {}, baseOpts = {}) {
+  const eid = getPlatformEmojiId(svc, platforms);
+  const pObj = getPlatformObj(svc, platforms);
+  const label = (!eid && pObj?.icon) ? `${pObj.icon} ${svc}` : svc;
+  const opts = eid ? { ...baseOpts, icon_custom_emoji_id: eid } : (pObj?.icon ? { ...baseOpts } : { ...baseOpts, icon_custom_emoji_id: CUSTOM_EMOJIS.mobile });
+  return [label, opts];
+}
+function parseServiceIconInput(rawInput, entities = []) {
+  const customEntity = (entities || []).find((e) => e.type === "custom_emoji");
+  const clean = String(rawInput || "").trim().replace(/^[`"' ]+|[`"' ]+$/g, "");
+  if (customEntity?.custom_emoji_id) {
+    return { kind: "emoji_id", emoji_id: String(customEntity.custom_emoji_id), icon: clean ? Array.from(clean).slice(0, 2).join("") : "🌐" };
+  }
+  const tgTag = clean.match(/emoji-id=["']?(\d{10,25})["']?/i);
+  if (tgTag) return { kind: "emoji_id", emoji_id: tgTag[1], icon: "" };
+  const tgLink = clean.match(/^tg:\/\/emoji\?id=(\d{10,25})/i);
+  if (tgLink) return { kind: "emoji_id", emoji_id: tgLink[1], icon: "" };
+  if (/^\d{10,25}$/.test(clean)) return { kind: "emoji_id", emoji_id: clean, icon: "" };
+  if (/^https?:\/\/\S+$/i.test(clean)) return { kind: "icon_url", icon_url: clean };
+  if (clean) return { kind: "icon", icon: Array.from(clean).slice(0, 4).join("") };
+  return null;
 }
 function extractCountryCode(number) {
   const num = String(number || "").replace(/^\+/, "");
@@ -1155,7 +1187,10 @@ function servicesKbAvailable(summary, walletConfig, platforms) {
   for (const [svc, cmap] of Object.entries(summary || {})) {
     let total = 0;
     for (const [c, cnt] of Object.entries(cmap || {})) if (!isServiceCountryHidden(walletConfig, svc, c)) total += cnt;
-    if (total > 0) buttons.push(btn(svc, { callback_data: `svc|${svc}`, icon_custom_emoji_id: getPlatformEmojiId(svc, platforms) || CUSTOM_EMOJIS.mobile }));
+    if (total > 0) {
+      const [bText, bOpts] = serviceBtnProps(svc, platforms, { callback_data: `svc|${svc}` });
+      buttons.push(btn(bText, bOpts));
+    }
   }
   const rows = [];
   if (buttons.length) { for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2)); }
@@ -2370,6 +2405,13 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     };
   }
 
+  const serviceIcons = {};
+  for (const sName of svcSet) {
+    const pObj = getPlatformObj(sName, platforms);
+    if (pObj?.icon_url) serviceIcons[sName] = pObj.icon_url;
+    else if (pObj?.icon) serviceIcons[sName] = pObj.icon;
+  }
+
   return {
     ok: true,
     now,
@@ -2382,6 +2424,7 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     last_otp_time: latestPayload ? latestPayload.time : "—",
     latest_event: latestPayload,
     platforms: [...svcSet],
+    service_icons: serviceIcons,
     live_list: liveList,
     today_list: todayList,
     past_list: pastList,
@@ -2594,7 +2637,11 @@ const svcMeta = {
   Amazon: { bg: "#f97316", ch: "a" }
 };
 function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/'/g,"&#39;").replace(/"/g,"&quot;");}
+let customIcons = {};
 function svcBadge(s){
+  const ci = customIcons[s];
+  if (ci && /^https?:\/\//i.test(ci)) return '<span class="svc-dot" style="background:transparent;overflow:hidden"><img src="'+esc(ci)+'" alt="" style="width:100%;height:100%;object-fit:cover;border-radius:6px"></span>';
+  if (ci) return '<span class="svc-dot" style="background:#1e293b;font-size:13px">'+esc(ci)+'</span>';
   const m = svcMeta[s] || { bg: "#4f46e5", ch: String(s||"S")[0].toUpperCase() };
   return '<span class="svc-dot" style="background:'+m.bg+'">'+esc(m.ch)+'</span>';
 }
@@ -2730,6 +2777,7 @@ function pastRowHtml(r){
     + '</div>';
 }
 function renderView(data){
+  customIcons = data.service_icons || {};
   const plats = data.platforms || [];
   if (activePlat !== "ALL" && !plats.includes(activePlat)) activePlat = "ALL";
   document.getElementById("platPills").innerHTML =
@@ -3566,7 +3614,19 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await db.saveWalletConfig(walletConfig);
         await tg.safeEditMessage(chatId, msgId, `🗑️ Removed Sub-Admin <code>${escapeHtml(sid)}</code>.`, ikb([[btn("👑 Back to Manage Admins", { callback_data: "adm_manage_admins_menu" })]]));
       }
-      else if (data === "adm_menu_platforms") await tg.safeEditMessage(chatId, msgId, "🌐 <b>Platforms, Services & Providers</b>", ikb([[btn("🌐 Manage Services", { callback_data: "adm_platforms_menu", style: "success" }), btn("📦 Manage Providers", { callback_data: "adm_providers_menu" })], [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      else if (data === "adm_menu_platforms") await tg.safeEditMessage(chatId, msgId, "🌐 <b>Platforms, Services & Providers</b>", ikb([[btn("🌐 Services (Add/Remove)", { callback_data: "adm_platforms_menu", style: "success" }), btn("🎨 Custom Emoji Icons", { callback_data: "adm_plat_icons_quick", style: "primary" })], [btn("📦 Manage Providers", { callback_data: "adm_providers_menu" }), btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      else if (data === "adm_plat_icons_quick") {
+        const svcKeys = Object.keys(platforms);
+        const rows = [];
+        for (let i = 0; i < svcKeys.length; i += 2) {
+          rows.push(svcKeys.slice(i, i + 2).map((p) => {
+            const [bText, bOpts] = serviceBtnProps(p, platforms, { callback_data: `adm_plat_icon|${p}`, style: getPlatformEmojiId(p, platforms) ? "success" : "primary" });
+            return btn(bText, bOpts);
+          }));
+        }
+        rows.push([btn("🌐 Manage Services", { callback_data: "adm_platforms_menu" }), btn("🔙 Back", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        await tg.safeEditMessage(chatId, msgId, "🎨 <b>Set Service Custom Emoji ID</b>\n\nযে সার্ভিসের <code>custom_emoji_id</code> বা আইকন সেট/পরিবর্তন করতে চান, নিচ থেকে সেই সার্ভিসে ট্যাপ করুন:", ikb(rows));
+      }
       else if (data === "adm_method_videos_menu") {
         const enabled = walletConfig?.method_videos_enabled !== false;
         const mv = walletConfig?.method_videos || {};
@@ -3605,14 +3665,54 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const svcKeys = Object.keys(platforms);
         const rows = [];
         for (let i = 0; i < svcKeys.length; i += 2) {
-          rows.push(svcKeys.slice(i, i + 2).map((p) => btn(`🗑️ ${p}`, { callback_data: `adm_del_plat_confirm|${p}`, style: "danger" })));
+          rows.push(svcKeys.slice(i, i + 2).map((p) => {
+            const [bText, bOpts] = serviceBtnProps(p, platforms, { callback_data: `adm_plat_manage|${p}`, style: "primary" });
+            return btn(bText, bOpts);
+          }));
         }
         rows.push([btn("➕ Add New Service", { callback_data: "adm_add_platform", style: "success" })]);
         rows.push([btn("📱 Numbers Menu", { callback_data: "adm_menu_numbers" }), btn("🔙 Back", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-        await tg.safeEditMessage(chatId, msgId, `🌐 <b>Add / Remove Services (${svcKeys.length})</b>\n\n• নতুন সার্ভিস যোগ করতে <b>➕ Add New Service</b> চাপুন\n• কোনো সার্ভিস রিমুভ করতে তার নামের ওপর ট্যাপ করুন:`, ikb(rows));
+        await tg.safeEditMessage(chatId, msgId, `🌐 <b>Services &amp; Icons (${svcKeys.length})</b>\n\n• নতুন সার্ভিস যোগ করতে <b>➕ Add New Service</b> চাপুন\n• যেকোনো সার্ভিসের <b>আইকন সেট/পরিবর্তন</b> বা <b>ডিলিট</b> করতে সার্ভিসের নামের ওপর ট্যাপ করুন:`, ikb(rows));
+      } else if (data.startsWith("adm_plat_manage|")) {
+        const svc = data.slice("adm_plat_manage|".length);
+        const pObj = getPlatformObj(svc, platforms) || {};
+        const eid = getPlatformEmojiId(svc, platforms);
+        const curRate = Number(walletConfig.service_rates?.[svc]?.global ?? 0.5).toFixed(2);
+        const hasCustom = Boolean(pObj.emoji_id || pObj.icon || pObj.icon_url);
+        const kb = ikb([
+          [btn("🎨 Set Custom Emoji ID / Icon", { callback_data: `adm_plat_icon|${svc}`, style: "success" })],
+          ...(hasCustom ? [[btn("🗑️ Reset / Remove Icon", { callback_data: `adm_plat_icon_clear|${svc}`, style: "primary" })]] : []),
+          [btn(`🗑️ Delete ${svc}`, { callback_data: `adm_del_plat_confirm|${svc}`, style: "danger" })],
+          [btn("🔙 Back to Services", { callback_data: "adm_platforms_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+        ]);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `🌐 <b>Manage Service: ${escapeHtml(svc)}</b>\n\n• <b>Current Icon:</b> ${getPlatformEmojiHtml(svc, platforms)}${eid ? ` (<code>${escapeHtml(eid)}</code>)` : ""}${pObj.icon_url ? `\n• <b>Mini App Icon URL:</b> <code>${escapeHtml(pObj.icon_url)}</code>` : ""}\n• <b>Reward Rate:</b> ৳${curRate} BDT\n\nনিচের বাটনে ট্যাপ করে এই সার্ভিসের আইকন পরিবর্তন বা সার্ভিসটি ডিলিট করুন:`,
+          kb
+        );
+      } else if (data.startsWith("adm_plat_icon|")) {
+        const svc = data.slice("adm_plat_icon|".length);
+        const curEid = getPlatformEmojiId(svc, platforms);
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_platform_icon", service: svc }; await db.saveUser(uid, u); }
+        await tg.sendMessage(
+          chatId,
+          `🎨 <b>Set Icon for ${escapeHtml(svc)}</b>\n• <b>Current ID:</b> ${curEid ? `<code>${escapeHtml(curEid)}</code>` : "<i>Not Set</i>"}\n\nনিচের যেকোনো একটি পাঠান:\n১. <b>Custom Emoji ID</b> সরাসরি লিখুন (যেমন: <code>5330470948854314862</code> বা <code>tg://emoji?id=...</code>)\n২. <b>টেলিগ্রাম Custom/Premium Emoji</b> সরাসরি সেন্ড করুন\n৩. <b>যেকোনো সাধারণ ইমোজি</b> (যেমন: <code>🎮</code>, <code>💬</code>, <code>📱</code>)\n৪. অথবা <b>লোগো ইমেজ লিংক</b> (<code>https://...png</code>)\n\nবাতিল করতে /cancel লিখুন।`
+        );
+      } else if (data.startsWith("adm_plat_icon_clear|")) {
+        const svc = data.slice("adm_plat_icon_clear|".length);
+        if (platforms[svc]) {
+          delete platforms[svc].emoji_id;
+          delete platforms[svc].icon;
+          delete platforms[svc].icon_url;
+          platforms[svc].icon_cleared = true;
+          await db.savePlatforms(platforms);
+          globalThis._trafficApiCache = null;
+        }
+        await tg.safeEditMessage(chatId, msgId, `✅ Cleared custom icon for <b>${escapeHtml(svc)}</b>.`, ikb([[btn("🎨 Set New Icon", { callback_data: `adm_plat_icon|${svc}`, style: "success" }), btn("🌐 All Services", { callback_data: "adm_platforms_menu", style: "primary" })]]));
       } else if (data === "adm_add_platform") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_add_platform" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, "🌐 Send the new <b>Service Name</b> (e.g. <code>Discord</code>, <code>Snapchat</code>, <code>PayPal</code>):\nSend /cancel to abort.");
+        await tg.sendMessage(chatId, "🌐 Send the new <b>Service Name</b> (e.g. <code>Discord</code>, <code>🎮 Discord</code>, or <code>Snapchat</code>):\nSend /cancel to abort.");
       } else if (data.startsWith("adm_del_plat_confirm|")) {
         const svc = data.split("|")[1];
         const kb = ikb([
@@ -4642,7 +4742,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
       ]));
       else if (data === "adm_add") {
-        const rows = Object.keys(platforms).map((p) => [btn(p, { callback_data: `adm_add_svc|${p}` })]);
+        const rows = Object.keys(platforms).map((p) => {
+          const [bText, bOpts] = serviceBtnProps(p, platforms, { callback_data: `adm_add_svc|${p}` });
+          return [btn(bText, bOpts)];
+        });
         rows.push([btn("➕ Add / Remove Service", { callback_data: "adm_platforms_menu", style: "success" })]);
         rows.push([btn("Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(chatId, msgId, "➕ <b>Select Service:</b>", ikb(rows));
@@ -5460,15 +5563,50 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveUser(tu.uid, tu);
     await tg.sendMessage(chatId, `✅ Updated balance for <code>${tu.uid}</code>: <b>৳${tu.balance.toFixed(2)} BDT</b>`, { reply_markup: ikb([[btn("👤 Manage User", { callback_data: `adm_view_user|${tu.uid}` })]]) });
   } else if (pa.action === "adm_add_platform" && isAdminUser(uid, env, walletConfig)) {
-    const svc = normalizeServiceName(text.trim());
+    const parts = text.split("|").map((s) => s.trim()).filter(Boolean);
+    let rawName = parts[0] || "";
+    let inlineIcon = "";
+    const leadEmoji = rawName.match(/^(\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*)\s+(.+)$/u);
+    if (leadEmoji) { inlineIcon = leadEmoji[1]; rawName = leadEmoji[2]; }
+    const svc = normalizeServiceName(rawName.trim());
     if (!svc) { await tg.sendMessage(chatId, "❌ Invalid service name."); return new Response("OK"); }
-    platforms[svc] = { name: svc, emoji_id: platforms[svc]?.emoji_id || "", short: svc.slice(0, 3).toUpperCase() };
+    const existing = platforms[svc] || {};
+    const parsed2 = parts[1] ? parseServiceIconInput(parts[1], msg.entities || []) : parseServiceIconInput("", msg.entities || []);
+    const eid = parsed2?.emoji_id || existing.emoji_id || "";
+    const iconVal = inlineIcon || parsed2?.icon || existing.icon || "";
+    const iconUrl = parsed2?.icon_url || existing.icon_url || "";
+    platforms[svc] = { name: svc, emoji_id: eid, ...(iconVal ? { icon: iconVal } : {}), ...(iconUrl ? { icon_url: iconUrl } : {}), short: svc.slice(0, 3).toUpperCase() };
     if (!walletConfig.service_rates) walletConfig.service_rates = {};
     if (!walletConfig.service_rates[svc]) walletConfig.service_rates[svc] = { global: 0.5, country: {} };
     await Promise.all([db.savePlatforms(platforms), db.saveWalletConfig(walletConfig)]);
     globalThis._trafficApiCache = null;
     u.pending_action = null; await db.saveUser(uid, u);
-    await tg.sendMessage(chatId, `✅ Service <b>${escapeHtml(svc)}</b> added!`, { reply_markup: ikb([[btn("🌐 Manage Services", { callback_data: "adm_platforms_menu", style: "primary" }), btn("➕ Add Numbers", { callback_data: `adm_add_svc|${svc}`, style: "success" })], [btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]) });
+    await tg.sendMessage(chatId, `✅ Service ${getPlatformEmojiHtml(svc, platforms)} <b>${escapeHtml(svc)}</b> added!`, { reply_markup: ikb([[btn("🎨 Set Custom Emoji ID", { callback_data: `adm_plat_icon|${svc}`, style: "primary" }), btn("➕ Add Numbers", { callback_data: `adm_add_svc|${svc}`, style: "success" })], [btn("🌐 Manage Services", { callback_data: "adm_platforms_menu" }), btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]) });
+  } else if (pa.action === "adm_set_platform_icon" && isAdminUser(uid, env, walletConfig)) {
+    const svc = pa.service;
+    if (!svc || !platforms[svc]) { u.pending_action = null; await db.saveUser(uid, u); await tg.sendMessage(chatId, "❌ Service not found."); return new Response("OK"); }
+    const parsed = parseServiceIconInput(text, msg.entities || []);
+    if (!parsed) { await tg.sendMessage(chatId, "❌ Send a valid <code>custom_emoji_id</code>, custom emoji, normal emoji, or https:// image URL (or /cancel)."); return new Response("OK"); }
+    delete platforms[svc].icon_cleared;
+    if (parsed.kind === "emoji_id") {
+      platforms[svc].emoji_id = parsed.emoji_id;
+      if (parsed.icon) platforms[svc].icon = parsed.icon;
+      delete platforms[svc].icon_url;
+    } else if (parsed.kind === "icon_url") {
+      platforms[svc].icon_url = parsed.icon_url;
+    } else {
+      platforms[svc].emoji_id = "";
+      platforms[svc].icon = parsed.icon;
+      delete platforms[svc].icon_url;
+    }
+    await db.savePlatforms(platforms);
+    globalThis._trafficApiCache = null;
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(
+      chatId,
+      `✅ Updated icon for <b>${escapeHtml(svc)}</b>: ${getPlatformEmojiHtml(svc, platforms)}${platforms[svc].emoji_id ? `\n🆔 <b>custom_emoji_id:</b> <code>${escapeHtml(platforms[svc].emoji_id)}</code>` : ""}`,
+      { reply_markup: ikb([[btn("🎨 Custom Emoji Icons", { callback_data: "adm_plat_icons_quick", style: "primary" }), btn("📋 All Services", { callback_data: "adm_platforms_menu", style: "success" })]]) }
+    );
   } else if (pa.action === "adm_add_provider" && isAdminUser(uid, env, walletConfig)) {
     const prov = text.trim();
     const provs = await db.getProviders();
