@@ -1524,7 +1524,7 @@ async function ensureTodayAutoLivePool(db, lb, walletConfig, now = nowTs()) {
   await db.saveLeaderboard(lb);
   return true;
 }
-const DEFAULT_LB_PENDING_TEXT = "আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে";
+const DEFAULT_LB_PENDING_TEXT = "ওটিপি কাউন্ট হচ্ছে...";
 function getLeaderboardConfig(lb) {
   const st = lb?.settings || {};
   const bonusPool = Math.max(0, Number(st.bonus_pool ?? 0));
@@ -1718,21 +1718,23 @@ function renderLeaderboardAppHtml() {
   .title{font-size:17px;font-weight:700;color:#fff}
   .live-pill{background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.45);color:#f87171;font-size:10px;font-weight:700;padding:2px 7px;border-radius:99px;letter-spacing:.4px}
   .sub{font-size:11px;color:#94a3b8;margin-top:2px}
-  .hdr-r{display:flex;align-items:center;gap:6px}
-  .cur-btn{height:38px;padding:0 10px;border-radius:11px;background:rgba(30,41,59,.85);border:1px solid rgba(56,189,248,.35);color:#f8fafc;font-size:12px;font-weight:700;cursor:pointer;display:flex;align-items:center;gap:4px}
-  .ref-btn{width:38px;height:38px;border-radius:11px;background:rgba(30,41,59,.85);border:1px solid rgba(148,163,184,.2);color:#38bdf8;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center}
+  .hdr-r{display:flex;align-items:center;gap:6px;flex-shrink:0}
+  .cur-btn{height:38px;padding:0 10px;border-radius:11px;background:rgba(30,41,59,.85);border:1px solid rgba(56,189,248,.35);color:#f8fafc;font-size:12px;font-weight:700;cursor:pointer;display:flex;align-items:center;gap:4px;white-space:nowrap}
+  .ref-btn{width:38px;height:38px;border-radius:11px;background:rgba(30,41,59,.85);border:1px solid rgba(148,163,184,.2);color:#38bdf8;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0}
   .me-card{background:linear-gradient(135deg,rgba(30,58,138,.45),rgba(15,23,42,.85));border:1px solid rgba(59,130,246,.35);border-radius:16px;padding:11px 13px;display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
   .me-l{display:flex;align-items:center;gap:10px;min-width:0}
   .av{width:38px;height:38px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;color:#fff;flex-shrink:0;background:linear-gradient(135deg,#3b82f6,#1d4ed8)}
   .me-name{font-size:14px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .me-sub{font-size:11px;color:#93c5fd;margin-top:2px}
   .bal-pill{background:rgba(16,185,129,.14);border:1px solid rgba(16,185,129,.4);color:#34d399;font-weight:700;font-size:13px;padding:6px 11px;border-radius:99px;flex-shrink:0}
-  .tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:rgba(15,23,42,.8);border:1px solid rgba(148,163,184,.15);padding:4px;border-radius:14px;margin-bottom:12px}
+  .tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:rgba(15,23,42,.8);border:1px solid rgba(148,163,184,.15);padding:4px;border-radius:14px;margin-bottom:9px}
   .tab{padding:8px;border-radius:10px;border:0;background:transparent;color:#94a3b8;font-size:12.5px;font-weight:600;cursor:pointer}
   .tab.active{background:linear-gradient(135deg,#2563eb,#1d4ed8);color:#fff;box-shadow:0 2px 10px rgba(37,99,235,.4)}
+  .auto-note{background:linear-gradient(135deg,rgba(37,99,235,.16),rgba(14,165,233,.10));border:1px solid rgba(56,189,248,.28);border-radius:12px;padding:7px 12px;text-align:center;font-size:11.5px;font-weight:600;color:#bae6fd;line-height:1.45;margin-bottom:9px}
   .pool-bar{background:rgba(30,41,59,.75);border:1px solid rgba(245,158,11,.28);border-radius:14px;padding:9px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px}
   .pool-txt{font-size:12px;font-weight:700;color:#fbbf24;flex:1;min-width:0;line-height:1.35}
-  .pool-pending{color:#fde68a;font-size:11.5px;font-weight:600}
+  .pool-pending{color:#fde68a;font-size:12.5px;font-weight:700;display:inline-flex;align-items:center;gap:6px}
+  .pool-dot{width:8px;height:8px;border-radius:50%;background:#fbbf24;box-shadow:0 0 8px #fbbf24;flex-shrink:0}
   .cd-wrap{display:flex;gap:4px;flex-shrink:0}
   .cd-box{background:rgba(15,23,42,.9);border:1px solid rgba(148,163,184,.2);border-radius:7px;padding:3px 6px;font-size:11px;font-weight:700;color:#e2e8f0}
   .podium{display:grid;grid-template-columns:1fr 1.12fr 1fr;gap:8px;align-items:end;margin-bottom:14px}
@@ -1791,7 +1793,7 @@ function renderLeaderboardAppHtml() {
       </div>
     </div>
     <div class="hdr-r">
-      <button class="cur-btn" id="curBtn" onclick="toggleCur()">🇧🇩 ৳ BDT</button>
+      <button class="cur-btn" id="curBtn" onclick="toggleCur()">৳ BDT</button>
       <button class="ref-btn" onclick="loadBoard()">🔄</button>
     </div>
   </div>
@@ -1809,8 +1811,9 @@ function renderLeaderboardAppHtml() {
     <button class="tab active" id="tabBoard" onclick="switchTab('board')">🏆 Today (Top 10)</button>
     <button class="tab" id="tabRules" onclick="switchTab('rules')">📜 Rules &amp; Split</button>
   </div>
+  <div class="auto-note">✨ প্রতিদিনের ওটিপি রিসিভের পরিমাণের ওপর বোনাস অটোমেটিক নির্ধারণ হয়</div>
   <div class="pool-bar">
-    <div class="pool-txt" id="poolTxt">🏆 TODAY BONUS: <span id="poolVal">...</span></div>
+    <div class="pool-txt" id="poolTxt"><span class="pool-pending"><span class="pool-dot"></span>ওটিপি কাউন্ট হচ্ছে...</span></div>
     <div class="cd-wrap" id="cdBoxes"><span class="cd-box">00h</span><span class="cd-box">00m</span><span class="cd-box">00s</span></div>
   </div>
   <div id="viewBoard">
@@ -1855,7 +1858,7 @@ function fmtMoney(bdt){
 }
 function updateCurBtn(){
   const b = document.getElementById("curBtn");
-  if (b) b.textContent = curCode === "USD" ? "🇺🇸 $ USD" : "🇧🇩 ৳ BDT";
+  if (b) b.textContent = curCode === "USD" ? "$ USD" : "৳ BDT";
 }
 function toggleCur(){
   curCode = curCode === "USD" ? "BDT" : "USD";
@@ -1896,12 +1899,13 @@ async function loadBoard(){
 }
 function renderBoard(data){
     const pool = Number(data.bonus_pool || 0);
-    const pendingMsg = String(data.pending_text || "").trim() || "আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে";
+    const rawPending = String(data.pending_text || "").trim();
+    const pendingMsg = (!rawPending || rawPending === "আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে") ? "ওটিপি কাউন্ট হচ্ছে..." : rawPending;
     const poolEl = document.getElementById("poolTxt");
     if (pool > 0) {
       poolEl.innerHTML = '🏆 TODAY BONUS: <span style="color:#fff">' + fmtMoney(pool) + ' ' + curCode + '</span>';
     } else {
-      poolEl.innerHTML = '<span class="pool-pending">📊 ' + esc(pendingMsg) + '</span>';
+      poolEl.innerHTML = '<span class="pool-pending"><span class="pool-dot"></span>' + esc(pendingMsg) + '</span>';
     }
     weekEndTs = data.cycle ? data.cycle.week_end_ts : 0;
     tickCd();
@@ -3691,11 +3695,15 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const kb = ikb([
           [
             btn(`💰 Bonus Pool (${cfg.bonus_pool > 0 ? "৳" + cfg.bonus_pool.toFixed(0) : "Pending"})`, { callback_data: "adm_lb_pool_menu", style: "success" }),
-            btn("🏆 Top 5 Bonus %", { callback_data: "adm_lb_pcts_menu", style: "primary" }),
+            btn("✏️ Custom Bonus (৳)", { callback_data: "adm_lb_set_pool", style: "primary" }),
           ],
           [
+            btn("🏆 Top 5 % (1–5)", { callback_data: "adm_lb_pcts_menu", style: "primary" }),
             btn(`⚙️ Auto ${autoPct}% (${liveTimeStr})`, { callback_data: "adm_lb_auto_menu", style: "primary" }),
+          ],
+          [
             btn(cfg.enabled ? "🟢 Status: ON" : "🔴 Status: OFF", { callback_data: "adm_lb_toggle", style: cfg.enabled ? "success" : "danger" }),
+            btn("✏️ Pending Text", { callback_data: "adm_lb_set_pending_text", style: "primary" }),
           ],
           [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
@@ -3751,13 +3759,18 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(
           chatId,
           msgId,
-          `🏅 <b>Set Rank #${idx + 1} Bonus %</b>\n\n• <b>Current:</b> <b>${curP}%</b>\n\nনিচের বাটন থেকে সরাসরি বাছাই করুন অথবা যেকোনো সংখ্যা লিখে পাঠান (যেমন <code>${curP}</code>)। বাতিল করতে /cancel।`,
+          `🏅 <b>Set Rank #${idx + 1} Bonus %</b>\n\n• <b>Current:</b> <b>${curP}%</b>\n\nনিচের বাটন থেকে সরাসরি বাছাই করুন অথবা <b>✏️ Custom %</b> চেপে/লিখে পাঠান (যেমন <code>${curP}</code>)। বাতিল করতে /cancel।`,
           ikb([
             presets.slice(0, 3).map((v) => btn(`${v}%`, { callback_data: `adm_lb_set_rank_val|${idx}|${v}`, style: v === curP ? "success" : "primary" })),
             presets.slice(3).map((v) => btn(`${v}%`, { callback_data: `adm_lb_set_rank_val|${idx}|${v}`, style: v === curP ? "success" : "primary" })),
+            [btn("✏️ Custom % (Type Number)", { callback_data: `adm_lb_type_rank_pct|${idx}`, style: "success" })],
             [btn("🔙 Back to Top 5 %", { callback_data: "adm_lb_pcts_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
           ])
         );
+      } else if (data.startsWith("adm_lb_type_rank_pct|")) {
+        const idx = Math.max(0, Math.min(4, parseInt(data.split("|")[1], 10) || 0));
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_edit_rank_pct", rank_idx: idx }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `✏️ Enter custom <b>%</b> for <b>Rank #${idx + 1}</b> (e.g. <code>35</code> or <code>12.5</code>):\n\nSend /cancel to abort.`);
       } else if (data.startsWith("adm_lb_set_rank_val|")) {
         const parts = data.split("|");
         const idx = Math.max(0, Math.min(4, parseInt(parts[1], 10) || 0));
@@ -3926,9 +3939,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           ikb([
             [5, 10, 15].map((v) => btn(v === 10 ? "10% (Default)" : `${v}%`, { callback_data: `adm_lb_quick_auto_pct|${v}`, style: v === curPct ? "success" : "primary" })),
             [20, 25, 30].map((v) => btn(`${v}%`, { callback_data: `adm_lb_quick_auto_pct|${v}`, style: v === curPct ? "success" : "primary" })),
+            [btn("✏️ Custom % (Type Number)", { callback_data: "adm_lb_type_auto_pct", style: "success" })],
             [btn("🔙 Back", { callback_data: "adm_lb_auto_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
           ])
         );
+      } else if (data === "adm_lb_type_auto_pct") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_auto_pct" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `✏️ Enter custom <b>Daily Pool %</b> from OTP payouts (e.g. <code>10</code>, <code>12.5</code> or <code>25</code>):\n\nSend /cancel to abort.`);
       } else if (data.startsWith("adm_lb_quick_auto_pct|")) {
         const val = Math.max(0, Math.min(100, parseFloat(data.split("|")[1]) || 0));
         const lb = await db.getFreshLeaderboard();
@@ -3954,10 +3971,14 @@ async function handleTelegramUpdate(update, env, ctx = null) {
             reply_markup: ikb([
               [btn("🕔 5:00 PM", { callback_data: "adm_lb_quick_live|17:00", style: "success" }), btn("🕕 6:00 PM", { callback_data: "adm_lb_quick_live|18:00", style: "primary" }), btn("🕖 7:00 PM", { callback_data: "adm_lb_quick_live|19:00", style: "primary" })],
               [btn("🕗 8:00 PM", { callback_data: "adm_lb_quick_live|20:00", style: "primary" }), btn("🕘 9:00 PM", { callback_data: "adm_lb_quick_live|21:00", style: "primary" }), btn("🕙 10:00 PM", { callback_data: "adm_lb_quick_live|22:00", style: "primary" })],
+              [btn("✏️ Custom Time (Type)", { callback_data: "adm_lb_type_live_time", style: "success" })],
               [btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
             ]),
           }
         );
+      } else if (data === "adm_lb_type_live_time") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_live_time" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `✏️ Enter custom <b>Daily Live Time (BD Time)</b> (e.g. <code>5 PM</code>, <code>6:30 PM</code>, <code>20:00</code>):\n\nSend /cancel to abort.`);
       } else if (data.startsWith("adm_lb_quick_live|")) {
         const norm = parseLiveTime(data.split("|")[1]) || "17:00";
         const lb = await db.getFreshLeaderboard();
@@ -4049,7 +4070,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         lb.settings.pool_set_day = todayKey;
         lb.settings.auto_live_day = "";
         await db.saveLeaderboard(lb);
-        await tg.safeEditMessage(chatId, msgId, `🗑️ Today's Leaderboard Bonus Pool has been removed!\n\n📊 <i>লিডারবোর্ডে এখন পেন্ডিং মেসেজ ("আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে") দেখাবে।</i>`, ikb([[btn("🏆 Back to Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        await tg.safeEditMessage(chatId, msgId, `🗑️ Today's Leaderboard Bonus Pool has been removed!\n\n📊 <i>লিডারবোর্ডে এখন পেন্ডিং মেসেজ ("${escapeHtml(getLeaderboardConfig(lb).pending_text)}") দেখাবে।</i>`, ikb([[btn("🏆 Back to Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_lb_set_pcts") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_pcts" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `📊 Enter <b>5 percentages</b> separated by space for Top 1 to Top 5:\n\nDefault: <code>40 30 20 6 4</code>\n<i>(Top 1=40%, Top 2=30%, Top 3=20%, Top 4=6%, Top 5=4%)</i>\n\nSend /cancel to abort.`);
