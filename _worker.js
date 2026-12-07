@@ -1187,6 +1187,17 @@ function walletViewKb(walletConfig, user = null) {
   if (walletConfig?.withdraw_tutorial_url) rows.push([btn("📺 Withdraw Tutorial", { url: walletConfig.withdraw_tutorial_url })]);
   return ikb(rows);
 }
+function numbersMenuKb(walletConfig = {}) {
+  const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
+  const snOn = walletConfig.stock_notify_enabled !== false;
+  return ikb([
+    [btn("Add Numbers", { callback_data: "adm_add", style: "success" }), btn("Remove Numbers", { callback_data: "adm_remove", style: "danger" })],
+    [btn("🌐 Services (Add/Remove)", { callback_data: "adm_platforms_menu", style: "primary" }), btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" })],
+    [btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" }), btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" })],
+    [btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" }), btn("Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })],
+    [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+  ]);
+}
 function adminPanelKb(uid, env, walletConfig) {
   const isSup = isSuperAdmin(uid, env), rows = [], m = [];
   if (isSup) rows.push([btn("👑 Manage Admins (Super Admin)", { callback_data: "adm_manage_admins_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.shield })]);
@@ -1202,7 +1213,7 @@ function adminPanelKb(uid, env, walletConfig) {
     m.push(btn("💰 Wallet & Withdraw", { callback_data: "adm_menu_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.wallet }));
     m.push(btn("🎁 Reward Management", { callback_data: "adm_reward_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.dollar }));
   }
-  if (isSup || hasPermission(uid, "platforms", env, walletConfig)) m.push(btn("🌐 Platforms & Services", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.folder }));
+  if (isSup || hasPermission(uid, "platforms", env, walletConfig)) m.push(btn("🌐 Services (Add/Remove)", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.folder }));
   if (isSup || hasPermission(uid, "stats", env, walletConfig) || isAdminUser(uid, env, walletConfig)) m.push(btn("👥 User Management", { callback_data: "adm_menu_users", icon_custom_emoji_id: CUSTOM_EMOJIS.users }));
   if (isSup || hasPermission(uid, "broadcast", env, walletConfig)) {
     m.push(btn("📣 Announcement", { callback_data: "adm_announcement", icon_custom_emoji_id: CUSTOM_EMOJIS.broadcast }));
@@ -3591,10 +3602,14 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, `🗑️ Removed Method video link for <b>${escapeHtml(svc)}</b>.`, ikb([[btn("🔙 Back to Method Videos", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       }
       else if (data === "adm_platforms_menu") {
-        const rows = Object.keys(platforms).map((p) => [btn(`🗑️ ${p}`, { callback_data: `adm_del_plat_confirm|${p}`, style: "danger" })]);
+        const svcKeys = Object.keys(platforms);
+        const rows = [];
+        for (let i = 0; i < svcKeys.length; i += 2) {
+          rows.push(svcKeys.slice(i, i + 2).map((p) => btn(`🗑️ ${p}`, { callback_data: `adm_del_plat_confirm|${p}`, style: "danger" })));
+        }
         rows.push([btn("➕ Add New Service", { callback_data: "adm_add_platform", style: "success" })]);
-        rows.push([btn("🔙 Back", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-        await tg.safeEditMessage(chatId, msgId, `🌐 <b>Manage Services (${Object.keys(platforms).length})</b>\nTap a service to delete it, or add a new one:`, ikb(rows));
+        rows.push([btn("📱 Numbers Menu", { callback_data: "adm_menu_numbers" }), btn("🔙 Back", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        await tg.safeEditMessage(chatId, msgId, `🌐 <b>Add / Remove Services (${svcKeys.length})</b>\n\n• নতুন সার্ভিস যোগ করতে <b>➕ Add New Service</b> চাপুন\n• কোনো সার্ভিস রিমুভ করতে তার নামের ওপর ট্যাপ করুন:`, ikb(rows));
       } else if (data === "adm_add_platform") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_add_platform" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, "🌐 Send the new <b>Service Name</b> (e.g. <code>Discord</code>, <code>Snapchat</code>, <code>PayPal</code>):\nSend /cancel to abort.");
@@ -3608,8 +3623,9 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data.startsWith("adm_del_plat|")) {
         const svc = data.split("|")[1];
         delete platforms[svc];
+        globalThis._trafficApiCache = null;
         await Promise.all([db.savePlatforms(platforms), db.removeNumbersByService(svc)]);
-        await tg.safeEditMessage(chatId, msgId, `✅ Deleted service <b>${escapeHtml(svc)}</b> and its numbers.`, adminPanelKb(uid, env, walletConfig));
+        await tg.safeEditMessage(chatId, msgId, `✅ Removed service <b>${escapeHtml(svc)}</b> and its numbers.`, ikb([[btn("🌐 Manage Services", { callback_data: "adm_platforms_menu", style: "primary" }), btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_providers_menu") {
         const provs = await db.getProviders();
         const rows = provs.map((p) => [btn(`❌ ${p}`, { callback_data: `adm_del_prov|${p}`, style: "danger" })]);
@@ -3918,13 +3934,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data === "adm_menu_numbers") {
         const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
         const snOn = walletConfig.stock_notify_enabled !== false;
-        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)\n🔔 <b>Auto Stock Notify All Users:</b> ${snOn ? "ON ✅" : "OFF ❌"}`, ikb([[btn("Add Numbers", { callback_data: "adm_add", style: "success" }), btn("Remove Numbers", { callback_data: "adm_remove", style: "danger" })], [btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })], [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })], [btn("Clear All Numbers", { callback_data: "adm_allremove", style: "danger" }), btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)\n🔔 <b>Auto Stock Notify All Users:</b> ${snOn ? "ON ✅" : "OFF ❌"}`, numbersMenuKb(walletConfig));
       } else if (data === "adm_toggle_stock_notify") {
         walletConfig.stock_notify_enabled = !(walletConfig.stock_notify_enabled !== false);
         await db.saveWalletConfig(walletConfig);
         const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
         const snOn = walletConfig.stock_notify_enabled !== false;
-        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n🔔 Auto Stock Notification turned <b>${snOn ? "ON ✅" : "OFF ❌"}</b>!\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)`, ikb([[btn("Add Numbers", { callback_data: "adm_add", style: "success" }), btn("Remove Numbers", { callback_data: "adm_remove", style: "danger" })], [btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })], [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })], [btn("Clear All Numbers", { callback_data: "adm_allremove", style: "danger" }), btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n🔔 Auto Stock Notification turned <b>${snOn ? "ON ✅" : "OFF ❌"}</b>!\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)`, numbersMenuKb(walletConfig));
       } else if (data === "adm_set_hold_time") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_hold_time" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `⏳ Enter new <b>Number Hold Time</b> in minutes (current: <b>${Math.round(getHoldSeconds(walletConfig) / 60)}M</b>, e.g. <code>30</code> or <code>60</code>):\n\nSend /cancel to abort.`);
@@ -4627,6 +4643,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       ]));
       else if (data === "adm_add") {
         const rows = Object.keys(platforms).map((p) => [btn(p, { callback_data: `adm_add_svc|${p}` })]);
+        rows.push([btn("➕ Add / Remove Service", { callback_data: "adm_platforms_menu", style: "success" })]);
         rows.push([btn("Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(chatId, msgId, "➕ <b>Select Service:</b>", ikb(rows));
       } else if (data.startsWith("adm_add_svc|")) {
@@ -5449,8 +5466,9 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     if (!walletConfig.service_rates) walletConfig.service_rates = {};
     if (!walletConfig.service_rates[svc]) walletConfig.service_rates[svc] = { global: 0.5, country: {} };
     await Promise.all([db.savePlatforms(platforms), db.saveWalletConfig(walletConfig)]);
+    globalThis._trafficApiCache = null;
     u.pending_action = null; await db.saveUser(uid, u);
-    await tg.sendMessage(chatId, `✅ Service <b>${escapeHtml(svc)}</b> added!`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
+    await tg.sendMessage(chatId, `✅ Service <b>${escapeHtml(svc)}</b> added!`, { reply_markup: ikb([[btn("🌐 Manage Services", { callback_data: "adm_platforms_menu", style: "primary" }), btn("➕ Add Numbers", { callback_data: `adm_add_svc|${svc}`, style: "success" })], [btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]) });
   } else if (pa.action === "adm_add_provider" && isAdminUser(uid, env, walletConfig)) {
     const prov = text.trim();
     const provs = await db.getProviders();
