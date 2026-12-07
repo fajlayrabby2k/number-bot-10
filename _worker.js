@@ -286,7 +286,7 @@ const DEFAULT_WALLET_CONFIG = {
   oxapay: { api_key: "", currency: "POL", network: "POLYGON", callback_url: "" },
   manual_withdraw: { enabled: true, min_amount: 10.0, instructions: "Send Bkash number to receive manual payment." },
   auto_withdraw_limit_per_day: 3, withdraw_tutorial_url: "",
-  hidden_numbers: {}, live_traffic_minutes: 60, live_traffic_mode: 1, live_traffic_show_time: true,
+  hidden_numbers: {}, stock_notify_enabled: true, live_traffic_minutes: 60, live_traffic_window: 10, live_traffic_fast: 6, live_traffic_med: 3, live_traffic_mode: 1, live_traffic_show_time: true,
   external_traffic_api: { enabled: true, url: "", last_sync: 0, last_count: 0 },
   withdraw_methods: {
     Bkash: { min_withdraw: 10.0, emoji_id: "6237975191784266396" },
@@ -785,6 +785,8 @@ class BotDB {
     if (Array.isArray(cfg?.custom_countries)) {
       for (const c of cfg.custom_countries) if (c?.code && c?.name) COUNTRY_MAP[String(c.code)] = c.name;
     }
+    globalThis._lbBoardCache = null;
+    globalThis._trafficApiCache = null;
     return this.setKV("wallet_config", cfg);
   }
   getPlatforms() { return this.getKV("platforms", DEFAULT_PLATFORMS); }
@@ -805,7 +807,10 @@ class BotDB {
     this._cache.delete("leaderboard");
     return this.getLeaderboard();
   }
-  saveLeaderboard(lb) { return this.setKV("leaderboard", lb); }
+  saveLeaderboard(lb) {
+    globalThis._lbBoardCache = null;
+    return this.setKV("leaderboard", lb);
+  }
   async getBulkRequests() { const arr = await this.getKV("bulk_requests", []); return Array.isArray(arr) ? arr : []; }
   saveBulkRequests(list) { return this.setKV("bulk_requests", Array.isArray(list) ? list : []); }
 
@@ -836,6 +841,42 @@ class BotDB {
     this._userCache.set(k, u);
     if (uCache) uCache.set(k, { ts: Date.now(), u });
     return u;
+  }
+  async getUsersBatch(uids = []) {
+    const out = new Map();
+    const uCache = globalThis._userMemCache || (globalThis._userMemCache = new Map());
+    const nowMs = Date.now();
+    const missing = [];
+    for (const rawId of uids) {
+      const k = String(rawId || "").trim();
+      if (!k || out.has(k)) continue;
+      if (this._userCache.has(k)) {
+        out.set(k, this._userCache.get(k));
+        continue;
+      }
+      const uc = uCache.get(k);
+      if (uc && (nowMs - uc.ts < 12000)) {
+        this._userCache.set(k, uc.u);
+        out.set(k, uc.u);
+        continue;
+      }
+      out.set(k, null);
+      missing.push(k);
+    }
+    for (let i = 0; i < missing.length; i += 80) {
+      const chunk = missing.slice(i, i + 80);
+      const ph = chunk.map(() => "?").join(",");
+      const res = await this.d1.prepare(`SELECT * FROM users WHERE uid IN (${ph})`).bind(...chunk).all();
+      for (const row of (res?.results || [])) {
+        const u = this._rowToUser(row);
+        if (!u) continue;
+        const uk = String(u.uid);
+        this._userCache.set(uk, u);
+        uCache.set(uk, { ts: nowMs, u });
+        out.set(uk, u);
+      }
+    }
+    return out;
   }
   async saveUser(uid, u) {
     const k = String(uid);
@@ -1164,6 +1205,7 @@ function adminPanelKb(uid, env, walletConfig) {
   if (isSup || hasPermission(uid, "platforms", env, walletConfig)) m.push(btn("🌐 Platforms & Services", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.folder }));
   if (isSup || hasPermission(uid, "stats", env, walletConfig) || isAdminUser(uid, env, walletConfig)) m.push(btn("👥 User Management", { callback_data: "adm_menu_users", icon_custom_emoji_id: CUSTOM_EMOJIS.users }));
   if (isSup || hasPermission(uid, "broadcast", env, walletConfig)) {
+    m.push(btn("📣 Announcement", { callback_data: "adm_announcement", icon_custom_emoji_id: CUSTOM_EMOJIS.broadcast }));
     m.push(btn("📢 Broadcast & Channels", { callback_data: "adm_menu_broadcast", icon_custom_emoji_id: CUSTOM_EMOJIS.broadcast }));
     m.push(btn("🔒 Force Join Channels", { callback_data: "adm_channels_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.channel_settings }));
   }
@@ -1407,11 +1449,12 @@ function getCycleInfo(ts = null, st = {}) {
     label: "Today • Auto Payout 12:00 AM BD",
   };
 }
-async function checkAndAutoPayoutLeaderboard(db, tg = null) {
+async function checkAndAutoPayoutLeaderboard(db, tg = null, outCtx = null) {
   const now = nowTs();
   const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
   const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
   const [lb, walletConfig] = await Promise.all([db.getFreshLeaderboard(), db.getWalletConfig()]);
+  if (outCtx) { outCtx.lb = lb; outCtx.walletConfig = walletConfig; }
   if (lb.settings?.enabled === false) return false;
   if (lb.last_payout_day === yesterdayKey) {
     await ensureTodayAutoLivePool(db, lb, walletConfig, now);
@@ -1436,12 +1479,13 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null) {
   const top5 = Object.entries(yStats).filter(([, c]) => Number(c) > 0).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 5);
   const winners = [];
   if (pool > 0 && top5.length > 0) {
+    const winMap = await db.getUsersBatch(top5.map(([wUid]) => wUid));
     for (let i = 0; i < top5.length; i++) {
       const [winUid, winOtps] = top5[i];
       const pct = Number(cfg.rank_percents[i] || 0);
       const reward = Number(((pool * pct) / 100).toFixed(4));
       if (reward <= 0) continue;
-      const wu = await db.getUser(winUid);
+      const wu = winMap.get(String(winUid));
       if (!wu) continue;
       wu.balance = Number((Number(wu.balance || 0) + reward).toFixed(4));
       await db.saveUser(winUid, wu);
@@ -1571,13 +1615,12 @@ async function syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, dayKeys = [])
     const rows = res?.results || [];
     if (!rows.length || (rows.length <= recordedSvcCount && recordedPayout > 0)) continue;
     const uIds = [...new Set(rows.map((r) => String(r.user_id || "")).filter((id) => id && id !== "No User"))];
-    const uPairs = await Promise.all(uIds.map(async (id) => [id, await db.getUser(id).catch(() => null)]));
-    const uMap = Object.fromEntries(uPairs);
+    const uMap = await db.getUsersBatch(uIds);
     let totalPayout = 0;
     const newSvcMap = {};
     for (const r of rows) {
       const svc = normalizeServiceName(r.service || "Unknown");
-      const uData = uMap[String(r.user_id || "")] || null;
+      const uData = uMap.get(String(r.user_id || "")) || null;
       const rate = getRewardRate(walletConfig, svc, r.country || "", uData);
       totalPayout += rate;
       const prev = newSvcMap[svc] || { otps: 0, payout: 0 };
@@ -1593,14 +1636,38 @@ async function syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, dayKeys = [])
   return lb;
 }
 async function getLeaderboardAppData(db, uid, tg = null) {
-  await checkAndAutoPayoutLeaderboard(db, tg).catch(() => {});
-  const [lb, walletConfig] = await Promise.all([db.getFreshLeaderboard(), db.getWalletConfig()]);
-  await ensureTodayAutoLivePool(db, lb, walletConfig, nowTs()).catch(() => {});
+  const now = nowTs(), nowMs = Date.now();
+  const curTodayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+  const cached = globalThis._lbBoardCache;
+  if (cached && (nowMs - cached.ts < 8000) && cached.dayKey === curTodayKey) {
+    const meUser = uid ? await db.getUser(uid) : null;
+    const cur = getUserCurrency(meUser, cached.walletConfig);
+    const uStr = uid ? String(uid) : "";
+    return {
+      ...cached.board,
+      currency: cur,
+      me: uid ? {
+        uid: uStr,
+        name: meUser?.name || "User",
+        balance: Number(meUser?.balance || 0),
+        currency: cur,
+        otps: cached.aggStats[uStr] || 0,
+        rank: cached.rankMap.get(uStr) ?? null,
+        tier: calculateUserLevel(cached.lb, uid, cached.board.cycle.cycle_key),
+      } : null,
+    };
+  }
+  const payoutCtx = {};
+  await checkAndAutoPayoutLeaderboard(db, tg, payoutCtx).catch(() => {});
+  let lb = payoutCtx.lb, walletConfig = payoutCtx.walletConfig;
+  if (!lb || !walletConfig) {
+    [lb, walletConfig] = await Promise.all([db.getFreshLeaderboard(), db.getWalletConfig()]);
+    await ensureTodayAutoLivePool(db, lb, walletConfig, now).catch(() => {});
+  }
   const cfg = getLeaderboardConfig(lb);
   const usdRate = getUsdRate(walletConfig);
-  const now = nowTs();
   const ci = getCycleInfo(now, lb.settings || {});
-  const todayKey = (ci.day_keys && ci.day_keys[0]) || new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+  const todayKey = (ci.day_keys && ci.day_keys[0]) || curTodayKey;
   const aggStats = {};
   for (const dk of ci.day_keys || []) {
     const ds = lb.daily_stats?.[dk] || {};
@@ -1610,10 +1677,14 @@ async function getLeaderboardAppData(db, uid, tg = null) {
   const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
   const todayAutoPool = Number(((todayPayout * cfg.auto_pool_percent) / 100).toFixed(2));
   const sorted = Object.entries(aggStats).filter(([, c]) => c > 0).sort((a, b) => b[1] - a[1]);
+  const rankMap = new Map();
+  sorted.forEach(([uId], idx) => rankMap.set(String(uId), idx + 1));
   const topSlice = sorted.slice(0, cfg.top_display_count);
-  const topUsers = await Promise.all(topSlice.map(([uId]) => db.getUser(uId)));
+  const fetchUids = topSlice.map(([uId]) => uId);
+  if (uid) fetchUids.push(uid);
+  const userMap = await db.getUsersBatch(fetchUids);
   const top10 = topSlice.map(([uId, cnt], i) => {
-    const u = topUsers[i];
+    const u = userMap.get(String(uId));
     const pct = i < 5 ? Number(cfg.rank_percents[i] || 0) : 0;
     const bonus = Number(((cfg.bonus_pool * pct) / 100).toFixed(2));
     return {
@@ -1627,13 +1698,9 @@ async function getLeaderboardAppData(db, uid, tg = null) {
       tier: calculateUserLevel(lb, uId, ci.cycle_key),
     };
   });
-  const meUser = uid ? await db.getUser(uid) : null;
-  const myRankIdx = uid ? sorted.findIndex(([uId]) => String(uId) === String(uid)) : -1;
-  const cur = getUserCurrency(meUser, walletConfig);
-  return {
+  const board = {
     ok: true,
     enabled: cfg.enabled,
-    currency: cur,
     usd_rate: usdRate,
     bonus_pool: cfg.bonus_pool,
     auto_pool_enabled: cfg.auto_pool_enabled,
@@ -1647,13 +1714,21 @@ async function getLeaderboardAppData(db, uid, tg = null) {
     cycle: ci,
     requirements: cfg.requirements,
     top10,
+  };
+  globalThis._lbBoardCache = { ts: Date.now(), dayKey: todayKey, lb, walletConfig, aggStats, rankMap, board };
+  const meUser = uid ? (userMap.get(String(uid)) || null) : null;
+  const uStr = uid ? String(uid) : "";
+  const cur = getUserCurrency(meUser, walletConfig);
+  return {
+    ...board,
+    currency: cur,
     me: uid ? {
-      uid: String(uid),
+      uid: uStr,
       name: meUser?.name || "User",
       balance: Number(meUser?.balance || 0),
       currency: cur,
-      otps: aggStats[String(uid)] || 0,
-      rank: myRankIdx >= 0 ? myRankIdx + 1 : null,
+      otps: aggStats[uStr] || 0,
+      rank: rankMap.get(uStr) ?? null,
       tier: calculateUserLevel(lb, uid, ci.cycle_key),
     } : null,
   };
@@ -2072,14 +2147,22 @@ function trafficViewKb(appOrigin = "", plain = false, uid = "") {
   ]);
 }
 
+function getTrafficSpeedConfig(walletConfig = {}) {
+  const windowMins = Math.max(1, Math.min(120, Math.round(Number(walletConfig?.live_traffic_window ?? 10))));
+  const fastMin = Math.max(2, Math.round(Number(walletConfig?.live_traffic_fast ?? 6)));
+  const medMin = Math.max(1, Math.min(fastMin - 1, Math.round(Number(walletConfig?.live_traffic_med ?? 3))));
+  return { windowMins, fastMin, medMin };
+}
 async function getTrafficAppData(db, walletConfig, platforms) {
   const now = nowTs();
   const bdDate = new Date((now + 6 * 3600) * 1000);
   const todayStartBdMs = Date.UTC(bdDate.getUTCFullYear(), bdDate.getUTCMonth(), bdDate.getUTCDate());
   const todayStartUtc = Math.floor(todayStartBdMs / 1000) - 6 * 3600;
   const historyStartUtc = todayStartUtc - 86400; // Today + Yesterday
-  const liveCutoff = now - 600; // Last 10 minutes = working right now
-  const liveSpanStart = now - 900; // 15-min window for 12-point live waveform
+  const { windowMins, fastMin, medMin } = getTrafficSpeedConfig(walletConfig);
+  const winSec = windowMins * 60;
+  const liveCutoff = now - winSec;
+  const liveSpanStart = now - winSec;
   const todaySpan = Math.max(3600, now - todayStartUtc);
   const histSpan = Math.max(3600, now - historyStartUtc);
 
@@ -2132,6 +2215,7 @@ async function getTrafficAppData(db, walletConfig, platforms) {
       let row = groups.get(gKey);
       if (!row) {
         const iso = (DIAL_TO_ISO[String(dial)] || "").toLowerCase();
+        const totalStk = Object.entries(sMap).filter(([k]) => (splitCountryProvider(k)[0] || k) === baseCountry).reduce((a, [, v]) => a + Number(v || 0), 0);
         row = {
           country: stockKey,
           dial: baseCountry,
@@ -2139,6 +2223,7 @@ async function getTrafficAppData(db, walletConfig, platforms) {
           flag: getCountryFlagUnicode(baseCountry),
           name: getCountryDisplayName(baseCountry),
           service: svc,
+          stock_count: totalStk,
           count: 0,
           live_count: 0,
           first_ts: ts,
@@ -2156,7 +2241,7 @@ async function getTrafficAppData(db, walletConfig, platforms) {
         if (!row.live_first_ts || ts < row.live_first_ts) row.live_first_ts = ts;
       }
       if (ts >= liveSpanStart) {
-        const lb = Math.min(11, Math.max(0, Math.floor(((ts - liveSpanStart) / 900) * 12)));
+        const lb = Math.min(11, Math.max(0, Math.floor(((ts - liveSpanStart) / winSec) * 12)));
         row.live_buckets[lb]++;
       }
       const tb = Math.min(11, Math.max(0, Math.floor(((ts - todayStartUtc) / todaySpan) * 12)));
@@ -2190,19 +2275,58 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     }
   }
 
+  for (const [svc, cMap] of Object.entries(normSummary)) {
+    const byBase = new Map();
+    for (const [cRaw, cnt] of Object.entries(cMap)) {
+      if (Number(cnt || 0) <= 0) continue;
+      const baseC = splitCountryProvider(cRaw)[0] || cRaw;
+      const cur = byBase.get(baseC) || { stockKey: cRaw, total: 0 };
+      cur.total += Number(cnt || 0);
+      byBase.set(baseC, cur);
+    }
+    for (const [baseC, info] of byBase.entries()) {
+      const gKey = `${baseC}|${svc}`;
+      if (!groups.has(gKey)) {
+        const iso = (DIAL_TO_ISO[String(baseC)] || "").toLowerCase();
+        groups.set(gKey, {
+          country: info.stockKey,
+          dial: baseC,
+          iso,
+          flag: getCountryFlagUnicode(baseC),
+          name: getCountryDisplayName(baseC),
+          service: svc,
+          stock_count: info.total,
+          count: 0,
+          live_count: 0,
+          first_ts: 0,
+          live_first_ts: 0,
+          latest_ts: 0,
+          has_stock: true,
+          live_buckets: new Array(12).fill(0),
+          today_buckets: new Array(12).fill(0),
+        });
+      }
+    }
+  }
+
   const allRows = [...groups.values()];
   const maxCount = Math.max(1, ...allRows.map((r) => r.count));
-  const formatted = allRows.map((r) => ({
-    ...r,
-    is_live: r.latest_ts >= liveCutoff,
-    speed: r.live_count >= 6 ? "fast" : (r.live_count >= 3 ? "med" : "slow"),
-    start_time: formatBdClock(r.first_ts),
-    live_start_time: formatBdClock(r.live_first_ts || r.first_ts),
-    latest_time: formatBdClock(r.latest_ts),
-    bar_pct: Math.max(16, Math.min(100, Math.round((r.count / maxCount) * 100))),
-  }));
-  const liveList = formatted.filter((r) => r.is_live).sort((a, b) => b.live_count - a.live_count || b.latest_ts - a.latest_ts);
-  const todayList = formatted.sort((a, b) => (b.is_live ? 1 : 0) - (a.is_live ? 1 : 0) || b.count - a.count || b.latest_ts - a.latest_ts);
+  const formatted = allRows.map((r) => {
+    const isLive = r.latest_ts >= liveCutoff;
+    const spd = r.live_count >= fastMin ? "fast" : (r.live_count >= medMin ? "med" : "slow");
+    return {
+      ...r,
+      is_live: isLive,
+      is_new: r.first_ts > 0 && r.first_ts >= (now - 1800),
+      speed: spd,
+      start_time: formatBdClock(r.first_ts),
+      live_start_time: formatBdClock(r.live_first_ts || r.first_ts),
+      latest_time: formatBdClock(r.latest_ts),
+      bar_pct: Math.max(16, Math.min(100, Math.round((r.count / maxCount) * 100))),
+    };
+  });
+  const liveList = formatted.filter((r) => r.is_live).sort((a, b) => b.live_count - a.live_count || b.count - a.count || b.latest_ts - a.latest_ts);
+  const todayList = formatted.sort((a, b) => (b.is_live ? 1 : 0) - (a.is_live ? 1 : 0) || b.count - a.count || (b.stock_count || 0) - (a.stock_count || 0));
   const pastList = [...pastGroups.values()]
     .map((r) => ({
       ...r,
@@ -2238,6 +2362,9 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   return {
     ok: true,
     now,
+    live_window_mins: windowMins,
+    fast_min: fastMin,
+    med_min: medMin,
     live_countries: liveCountries,
     today_countries: todayCountries,
     past_countries: pastCountries,
@@ -2278,16 +2405,19 @@ function renderTrafficAppHtml() {
   .tk-lbl{display:flex;align-items:center;gap:6px;font-size:10.5px;font-weight:700;letter-spacing:.7px;color:#93c5fd;margin-bottom:4px}
   .tk-dot{width:7px;height:7px;border-radius:50%;background:#22c55e;box-shadow:0 0 8px #22c55e;animation:pulse 1.5s infinite}
   @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.8)}}
-  .tk-txt{text-align:center;font-size:13.5px;font-weight:600;color:#dbeafe;padding:2px 0}
+  .tk-txt{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;font-weight:600;color:#dbeafe;padding:2px 0}
+  .tk-pill{display:inline-flex;align-items:center;gap:5px;background:linear-gradient(135deg,#22c55e,#16a34a);color:#fff;font-size:12px;font-weight:800;padding:4px 10px;border-radius:99px;box-shadow:0 0 14px rgba(34,197,94,.45);flex-shrink:0}
+  .tk-amber{display:inline-flex;align-items:center;gap:5px;color:#fbbf24;font-size:11.5px;font-weight:700;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .vol-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
   .vol-btn{background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.18);color:#e2e8f0;font-size:11.5px;font-weight:700;padding:6px 12px;border-radius:99px;cursor:pointer;display:flex;align-items:center;gap:4px}
   .vol-btn:active{transform:scale(.95)}
   .eq{display:flex;align-items:center;gap:4px;height:20px}
-  .eq i{display:block;width:3.5px;border-radius:4px;background:rgba(147,197,253,.45);transition:height .25s,background .25s}
-  .eq i.on{background:#60a5fa}
+  .eq i{display:block;width:3.5px;border-radius:4px;background:rgba(147,197,253,.28);transition:height .25s,background .25s}
+  .eq i.on{background:linear-gradient(180deg,#4ade80,#38bdf8)}
   .stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
-  .st-card{border-radius:16px;padding:12px;display:flex;align-items:center;gap:10px;position:relative;box-shadow:0 2px 10px rgba(15,23,42,.05)}
+  .st-card{border-radius:16px;padding:12px;display:flex;align-items:center;gap:10px;position:relative;overflow:hidden;box-shadow:0 2px 10px rgba(15,23,42,.05)}
   .st-green{background:linear-gradient(135deg,#ecfdf5,#dcfce7);border:1px solid #bbf7d0}
+  .st-green::after{content:"🌐";position:absolute;right:6px;bottom:-4px;font-size:32px;opacity:.14;pointer-events:none}
   .st-purple{background:linear-gradient(135deg,#faf5ff,#f3e8ff);border:1px solid #e9d5ff}
   .st-ico{width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:19px;color:#fff;flex-shrink:0}
   .st-green .st-ico{background:linear-gradient(135deg,#10b981,#059669)}
@@ -2319,14 +2449,17 @@ function renderTrafficAppHtml() {
   .row-r{text-align:right;flex-shrink:0}
   .start-t{font-size:11.5px;font-weight:700;color:#16a34a;margin-bottom:4px;white-space:nowrap}
   .try-btn{background:#fff;border:1.5px solid #3b82f6;color:#2563eb;font-size:12px;font-weight:700;padding:4px 12px;border-radius:99px;cursor:pointer;white-space:nowrap}
+  .run-pill{background:#f0fdf4;border:1.5px solid #86efac;color:#15803d;font-size:11.5px;font-weight:700;padding:4px 10px;border-radius:99px;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:5px}
+  .run-dot{width:6px;height:6px;border-radius:50%;background:#16a34a;display:inline-block}
   .try-btn:active{background:#eff6ff;transform:scale(.96)}
   .try-btn:disabled{opacity:.55}
   .live-stack{display:flex;flex-direction:column;gap:10px}
-  .live-card{background:#fff;border-radius:18px;border:1px solid #dbeafe;padding:12px 13px;box-shadow:0 4px 16px rgba(37,99,235,.08)}
+  .live-card{background:#fff;border-radius:18px;border:1.5px solid #bbf7d0;padding:12px 13px;box-shadow:0 4px 16px rgba(34,197,94,.11)}
   .lc-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
   .lc-l{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
   .lc-country{font-size:15px;font-weight:800;color:#0f172a}
   .lc-svc{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:700;color:#334155}
+  .new-tag{background:#ef4444;color:#fff;font-size:9px;font-weight:800;padding:2px 6px;border-radius:6px;letter-spacing:.3px}
   .spd-pill{display:flex;align-items:center;gap:6px;padding:4px 10px;border-radius:12px;border:1px solid #fde68a;background:#fffbeb;flex-shrink:0}
   .spd-pill.med{border-color:#bfdbfe;background:#eff6ff}
   .spd-pill.fast{border-color:#bbf7d0;background:#f0fdf4}
@@ -2339,9 +2472,9 @@ function renderTrafficAppHtml() {
   .lc-bot{display:flex;align-items:center;justify-content:space-between;gap:10px}
   .lc-stat{flex:1;min-width:0}
   .lc-recv{display:flex;align-items:center;gap:5px;font-size:11.5px;font-weight:700;color:#15803d;margin-bottom:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .prog-stripe{height:5px;border-radius:99px;background:repeating-linear-gradient(125deg,#dbeafe 0 8px,#eff6ff 8px 16px);overflow:hidden}
-  .prog-stripe i{display:block;height:100%;width:68%;border-radius:99px;background:linear-gradient(90deg,#60a5fa,#3b82f6)}
-  .get-num-btn{background:linear-gradient(135deg,#8b5cf6,#6d28d9);border:0;color:#fff;font-size:12.5px;font-weight:800;padding:8px 14px;border-radius:99px;cursor:pointer;white-space:nowrap;box-shadow:0 4px 12px rgba(109,40,217,.3)}
+  .prog-stripe{height:5px;border-radius:99px;background:repeating-linear-gradient(125deg,#dcfce7 0 8px,#f0fdf4 8px 16px);overflow:hidden}
+  .prog-stripe i{display:block;height:100%;width:68%;border-radius:99px;background:linear-gradient(90deg,#4ade80,#16a34a)}
+  .get-num-btn{background:linear-gradient(135deg,#22c55e,#16a34a);border:0;color:#fff;font-size:12.5px;font-weight:800;padding:8px 14px;border-radius:99px;cursor:pointer;white-space:nowrap;box-shadow:0 4px 12px rgba(22,163,74,.3)}
   .get-num-btn:active{transform:scale(.96)}
   .get-num-btn:disabled{opacity:.6}
   .mini-wave{width:76px;height:26px;flex-shrink:0}
@@ -2441,7 +2574,13 @@ const svcMeta = {
   Instagram: { bg: "#e11d48", ch: "I" },
   Google: { bg: "#ea4335", ch: "G" },
   IMO: { bg: "#2563eb", ch: "i" },
-  rednote: { bg: "#ef4444", ch: "R" }
+  rednote: { bg: "#ef4444", ch: "R" },
+  Uber: { bg: "#111827", ch: "U" },
+  Alligator: { bg: "#ec4899", ch: "A" },
+  Twitter: { bg: "#0f172a", ch: "𝕏" },
+  Discord: { bg: "#5865f2", ch: "D" },
+  Snapchat: { bg: "#eab308", ch: "S" },
+  Amazon: { bg: "#f97316", ch: "a" }
 };
 function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/'/g,"&#39;").replace(/"/g,"&quot;");}
 function svcBadge(s){
@@ -2478,12 +2617,20 @@ function toggleMute(){
   renderEq();
   if (!muted) playBeep(true);
 }
+let audioCtx = null;
+function getAudioCtx(){
+  if (!audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) audioCtx = new AC();
+  }
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  return audioCtx;
+}
 function playBeep(forceTest){
   if (muted || volLevel <= 0) return;
   try{
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return;
-    const ctx = new AC();
+    const ctx = getAudioCtx();
+    if (!ctx) return;
     const osc = ctx.createOscillator(), g = ctx.createGain();
     osc.type = "sine";
     osc.frequency.value = forceTest ? 740 : 880;
@@ -2492,13 +2639,14 @@ function playBeep(forceTest){
     osc.start(); osc.stop(ctx.currentTime + 0.12);
   }catch(e){}
 }
+document.addEventListener("touchstart", () => { try { getAudioCtx(); } catch(e){} }, { once: true, passive: true });
 function setPlat(p){
   activePlat = p;
   if (cachedData) renderView(cachedData);
 }
 function sparkSvg(pts, w, h, endDot, strokeCol){
   const col = strokeCol || "#2563eb";
-  const fillCol = strokeCol ? "rgba(148,163,184,0.12)" : "rgba(59,130,246,0.10)";
+  const fillCol = col === "#22c55e" ? "rgba(34,197,94,0.14)" : (strokeCol ? "rgba(148,163,184,0.12)" : "rgba(59,130,246,0.10)");
   const arr = Array.isArray(pts) && pts.length >= 2 ? pts : [0,0,0,0,0,0];
   const maxV = Math.max(1, ...arr), pad = 4, uw = w - (endDot ? 10 : 4), uh = h - pad * 2;
   const coords = arr.map((v, i) => {
@@ -2522,34 +2670,42 @@ function sparkSvg(pts, w, h, endDot, strokeCol){
     + dot + '</svg>';
 }
 function speedGauge(spd){
-  const cfg = spd === "fast" ? { cls: "fast", txt: "⚡ Fast", rot: 45, stroke: "#16a34a" }
-    : (spd === "med" ? { cls: "med", txt: "⚡ Medium", rot: 0, stroke: "#2563eb" }
-    : { cls: "", txt: "⚡ Slow", rot: -45, stroke: "#d97706" });
+  const cfg = spd === "fast" ? { cls: "fast", txt: "⚡ Fast", rot: 45, stroke: "#16a34a", arc: "M3 15 A10 10 0 0 1 23 15" }
+    : (spd === "med" ? { cls: "med", txt: "⚡ Medium", rot: 0, stroke: "#2563eb", arc: "M3 15 A10 10 0 0 1 13 5" }
+    : { cls: "", txt: "⚡ Slow", rot: -45, stroke: "#d97706", arc: "M3 15 A10 10 0 0 1 7 7" });
   return '<div class="spd-pill '+cfg.cls+'">'
-    + '<svg width="26" height="18" viewBox="0 0 26 18"><path d="M3 15 A10 10 0 0 1 23 15" fill="none" stroke="#e2e8f0" stroke-width="3" stroke-linecap="round"/><path d="M3 15 A10 10 0 0 1 13 5" fill="none" stroke="'+cfg.stroke+'" stroke-width="3" stroke-linecap="round"/><g transform="translate(13,15) rotate('+cfg.rot+')"><line x1="0" y1="0" x2="0" y2="-8" stroke="#0f172a" stroke-width="1.8" stroke-linecap="round"/></g><circle cx="13" cy="15" r="2" fill="#0f172a"/></svg>'
+    + '<svg width="26" height="18" viewBox="0 0 26 18"><path d="M3 15 A10 10 0 0 1 23 15" fill="none" stroke="#e2e8f0" stroke-width="3" stroke-linecap="round"/><path d="'+cfg.arc+'" fill="none" stroke="'+cfg.stroke+'" stroke-width="3" stroke-linecap="round"/><g transform="translate(13,15) rotate('+cfg.rot+')"><line x1="0" y1="0" x2="0" y2="-8" stroke="#0f172a" stroke-width="1.8" stroke-linecap="round"/></g><circle cx="13" cy="15" r="2" fill="#0f172a"/></svg>'
     + '<div class="spd-meta"><div class="spd-lbl">SPEED</div><div class="spd-val">'+cfg.txt+'</div></div></div>';
 }
 function liveCardHtml(r){
+  const newBadge = r.is_new ? '<span class="new-tag">NEW</span>' : '';
+  const winM = (cachedData && cachedData.live_window_mins) ? cachedData.live_window_mins : 10;
   return '<div class="live-card">'
     + '<div class="lc-top"><div class="lc-l">' + flagHtml(r)
     + '<span class="lc-country">' + esc(r.name) + '</span>'
-    + '<span class="lc-svc">' + svcBadge(r.service) + '<span>' + esc(r.service) + '</span></span></div>'
+    + '<span class="lc-svc">' + svcBadge(r.service) + '<span>' + esc(r.service) + '</span></span>' + newBadge + '</div>'
     + speedGauge(r.speed) + '</div>'
-    + '<div class="lc-wave">' + sparkSvg(r.live_buckets, 300, 38, true) + '</div>'
+    + '<div class="lc-wave">' + sparkSvg(r.live_buckets, 300, 38, true, "#22c55e") + '</div>'
     + '<div class="lc-bot"><div class="lc-stat">'
-    + '<div class="lc-recv">✅ <span>Receiving OTP &middot; started ' + esc(r.live_start_time || r.start_time) + '</span></div>'
+    + '<div class="lc-recv">✅ <span>' + r.live_count + ' OTP (' + winM + 'm) &middot; ' + r.count + ' today &middot; ' + esc(r.live_start_time || r.start_time) + '</span></div>'
     + '<div class="prog-stripe"><i></i></div></div>'
     + '<button class="get-num-btn" data-svc="' + esc(r.service) + '" data-country="' + esc(r.country) + '">⚡ Get Number &rarr;</button>'
     + '</div></div>';
 }
 function rowHtml(r){
+  const stLine = r.count > 0
+    ? ('▶ ' + r.count + ' OTP &middot; ' + esc(r.start_time))
+    : ('📦 ' + (r.stock_count || 0) + ' in stock');
+  const waveCol = r.is_live ? "#22c55e" : null;
+  const actBtn = r.is_live
+    ? ('<button class="run-pill" data-svc="' + esc(r.service) + '" data-country="' + esc(r.country) + '"><span class="run-dot"></span>Running Traffic</button>')
+    : ('<button class="try-btn" data-svc="' + esc(r.service) + '" data-country="' + esc(r.country) + '">Try now &rarr;</button>');
   return '<div class="row">'
     + '<div class="row-l">' + flagHtml(r)
     + '<div class="c-info"><div class="c-name">' + esc(r.name) + '</div>'
     + '<div class="c-svc">' + svcBadge(r.service) + '<span>' + esc(r.service) + '</span></div></div></div>'
-    + '<div class="mini-wave">' + sparkSvg(r.today_buckets, 76, 26, false) + '</div>'
-    + '<div class="row-r"><div class="start-t">▶ Start ' + esc(r.start_time) + '</div>'
-    + '<button class="try-btn" data-svc="' + esc(r.service) + '" data-country="' + esc(r.country) + '">Try now &rarr;</button></div>'
+    + '<div class="mini-wave">' + sparkSvg(r.today_buckets, 76, 26, false, waveCol) + '</div>'
+    + '<div class="row-r"><div class="start-t">' + stLine + '</div>' + actBtn + '</div>'
     + '</div>';
 }
 function pastRowHtml(r){
@@ -2558,7 +2714,7 @@ function pastRowHtml(r){
     + '<div class="c-info"><div class="c-name">' + esc(r.name) + '</div>'
     + '<div class="c-svc">' + svcBadge(r.service) + '<span>' + esc(r.service) + '</span></div></div></div>'
     + '<div class="mini-wave">' + sparkSvg(r.today_buckets, 76, 26, false, "#94a3b8") + '</div>'
-    + '<div class="row-r"><div class="past-t">' + esc(r.day_tag) + ' &middot; ' + esc(r.latest_time) + '</div>'
+    + '<div class="row-r"><div class="past-t">' + r.count + ' OTP &middot; ' + esc(r.day_tag) + ' &middot; ' + esc(r.latest_time) + '</div>'
     + '<span class="out-pill">Out of Stock</span></div>'
     + '</div>';
 }
@@ -2640,9 +2796,12 @@ async function loadTraffic(manual){
         playBeep(false);
       }
       lastEventId = ev.id;
-      document.getElementById("tickerTxt").textContent = age <= 900
-        ? (ev.flag + " " + ev.country_name + " • " + ev.service + " (" + ev.masked_num + ") • " + ev.time)
-        : "Waiting for the next OTP...";
+      const topLive = (data.live_list && data.live_list[0]) ? Number(data.live_list[0].live_count || 1) : 1;
+      const pillFlag = ev.iso ? '<img src="https://flagcdn.com/w40/'+esc(ev.iso)+'.png" style="width:16px;height:12px;border-radius:3px;object-fit:cover" alt="">' : esc(ev.flag||'🌍');
+      document.getElementById("tickerTxt").innerHTML = age <= 900
+        ? '<span class="tk-amber">🟠 ' + esc(ev.service) + ' (' + esc(ev.masked_num) + ') &middot; ' + esc(ev.time) + '</span>'
+          + '<span class="tk-pill">' + pillFlag + ' ' + topLive + ' OTP</span>'
+        : '<span style="margin:0 auto;color:#93c5fd">Waiting for the next OTP...</span>';
     }
     renderView(data);
     if (manual) showToast("Traffic refreshed");
@@ -2826,7 +2985,7 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
 
   const countryCode = matched.country && matched.country !== "unknown" ? matched.country : extractCountryCode(displayNum)[0];
   const svcName = matched.service && matched.service !== "Unknown" ? matched.service : service;
-  const userData = await db.getUser(buyerId);
+  const [userData, lb] = await Promise.all([db.getUser(buyerId), db.getFreshLeaderboard()]);
   if (userData) {
     if (!userData.otps || Array.isArray(userData.otps)) userData.otps = {};
     const ex = userData.otps[displayNum];
@@ -2846,7 +3005,7 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
     };
     const rate = getRewardRate(walletConfig, svcName, countryCode, userData);
     userData.balance = Number(((userData.balance || 0) + rate).toFixed(2));
-    const lb = await db.getFreshLeaderboard(), ck = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+    const ck = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
     if (!lb.daily_stats[ck]) lb.daily_stats[ck] = {};
     lb.daily_stats[ck][String(buyerId)] = (lb.daily_stats[ck][String(buyerId)] || 0) + 1;
     if (!lb.daily_payouts) lb.daily_payouts = {};
@@ -3046,6 +3205,70 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
     }
   }));
   return total;
+}
+
+async function deliverToAllUsers(db, tg, sendOneFn, adminChatId = null, reportTitle = "Notification") {
+  const ids = await db.getAllUserIds();
+  let sent = 0;
+  for (let i = 0; i < ids.length; i += 25) {
+    await Promise.all(ids.slice(i, i + 25).map(async (id) => {
+      try {
+        const res = await sendOneFn(id);
+        if (res?.ok) sent++;
+      } catch {}
+    }));
+  }
+  if (adminChatId) {
+    await tg.sendMessage(adminChatId, `✅ <b>${reportTitle} Delivered!</b>\n👥 Sent to <b>${sent}/${ids.length}</b> users.`).catch(() => {});
+  }
+  return { sent, total: ids.length };
+}
+async function notifyAllUsersNewStock(db, tg, walletConfig, platforms, service, grouped, addedCount, adminChatId = null) {
+  if (!addedCount || walletConfig?.stock_notify_enabled === false) return { sent: 0, total: 0 };
+  const svcIcon = getPlatformEmojiHtml(service, platforms);
+  const cEntries = Object.entries(grouped || {}).filter(([, l]) => Array.isArray(l) && l.length > 0).sort((a, b) => b[1].length - a[1].length);
+  const cLines = cEntries.slice(0, 8).map(([ck, list]) => {
+    const [dial] = splitCountryProvider(ck);
+    return `• ${getCountryFlagEmoji(dial)} ${escapeHtml(getCountryDisplayName(ck))} — <b>${list.length}</b> pcs`;
+  });
+  if (cEntries.length > 8) cLines.push(`• <i>...and ${cEntries.length - 8} more countries</i>`);
+  const notifHtml = `🔔 <b>New Numbers Stock Added!</b>\n\n${svcIcon} <b>Service:</b> ${escapeHtml(service)}\n📦 <b>Added:</b> <b>${addedCount}</b> numbers\n\n🌍 <b>Countries:</b>\n${cLines.join("\n")}\n\n⚡ <i>Tap below to get your number right now!</i>`;
+  const kb = ikb([
+    [btn(`📱 Get ${service} Number`, { callback_data: `svc|${service}`, style: "success" })],
+    [btn("📱 All Services", { callback_data: "get_number", style: "primary" })],
+  ]);
+  return deliverToAllUsers(
+    db,
+    tg,
+    (id) => tg.sendMessage(id, notifHtml, { reply_markup: kb }),
+    adminChatId,
+    `🔔 Stock Alert (${escapeHtml(service)} +${addedCount})`
+  );
+}
+async function handleAddedNumbersComplete(db, tg, chatId, uid, u, walletConfig, platforms, service, grouped, added, ctx = null) {
+  u.pending_action = null;
+  await db.saveUser(uid, u);
+  globalThis._trafficApiCache = null;
+  const snOn = walletConfig?.stock_notify_enabled !== false;
+  let notifyNote = "OFF (disabled)";
+  if (added > 0 && snOn) {
+    if (ctx?.waitUntil) {
+      ctx.waitUntil(notifyAllUsersNewStock(db, tg, walletConfig, platforms, service, grouped, added, chatId));
+      notifyNote = "Sending to all users... 🔔";
+    } else {
+      const r = await notifyAllUsersNewStock(db, tg, walletConfig, platforms, service, grouped, added);
+      notifyNote = `Sent to ${r.sent}/${r.total} users ✅`;
+    }
+  } else if (added === 0) {
+    notifyNote = "Skipped (0 added)";
+  }
+  const hasMv = Boolean(getMethodVideoUrl(walletConfig, service));
+  await tg.sendMessage(chatId, `✅ Added <b>${added}</b> numbers to <b>${escapeHtml(service)}</b>!\n📹 <b>Method Video:</b> ${hasMv ? "✅ Set" : "<i>Not Set (Optional)</i>"}\n🔔 <b>User Notification:</b> ${notifyNote}`, {
+    reply_markup: ikb([
+      [btn(`📹 ${hasMv ? "Change" : "Add"} ${service} Method Video`, { callback_data: `adm_mv_set|${service}`, style: "primary" })],
+      [btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+    ]),
+  });
 }
 
 // ============ 7. UPDATE ROUTER (COMMANDS, CALLBACKS, MESSAGES) ============
@@ -3694,7 +3917,14 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         }
       } else if (data === "adm_menu_numbers") {
         const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
-        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)`, ikb([[btn("Add Numbers", { callback_data: "adm_add", style: "success" }), btn("Remove Numbers", { callback_data: "adm_remove", style: "danger" })], [btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })], [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn("Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })], [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        const snOn = walletConfig.stock_notify_enabled !== false;
+        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)\n🔔 <b>Auto Stock Notify All Users:</b> ${snOn ? "ON ✅" : "OFF ❌"}`, ikb([[btn("Add Numbers", { callback_data: "adm_add", style: "success" }), btn("Remove Numbers", { callback_data: "adm_remove", style: "danger" })], [btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })], [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })], [btn("Clear All Numbers", { callback_data: "adm_allremove", style: "danger" }), btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data === "adm_toggle_stock_notify") {
+        walletConfig.stock_notify_enabled = !(walletConfig.stock_notify_enabled !== false);
+        await db.saveWalletConfig(walletConfig);
+        const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
+        const snOn = walletConfig.stock_notify_enabled !== false;
+        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n🔔 Auto Stock Notification turned <b>${snOn ? "ON ✅" : "OFF ❌"}</b>!\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)`, ikb([[btn("Add Numbers", { callback_data: "adm_add", style: "success" }), btn("Remove Numbers", { callback_data: "adm_remove", style: "danger" })], [btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })], [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })], [btn("Clear All Numbers", { callback_data: "adm_allremove", style: "danger" }), btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_set_hold_time") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_hold_time" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `⏳ Enter new <b>Number Hold Time</b> in minutes (current: <b>${Math.round(getHoldSeconds(walletConfig) / 60)}M</b>, e.g. <code>30</code> or <code>60</code>):\n\nSend /cancel to abort.`);
@@ -3734,7 +3964,71 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await db.saveWalletConfig(walletConfig);
         await tg.safeEditMessage(chatId, msgId, `✅ Removed country <code>${escapeHtml(code)}</code>.`, ikb([[btn("🌍 Saved Countries", { callback_data: "adm_countries_menu" })]]));
       }
-      else if (data === "adm_menu_stats") await tg.safeEditMessage(chatId, msgId, "📊 <b>Traffic & Stats</b>", ikb([[btn("📊 Stats", { callback_data: "adm_stats" }), btn("🔍 Search User", { callback_data: "adm_search_user" })], [btn("🏆 Leaderboard Settings", { callback_data: "adm_lb_settings_menu", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      else if (data === "adm_menu_stats") await tg.safeEditMessage(chatId, msgId, "📊 <b>Traffic & Stats</b>", ikb([[btn("📊 Stats", { callback_data: "adm_stats" }), btn("🔍 Search User", { callback_data: "adm_search_user" })], [btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" }), btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      else if (data === "adm_traffic_speed_menu") {
+        const { windowMins, fastMin, medMin } = getTrafficSpeedConfig(walletConfig);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `⚡ <b>Live Traffic Speed Settings</b>\n\n`
+          + `প্রতি <b>${windowMins} মিনিটে</b> আসা OTP সংখ্যার ওপর ভিত্তি করে <b>Nexor Traffic</b>-এ স্পিড দেখাবে:\n\n`
+          + `• ⏱️ <b>Time Window:</b> <b>${windowMins} minute(s)</b>\n`
+          + `• 🟢 <b>⚡ Fast:</b> <b>${fastMin}+ OTPs</b>\n`
+          + `• 🔵 <b>⚡ Medium:</b> <b>${medMin} – ${fastMin - 1} OTPs</b>\n`
+          + `• 🟡 <b>⚡ Slow:</b> <b>1 – ${Math.max(1, medMin - 1)} OTP(s)</b>\n\n`
+          + `<i>যেকোনো বাটনে ট্যাপ করে ইউজার সংখ্যা অনুযায়ী স্পিড লিমিট বদলাতে পারবেন:</i>`,
+          ikb([
+            [btn(`🟢 Fast (${fastMin}+ OTP)`, { callback_data: "adm_ts_set|fast", style: "success" }), btn(`🔵 Medium (${medMin}+ OTP)`, { callback_data: "adm_ts_set|med", style: "primary" })],
+            [btn(`⏱️ Window (${windowMins}m)`, { callback_data: "adm_ts_set|window", style: "primary" }), btn("🔄 Reset Default", { callback_data: "adm_ts_reset", style: "danger" })],
+            [btn("🔙 Back", { callback_data: "adm_menu_stats", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          ])
+        );
+      } else if (data.startsWith("adm_ts_set|")) {
+        const field = data.split("|")[1];
+        const { windowMins, fastMin, medMin } = getTrafficSpeedConfig(walletConfig);
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_traffic_speed", field }; await db.saveUser(uid, u); }
+        const curVal = field === "window" ? windowMins : (field === "fast" ? fastMin : medMin);
+        const title = field === "window" ? "⏱️ Time Window (Minutes)" : (field === "fast" ? "🟢 ⚡ Fast Threshold (Min OTPs)" : "🔵 ⚡ Medium Threshold (Min OTPs)");
+        const presets = field === "window" ? [5, 10, 15, 20, 30, 60] : (field === "fast" ? [4, 6, 10, 15, 25, 40] : [2, 3, 5, 8, 12, 20]);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `${title}\n\n• <b>Current:</b> <b>${curVal}${field === "window" ? "m" : "+ OTP"}</b>\n\nনিচের বাটন থেকে বাছাই করুন অথবা নিজের মতো সংখ্যা লিখে পাঠান (বাতিল করতে /cancel):`,
+          ikb([
+            presets.slice(0, 3).map((v) => btn(field === "window" ? `${v}m` : `${v}+`, { callback_data: `adm_ts_val|${field}|${v}`, style: v === curVal ? "success" : "primary" })),
+            presets.slice(3).map((v) => btn(field === "window" ? `${v}m` : `${v}+`, { callback_data: `adm_ts_val|${field}|${v}`, style: v === curVal ? "success" : "primary" })),
+            [btn("🔙 Back", { callback_data: "adm_traffic_speed_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          ])
+        );
+      } else if (data.startsWith("adm_ts_val|")) {
+        const [, field, rawV] = data.split("|");
+        const val = Math.max(1, Math.round(parseFloat(rawV) || 1));
+        if (field === "window") walletConfig.live_traffic_window = Math.min(120, val);
+        else if (field === "fast") {
+          walletConfig.live_traffic_fast = Math.max(2, val);
+          if (Number(walletConfig.live_traffic_med ?? 3) >= walletConfig.live_traffic_fast) walletConfig.live_traffic_med = Math.max(1, walletConfig.live_traffic_fast - 1);
+        } else if (field === "med") {
+          const fastMin = Math.max(2, Number(walletConfig.live_traffic_fast ?? 6));
+          walletConfig.live_traffic_med = Math.max(1, Math.min(fastMin - 1, val));
+        }
+        await db.saveWalletConfig(walletConfig);
+        globalThis._trafficApiCache = null;
+        const au = await db.getUser(uid); if (au?.pending_action) { au.pending_action = null; await db.saveUser(uid, au); }
+        const cfg = getTrafficSpeedConfig(walletConfig);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `✅ <b>Traffic Speed Updated!</b>\n\n• ⏱️ <b>Window:</b> ${cfg.windowMins}m\n• 🟢 <b>Fast:</b> ${cfg.fastMin}+ OTP\n• 🔵 <b>Medium:</b> ${cfg.medMin}–${cfg.fastMin - 1} OTP\n• 🟡 <b>Slow:</b> 1–${Math.max(1, cfg.medMin - 1)} OTP`,
+          ikb([[btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" }), btn("🔙 Traffic & Stats", { callback_data: "adm_menu_stats", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
+        );
+      } else if (data === "adm_ts_reset") {
+        walletConfig.live_traffic_window = 10;
+        walletConfig.live_traffic_fast = 6;
+        walletConfig.live_traffic_med = 3;
+        await db.saveWalletConfig(walletConfig);
+        globalThis._trafficApiCache = null;
+        await tg.safeEditMessage(chatId, msgId, `✅ Traffic speed settings reset to default:\n\n• ⏱️ Window: <b>10m</b> • 🟢 Fast: <b>6+</b> • 🔵 Medium: <b>3–5</b> • 🟡 Slow: <b>1–2</b>`, ikb([[btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" })]]));
+      }
       else if (data === "adm_lb_settings_menu") {
         const lb = await db.getFreshLeaderboard();
         await ensureTodayAutoLivePool(db, lb, walletConfig, nowTs()).catch(() => {});
@@ -3756,10 +4050,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           ? `${fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig)} (${lb.settings?.pool_set_day === todayKey ? "Manual" : `${liveTimeStr} Auto`})`
           : `⏳ Pending until ${liveTimeStr} BD`;
         const topSorted = Object.entries(todayStats).filter(([, c]) => Number(c) > 0).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 10);
-        const topUsers = await Promise.all(topSorted.map(([uId]) => db.getUser(uId).catch(() => null)));
+        const topUserMap = await db.getUsersBatch(topSorted.map(([uId]) => uId));
         const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
         const top10Lines = topSorted.map(([uId, cnt], i) => {
-          const uName = topUsers[i]?.name || `User_${String(uId).slice(-4)}`;
+          const uName = topUserMap.get(String(uId))?.name || `User_${String(uId).slice(-4)}`;
           const p = i < 5 ? Number(cfg.rank_percents[i] || 0) : 0;
           const bTag = i < 5 ? ` → <b>${p}%</b>` + (cfg.bonus_pool > 0 ? ` (৳${((cfg.bonus_pool * p) / 100).toFixed(2)})` : "") : "";
           return `${medals[i]} <b>${escapeHtml(uName)}</b> — ${cnt} OTPs${bTag}`;
@@ -4228,7 +4522,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const label = method === "ALL" ? "ALL Withdraw Methods" : method;
         await tg.sendMessage(chatId, `💳 Enter new minimum withdraw amount (BDT) for <b>${escapeHtml(label)}</b> (e.g. <code>50</code>):\n\nSend /cancel to abort.`);
       }
-      else if (data === "adm_menu_broadcast") await tg.safeEditMessage(chatId, msgId, "📢 <b>Broadcast & Required Channels</b>", ikb([[btn("Broadcast Message", { callback_data: "adm_broadcast", style: "success" }), btn("Required Channels", { callback_data: "adm_channels_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.channel_settings })], [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      else if (data === "adm_menu_broadcast") {
+        const snOn = walletConfig.stock_notify_enabled !== false;
+        await tg.safeEditMessage(chatId, msgId, `📢 <b>Broadcast, Announcement &amp; Channels</b>\n\n🔔 <b>Auto Stock Notify on Add Numbers:</b> ${snOn ? "ON ✅" : "OFF ❌"}`, ikb([[btn("📣 Send Announcement", { callback_data: "adm_announcement", style: "success" }), btn("📢 Copy Broadcast", { callback_data: "adm_broadcast", style: "primary" })], [btn("Required Channels", { callback_data: "adm_channels_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.channel_settings }), btn(`🔔 Auto Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })], [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      }
       else if (data === "adm_channels_menu") {
         const chs = walletConfig.required_channels || [];
         const rows = chs.map((c, idx) => { const e = parseChannelEntry(c); return [btn(`❌ Remove: ${e.id}`, { callback_data: `adm_del_ch|${idx}`, style: "danger" })]; });
@@ -4361,7 +4658,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const [, svc, prov, ccode] = data.split("|"), u = await db.getUser(uid);
         if (u) { u.pending_action = { action: "add_numbers_upload", service: svc, provider: prov || "", country: ccode || "AUTO" }; await db.saveUser(uid, u); }
         const cLabel = ccode && ccode !== "AUTO" ? `${getCountryDisplayName(ccode)} (+${ccode})` : "Auto-Detect";
-        await tg.sendMessage(chatId, `📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(svc)}</b> [${escapeHtml(cLabel)}]:\nSend /cancel to abort.`);
+        const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
+        await tg.sendMessage(chatId, `📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(svc)}</b> [${escapeHtml(cLabel)}]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`);
       } else if (data === "adm_remove") {
         const sum = await db.getAllNumbersSummary();
         const rows = Object.keys(sum).map((s) => [btn(s, { callback_data: `adm_rem_svc|${s}` })]);
@@ -4413,6 +4711,32 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data === "adm_broadcast") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_broadcast" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, "📢 Send message to broadcast to all users (or /cancel):");
+      } else if (data === "adm_announcement") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_announcement" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, "📣 <b>Send Announcement to All Users</b>\n\nনাম্বার যোগ করা ছাড়াই সব ইউজারের ইনবক্সে পাঠানোর জন্য আপনার ঘোষণা/টেক্সট লিখে পাঠান:\n\n<i>• বাতিল করতে /cancel লিখুন</i>");
+      } else if (data === "adm_announce_send") {
+        const u = await db.getUser(uid);
+        const raw = String(u?.draft_announcement || "").trim();
+        if (!raw) {
+          await tg.safeEditMessage(chatId, msgId, "⚠️ Announcement text not found or expired.", ikb([[btn("📣 New Announcement", { callback_data: "adm_announcement", style: "success" })], [btn("🔙 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+          return new Response("OK");
+        }
+        u.draft_announcement = "";
+        u.pending_action = null;
+        await db.saveUser(uid, u);
+        const annHtml = `<blockquote>📣 <b>ANNOUNCEMENT</b>\n\n${escapeHtml(raw)}</blockquote>`;
+        const annKb = ikb([[btn("📱 Get Number", { callback_data: "get_number", style: "success" }), btn("📊 Live Traffic", { callback_data: "refresh_traffic", style: "primary" })]]);
+        if (ctx?.waitUntil) {
+          await tg.safeEditMessage(chatId, msgId, "🚀 <b>Sending Announcement to all users...</b>\n\nসব ইউজারের ইনবক্সে পাঠানো শেষ হলে এখানে রিপোর্ট দেওয়া হবে।", ikb([[btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+          ctx.waitUntil(deliverToAllUsers(db, tg, (id) => tg.sendMessage(id, annHtml, { reply_markup: annKb }), chatId, "📣 Announcement"));
+        } else {
+          const r = await deliverToAllUsers(db, tg, (id) => tg.sendMessage(id, annHtml, { reply_markup: annKb }));
+          await tg.safeEditMessage(chatId, msgId, `✅ <b>Announcement Delivered!</b>\n👥 Sent to <b>${r.sent}/${r.total}</b> users.`, ikb([[btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        }
+      } else if (data === "adm_announce_cancel") {
+        const u = await db.getUser(uid);
+        if (u) { u.draft_announcement = ""; u.pending_action = null; await db.saveUser(uid, u); }
+        await tg.safeEditMessage(chatId, msgId, "❌ Announcement cancelled.", ikb([[btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_search_user") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_search_user" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, "🔍 Enter User ID or @username:");
@@ -4666,14 +4990,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         if (!grouped[ck]) grouped[ck] = []; grouped[ck].push(n);
       }
       for (const [ck, list] of Object.entries(grouped)) added += await db.addNumbers(pa.service, ck, list);
-      u.pending_action = null; await db.saveUser(uid, u);
-      const hasMvF = Boolean(getMethodVideoUrl(walletConfig, pa.service));
-      await tg.sendMessage(chatId, `✅ Added <b>${added}</b> numbers to <b>${escapeHtml(pa.service)}</b>!\n📹 <b>Method Video:</b> ${hasMvF ? "✅ Set" : "<i>Not Set (Optional)</i>"}`, {
-        reply_markup: ikb([
-          [btn(`📹 ${hasMvF ? "Change" : "Add"} ${pa.service} Method Video`, { callback_data: `adm_mv_set|${pa.service}`, style: "primary" })],
-          [btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
-        ]),
-      });
+      await handleAddedNumbersComplete(db, tg, chatId, uid, u, walletConfig, platforms, pa.service, grouped, added, ctx);
     }
     return new Response("OK");
   }
@@ -4686,14 +5003,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       if (!grouped[ck]) grouped[ck] = []; grouped[ck].push(n);
     }
     for (const [ck, list] of Object.entries(grouped)) added += await db.addNumbers(pa.service, ck, list);
-    u.pending_action = null; await db.saveUser(uid, u);
-    const hasMvT = Boolean(getMethodVideoUrl(walletConfig, pa.service));
-    await tg.sendMessage(chatId, `✅ Added <b>${added}</b> numbers to <b>${escapeHtml(pa.service)}</b>!\n📹 <b>Method Video:</b> ${hasMvT ? "✅ Set" : "<i>Not Set (Optional)</i>"}`, {
-      reply_markup: ikb([
-        [btn(`📹 ${hasMvT ? "Change" : "Add"} ${pa.service} Method Video`, { callback_data: `adm_mv_set|${pa.service}`, style: "primary" })],
-        [btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
-      ]),
-    });
+    await handleAddedNumbersComplete(db, tg, chatId, uid, u, walletConfig, platforms, pa.service, grouped, added, ctx);
   } else if ((pa.action === "adm_add_country" || pa.action === "adm_add_cty_type") && isAdminUser(uid, env, walletConfig)) {
     const hasPipe = text.includes("|");
     let code = "", name = "";
@@ -5047,6 +5357,29 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       `✅ <b>Rank #${idx + 1}</b> updated to <b>${pcts[idx]}%</b>!\n\n${pcts.map((p, i) => `${icons[i]} #${i + 1}: <b>${p}%</b>`).join(" • ")}\n📊 <b>Total:</b> ${totalPct}%`,
       { reply_markup: ikb([[btn("🏆 Top 5 Bonus %", { callback_data: "adm_lb_pcts_menu", style: "primary" }), btn("🔙 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) }
     );
+  } else if (pa.action === "adm_set_traffic_speed" && isAdminUser(uid, env, walletConfig)) {
+    const val = parseInt(text.trim(), 10);
+    if (isNaN(val) || val < 1 || val > 5000) {
+      await tg.sendMessage(chatId, "❌ Invalid number. Enter a positive integer (e.g. <code>10</code> or <code>25</code>) or /cancel.");
+      return new Response("OK");
+    }
+    if (pa.field === "window") walletConfig.live_traffic_window = Math.min(120, val);
+    else if (pa.field === "fast") {
+      walletConfig.live_traffic_fast = Math.max(2, val);
+      if (Number(walletConfig.live_traffic_med ?? 3) >= walletConfig.live_traffic_fast) walletConfig.live_traffic_med = Math.max(1, walletConfig.live_traffic_fast - 1);
+    } else if (pa.field === "med") {
+      const fastMin = Math.max(2, Number(walletConfig.live_traffic_fast ?? 6));
+      if (val >= fastMin) {
+        await tg.sendMessage(chatId, `❌ Medium must be less than Fast (<b>${fastMin}</b>). Enter a number from <b>1</b> to <b>${fastMin - 1}</b> (or update Fast first).`);
+        return new Response("OK");
+      }
+      walletConfig.live_traffic_med = val;
+    }
+    await db.saveWalletConfig(walletConfig);
+    globalThis._trafficApiCache = null;
+    u.pending_action = null; await db.saveUser(uid, u);
+    const cfg = getTrafficSpeedConfig(walletConfig);
+    await tg.sendMessage(chatId, `✅ <b>Traffic Speed Updated!</b>\n\n• ⏱️ <b>Window:</b> ${cfg.windowMins}m\n• 🟢 <b>Fast:</b> ${cfg.fastMin}+ OTP\n• 🔵 <b>Medium:</b> ${cfg.medMin}–${cfg.fastMin - 1} OTP\n• 🟡 <b>Slow:</b> 1–${Math.max(1, cfg.medMin - 1)} OTP`, { reply_markup: ikb([[btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" })]]) });
   } else if (pa.action === "adm_lb_set_auto_pct" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text.trim());
     if (isNaN(val) || val < 0 || val > 100) {
@@ -5184,11 +5517,32 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Added Sub-Admin <code>${escapeHtml(sid)}</code>!`, { reply_markup: ikb([[btn("👑 Manage Admins", { callback_data: "adm_manage_admins_menu" })]]) });
+  } else if (pa.action === "adm_announcement" && isAdminUser(uid, env, walletConfig)) {
+    const rawText = String(text || "").trim();
+    if (!rawText) { await tg.sendMessage(chatId, "❌ Please send non-empty announcement text, or /cancel."); return new Response("OK"); }
+    u.draft_announcement = rawText;
+    u.pending_action = null;
+    await db.saveUser(uid, u);
+    const totalU = await db.countUsers();
+    await tg.sendMessage(
+      chatId,
+      `📣 <b>Announcement Preview</b>\n\n<blockquote>📣 <b>ANNOUNCEMENT</b>\n\n${escapeHtml(rawText)}</blockquote>\n\n👥 <b>Recipients:</b> ${totalU} users\n\nসব ইউজারের ইনবক্সে পাঠাতে <b>Send to All Users</b> চাপুন:`,
+      {
+        reply_markup: ikb([
+          [btn("✅ Send to All Users", { callback_data: "adm_announce_send", style: "success" })],
+          [btn("✏️ Edit Text", { callback_data: "adm_announcement", style: "primary" }), btn("❌ Cancel", { callback_data: "adm_announce_cancel", style: "danger" })],
+        ]),
+      }
+    );
   } else if (pa.action === "adm_broadcast" && isAdminUser(uid, env, walletConfig)) {
     u.pending_action = null; await db.saveUser(uid, u);
-    const ids = await db.getAllUserIds(); let sent = 0;
-    for (let i = 0; i < ids.length; i += 20) await Promise.all(ids.slice(i, i + 20).map(async (id) => { if ((await tg.copyMessage(id, chatId, msg.message_id)).ok) sent++; }));
-    await tg.sendMessage(chatId, `📢 Broadcast sent to <b>${sent}/${ids.length}</b> users.`);
+    if (ctx?.waitUntil) {
+      await tg.sendMessage(chatId, "📢 <b>Broadcast started...</b> পাঠিয়ে শেষ হলে রিপোর্ট দেওয়া হবে।");
+      ctx.waitUntil(deliverToAllUsers(db, tg, (id) => tg.copyMessage(id, chatId, msg.message_id), chatId, "📢 Broadcast"));
+    } else {
+      const r = await deliverToAllUsers(db, tg, (id) => tg.copyMessage(id, chatId, msg.message_id));
+      await tg.sendMessage(chatId, `📢 Broadcast sent to <b>${r.sent}/${r.total}</b> users.`);
+    }
   }
   return new Response("OK");
 }
@@ -5205,7 +5559,7 @@ export default {
     }
 
     if (path === "/traffic-app") {
-      return new Response(renderTrafficAppHtml(), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=180" } });
+      return new Response(renderTrafficAppHtml(), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
     }
 
     if (path === "/api/traffic") {
@@ -5216,7 +5570,8 @@ export default {
       }
       const db = new BotDB(env.DB);
       await db.preloadCore();
-      const data = await getTrafficAppData(db, await db.getWalletConfig(), await db.getPlatforms());
+      const [walletConfig, platforms] = await Promise.all([db.getWalletConfig(), db.getPlatforms()]);
+      const data = await getTrafficAppData(db, walletConfig, platforms);
       const json = JSON.stringify(data);
       globalThis._trafficApiCache = { ts: nowMs, json };
       return new Response(json, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
@@ -5258,7 +5613,7 @@ export default {
     }
 
     if (path === "/leaderboard-app") {
-      return new Response(renderLeaderboardAppHtml(), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=180" } });
+      return new Response(renderLeaderboardAppHtml(), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
     }
 
     if (path === "/api/leaderboard") {
