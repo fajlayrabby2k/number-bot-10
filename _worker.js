@@ -5,7 +5,7 @@
 
 // ============ 1. CONFIGURATION & CONSTANTS ============
 const USD_TO_BDT = 128.0;
-const NUMBERS_PER_REQUEST = 3;
+const NUMBERS_PER_REQUEST = 2;
 const NUMBER_VALIDITY_SECONDS = 1800;
 function getHoldSeconds(walletConfig) {
   const m = Number(walletConfig?.number_hold_minutes);
@@ -315,7 +315,7 @@ const DEFAULT_WALLET_CONFIG = {
     otp: { enabled: false, chat_id: "", bot_token: "", channel_url: "" },
   },
   number_filter: { enabled: true, duration_hours: 24 },
-  default_number_limit: 3, country_number_limits: {},
+  default_number_limit: 2, country_number_limits: {},
   otp_inbox_api: { enabled: true, interval_seconds: 5, last_run: 0, apis: [] },
   sub_admins: {},
 };
@@ -708,28 +708,47 @@ function autoClassifyButtonStyle(text, cb = null) {
 }
 
 const _btnRawText = new WeakMap();
+const _stripEmojiCache = new Map();
 function stripLeadingEmojis(str) {
-  return String(str || "").replace(/^[\s\uFE0F\u200D]*(?:(?:[\u{1F1E6}-\u{1F1FF}]{2})|(?:\p{Extended_Pictographic}[\uFE0F\u20E3]?(?:\u200D\p{Extended_Pictographic}[\uFE0F\u20E3]?)*)|[\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF]|\d\uFE0F?\u20E3)+[\s\uFE0F\u200D]*/gu, "").trim();
+  const s = String(str || "");
+  if (_stripEmojiCache.has(s)) return _stripEmojiCache.get(s);
+  const res = s.replace(/^[\s\uFE0F\u200D]*(?:(?:[\u{1F1E6}-\u{1F1FF}]{2})|(?:\p{Extended_Pictographic}[\uFE0F\u20E3]?(?:\u200D\p{Extended_Pictographic}[\uFE0F\u20E3]?)*)|[\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF]|\d\uFE0F?\u20E3)+[\s\uFE0F\u200D]*/gu, "").trim();
+  if (_stripEmojiCache.size >= 500) _stripEmojiCache.clear();
+  _stripEmojiCache.set(s, res);
+  return res;
 }
 function btn(text, opts = {}) {
   const rawText = String(text);
   const style = opts.style || autoClassifyButtonStyle(rawText, opts.callback_data);
-  const allowCustom = globalThis._useCustomEmojis !== false;
-  const hasCustom = allowCustom && Boolean(opts.icon_custom_emoji_id);
+  const allowCustom = globalThis._useCustomEmojis !== false && !globalThis._disableBtnCustomEmojis;
+  const emojiId = opts.icon_custom_emoji_id ? String(opts.icon_custom_emoji_id) : "";
+  const isBadEmoji = emojiId && globalThis._badBtnEmojiIds?.has(emojiId);
+  const hasCustom = allowCustom && Boolean(emojiId) && !isBadEmoji;
   const finalText = hasCustom ? (stripLeadingEmojis(rawText) || rawText) : rawText;
-  const b = { text: finalText, style };
+  const b = { text: finalText };
+  if (!globalThis._disableBtnStyle && style) b.style = style;
   if (opts.callback_data !== undefined) b.callback_data = String(opts.callback_data);
   if (opts.url !== undefined) b.url = String(opts.url);
   if (opts.web_app !== undefined) b.web_app = opts.web_app;
   if (opts.copy_text !== undefined) b.copy_text = typeof opts.copy_text === "string" ? { text: opts.copy_text } : opts.copy_text;
   if (hasCustom) {
-    b.icon_custom_emoji_id = String(opts.icon_custom_emoji_id);
+    b.icon_custom_emoji_id = emojiId;
     _btnRawText.set(b, rawText);
   }
   return b;
 }
 function ikb(rows) { return { inline_keyboard: rows }; }
-function rkb(rows) { return { keyboard: rows.map((r) => r.map((x) => typeof x === "string" ? { text: x } : x)), resize_keyboard: true }; }
+function rkb(rows) {
+  const stripStyle = Boolean(globalThis._disableBtnStyle);
+  return {
+    keyboard: rows.map((r) => r.map((x) => {
+      if (typeof x === "string") return { text: x };
+      if (stripStyle && x?.style) { const { style, ...rest } = x; return rest; }
+      return x;
+    })),
+    resize_keyboard: true,
+  };
+}
 
 class TelegramAPI {
   constructor(token) { this.token = token; this.baseUrl = `https://api.telegram.org/bot${token}`; }
@@ -738,29 +757,84 @@ class TelegramAPI {
       const res = await fetch(`${this.baseUrl}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bodyObj) });
       return res.json().catch(() => ({ ok: false }));
     };
-    let r = await post(payload);
+    const stripTgEmojiTags = (s) => String(s || "").replace(/<tg-emoji[^>]*>([\s\S]*?)<\/tg-emoji>/gi, "$1");
+    const stripKb = (rm, dropStyle = false, dropAllEmojis = true) => {
+      if (!rm) return rm;
+      const out = { ...rm };
+      if (rm.inline_keyboard) {
+        out.inline_keyboard = rm.inline_keyboard.map((row) => row.map((btnObj) => {
+          const eid = btnObj.icon_custom_emoji_id ? String(btnObj.icon_custom_emoji_id) : "";
+          const bad = dropAllEmojis || (eid && globalThis._badBtnEmojiIds?.has(eid));
+          const b = { ...btnObj };
+          if (dropStyle) delete b.style;
+          if (bad && b.icon_custom_emoji_id) {
+            delete b.icon_custom_emoji_id;
+            b.text = _btnRawText.get(btnObj) || b.text;
+          }
+          return b;
+        }));
+      }
+      if (dropStyle && rm.keyboard) {
+        out.keyboard = rm.keyboard.map((row) => row.map((btnObj) => {
+          if (!btnObj || typeof btnObj !== "object" || !btnObj.style) return btnObj;
+          const { style, ...rest } = btnObj;
+          return rest;
+        }));
+      }
+      return out;
+    };
+    let cleanPayload = payload;
+    if (method === "sendMessage" || method === "editMessageText") {
+      let nextText = payload.text;
+      let nextRm = payload.reply_markup;
+      if (globalThis._disableTgEmojiTags && typeof nextText === "string" && nextText.includes("<tg-emoji")) {
+        nextText = stripTgEmojiTags(nextText);
+      }
+      if (nextRm && (globalThis._disableBtnStyle || globalThis._badBtnEmojiIds?.size)) {
+        nextRm = stripKb(nextRm, Boolean(globalThis._disableBtnStyle), false);
+      }
+      if (nextText !== payload.text || nextRm !== payload.reply_markup) {
+        cleanPayload = { ...payload, ...(nextText !== payload.text ? { text: nextText } : {}), ...(nextRm !== payload.reply_markup ? { reply_markup: nextRm } : {}) };
+      }
+    }
+    let r = await post(cleanPayload);
     if (!r?.ok && (method === "sendMessage" || method === "editMessageText")) {
       const desc = String(r?.description || "").toLowerCase();
-      const stripKb = (rm, dropStyle = false) => rm?.inline_keyboard ? {
-        ...rm,
-        inline_keyboard: rm.inline_keyboard.map((row) => row.map((btnObj) => {
-          const { icon_custom_emoji_id, style, ...rest } = btnObj;
-          const fbText = _btnRawText.get(btnObj) || rest.text;
-          return dropStyle ? { ...rest, text: fbText } : (style ? { ...rest, text: fbText, style } : { ...rest, text: fbText });
-        })),
-      } : rm;
-      const stripTgEmojiTags = (s) => String(s || "").replace(/<tg-emoji[^>]*>([\s\S]*?)<\/tg-emoji>/gi, "$1");
-      if (payload?.reply_markup?.inline_keyboard && (desc.includes("emoji") || desc.includes("button") || desc.includes("style") || desc.includes("document") || desc.includes("bad request"))) {
-        r = await post({ ...payload, reply_markup: stripKb(payload.reply_markup, desc.includes("style")) });
-        if (!r?.ok) r = await post({ ...payload, text: stripTgEmojiTags(payload.text), reply_markup: stripKb(payload.reply_markup, true) });
+      const kbEmojiIds = [];
+      if (cleanPayload?.reply_markup?.inline_keyboard) {
+        for (const row of cleanPayload.reply_markup.inline_keyboard) {
+          for (const b of row) if (b?.icon_custom_emoji_id) kbEmojiIds.push(String(b.icon_custom_emoji_id));
+        }
       }
-      if (!r?.ok && /<tg-emoji/i.test(String(payload.text || ""))) {
-        r = await post({ ...payload, text: stripTgEmojiTags(payload.text), ...(payload.reply_markup ? { reply_markup: stripKb(payload.reply_markup, true) } : {}) });
+      if (cleanPayload?.reply_markup && (desc.includes("emoji") || desc.includes("button") || desc.includes("style") || desc.includes("document") || desc.includes("bad request"))) {
+        const dropStyle = desc.includes("style");
+        r = await post({ ...cleanPayload, reply_markup: stripKb(cleanPayload.reply_markup, dropStyle, true) });
+        if (r?.ok) {
+          if (dropStyle) globalThis._disableBtnStyle = true;
+          if (kbEmojiIds.length && (desc.includes("emoji") || desc.includes("document") || desc.includes("bad request"))) {
+            const badSet = globalThis._badBtnEmojiIds || (globalThis._badBtnEmojiIds = new Set());
+            for (const eid of kbEmojiIds) badSet.add(eid);
+          }
+        } else {
+          r = await post({ ...cleanPayload, text: stripTgEmojiTags(cleanPayload.text), reply_markup: stripKb(cleanPayload.reply_markup, true, true) });
+          if (r?.ok) {
+            globalThis._disableBtnStyle = true;
+            if (typeof cleanPayload.text === "string" && /<tg-emoji/i.test(cleanPayload.text)) globalThis._disableTgEmojiTags = true;
+            if (kbEmojiIds.length) {
+              const badSet = globalThis._badBtnEmojiIds || (globalThis._badBtnEmojiIds = new Set());
+              for (const eid of kbEmojiIds) badSet.add(eid);
+            }
+          }
+        }
       }
-      if (!r?.ok && payload.parse_mode) {
-        const plain = { ...payload, text: stripTgEmojiTags(payload.text) };
+      if (!r?.ok && /<tg-emoji/i.test(String(cleanPayload.text || ""))) {
+        r = await post({ ...cleanPayload, text: stripTgEmojiTags(cleanPayload.text), ...(cleanPayload.reply_markup ? { reply_markup: stripKb(cleanPayload.reply_markup, true, true) } : {}) });
+        if (r?.ok) globalThis._disableTgEmojiTags = true;
+      }
+      if (!r?.ok && cleanPayload.parse_mode) {
+        const plain = { ...cleanPayload, text: stripTgEmojiTags(cleanPayload.text) };
         delete plain.parse_mode;
-        if (plain.reply_markup) plain.reply_markup = stripKb(plain.reply_markup, true);
+        if (plain.reply_markup) plain.reply_markup = stripKb(plain.reply_markup, true, true);
         r = await post(plain);
       }
     }
@@ -837,27 +911,40 @@ class BotDB {
   async initSchema() {
     for (const sql of SCHEMA_STATEMENTS) await this.d1.prepare(sql).run();
   }
-  async preloadCore(uid = null) {
+  async preloadCore(uid = null, needSummary = false) {
     const now = Date.now();
     const mem = globalThis._kvMemCache;
-    const memValid = mem && (now - mem.ts < 60000);
+    const memValid = mem && (now - mem.ts < 300000);
     const uCache = globalThis._userMemCache || (globalThis._userMemCache = new Map());
     const uKey = uid ? String(uid) : "";
     const uCached = uKey ? uCache.get(uKey) : null;
-    const uValid = uCached && (now - uCached.ts < 12000);
+    const uValid = uCached && (now - uCached.ts < 60000);
+    const sumValid = !needSummary || (globalThis._numSummaryCache && (now - globalThis._numSummaryCache.ts < 90000));
     if (memValid) {
       for (const [k, v] of Object.entries(mem.data)) this._cache.set(k, v);
-      if (uKey) {
-        if (uValid) { this._userCache.set(uKey, uCached.u); return; }
-        const u = this._rowToUser(await this.d1.prepare("SELECT * FROM users WHERE uid = ?").bind(uKey).first());
+      const ops = [];
+      if (uKey && !uValid) ops.push(this.d1.prepare("SELECT * FROM users WHERE uid = ?").bind(uKey).first());
+      else if (uKey) this._userCache.set(uKey, uCached.u);
+      if (!sumValid) ops.push(this.d1.prepare("SELECT service, country_key, COUNT(*) as cnt FROM numbers GROUP BY service, country_key").all());
+      if (!ops.length) return;
+      const resArr = await Promise.all(ops);
+      let idx = 0;
+      if (uKey && !uValid) {
+        const u = this._rowToUser(resArr[idx++]);
         this._userCache.set(uKey, u);
         uCache.set(uKey, { ts: now, u });
       }
+      if (!sumValid) {
+        const out = {};
+        for (const r of resArr[idx]?.results || []) { if (!out[r.service]) out[r.service] = {}; out[r.service][r.country_key] = r.cnt; }
+        globalThis._numSummaryCache = { ts: now, data: out };
+      }
       return;
     }
-    const kvPromise = this.d1.prepare("SELECT key, value FROM kv_store WHERE key IN ('wallet_config', 'platforms', 'providers', 'leaderboard')").all();
+    const kvPromise = this.d1.prepare("SELECT key, value FROM kv_store WHERE key IN ('wallet_config', 'platforms', 'providers')").all();
     const userPromise = (uKey && !uValid) ? this.d1.prepare("SELECT * FROM users WHERE uid = ?").bind(uKey).first() : Promise.resolve(null);
-    const [kvRes, uRow] = await Promise.all([kvPromise, userPromise]);
+    const sumPromise = !sumValid ? this.d1.prepare("SELECT service, country_key, COUNT(*) as cnt FROM numbers GROUP BY service, country_key").all() : Promise.resolve(null);
+    const [kvRes, uRow, sumRes] = await Promise.all([kvPromise, userPromise, sumPromise]);
     const memData = {};
     for (const row of kvRes?.results || []) {
       try { const p = JSON.parse(row.value); this._cache.set(row.key, p); memData[row.key] = p; } catch {}
@@ -865,14 +952,18 @@ class BotDB {
     if (!this._cache.has("wallet_config")) { const d = JSON.parse(JSON.stringify(DEFAULT_WALLET_CONFIG)); this._cache.set("wallet_config", d); memData.wallet_config = d; }
     if (!this._cache.has("platforms")) { const d = JSON.parse(JSON.stringify(DEFAULT_PLATFORMS)); this._cache.set("platforms", d); memData.platforms = d; }
     if (!this._cache.has("providers")) { this._cache.set("providers", ["RX SMS"]); memData.providers = ["RX SMS"]; }
-    if (!this._cache.has("leaderboard")) { const d = JSON.parse(JSON.stringify(DEFAULT_LEADERBOARD)); this._cache.set("leaderboard", d); memData.leaderboard = d; }
     globalThis._kvMemCache = { ts: now, data: memData };
+    if (sumRes) {
+      const out = {};
+      for (const r of sumRes.results || []) { if (!out[r.service]) out[r.service] = {}; out[r.service][r.country_key] = r.cnt; }
+      globalThis._numSummaryCache = { ts: now, data: out };
+    }
     if (uKey) {
       const u = uValid ? uCached.u : this._rowToUser(uRow);
       this._userCache.set(uKey, u);
       if (!uValid) uCache.set(uKey, { ts: now, u });
     }
-    if (uCache.size > 400) {
+    if (uCache.size > 1000) {
       const firstKey = uCache.keys().next().value;
       if (firstKey !== undefined) uCache.delete(firstKey);
     }
@@ -897,6 +988,7 @@ class BotDB {
   async getWalletConfig() {
     const cfg = await this.getKV("wallet_config", DEFAULT_WALLET_CONFIG);
     for (const [k, v] of Object.entries(DEFAULT_WALLET_CONFIG)) if (cfg[k] === undefined) cfg[k] = JSON.parse(JSON.stringify(v));
+    if (!cfg.num_limit_explicit && Number(cfg.default_number_limit) === 3) cfg.default_number_limit = NUMBERS_PER_REQUEST;
     if (Array.isArray(cfg.custom_countries)) {
       for (const c of cfg.custom_countries) if (c?.code && c?.name) COUNTRY_MAP[String(c.code)] = c.name;
     }
@@ -919,7 +1011,12 @@ class BotDB {
   getProviders() { return this.getKV("providers", ["RX SMS"]); }
   saveProviders(p) { return this.setKV("providers", p); }
   async getLeaderboard() {
+    if (!this._cache.has("leaderboard")) {
+      const lc = globalThis._lbKvCache;
+      if (lc && (Date.now() - lc.ts < 60000)) this._cache.set("leaderboard", lc.data);
+    }
     const lb = await this.getKV("leaderboard", DEFAULT_LEADERBOARD);
+    globalThis._lbKvCache = { ts: Date.now(), data: lb };
     if (!lb.daily_stats) lb.daily_stats = {};
     if (!lb.daily_payouts) lb.daily_payouts = {};
     if (!lb.daily_service_payouts) lb.daily_service_payouts = {};
@@ -930,10 +1027,12 @@ class BotDB {
   }
   async getFreshLeaderboard() {
     this._cache.delete("leaderboard");
+    globalThis._lbKvCache = null;
     return this.getLeaderboard();
   }
   saveLeaderboard(lb) {
     globalThis._lbBoardCache = null;
+    globalThis._lbKvCache = { ts: Date.now(), data: lb };
     return this.setKV("leaderboard", lb);
   }
   async getBulkRequests() { const arr = await this.getKV("bulk_requests", []); return Array.isArray(arr) ? arr : []; }
@@ -958,7 +1057,7 @@ class BotDB {
     if (this._userCache.has(k)) return this._userCache.get(k);
     const uCache = globalThis._userMemCache;
     const uc = uCache?.get(k);
-    if (uc && (Date.now() - uc.ts < 12000)) {
+    if (uc && (Date.now() - uc.ts < 60000)) {
       this._userCache.set(k, uc.u);
       return uc.u;
     }
@@ -980,7 +1079,7 @@ class BotDB {
         continue;
       }
       const uc = uCache.get(k);
-      if (uc && (nowMs - uc.ts < 12000)) {
+      if (uc && (nowMs - uc.ts < 60000)) {
         this._userCache.set(k, uc.u);
         out.set(k, uc.u);
         continue;
@@ -1028,9 +1127,9 @@ class BotDB {
     const sum = await this.getAllNumbersSummary();
     return sum[svc] || {};
   }
-  async getAllNumbersSummary() {
+  async getAllNumbersSummary(forceFresh = false) {
     const now = Date.now(), c = globalThis._numSummaryCache;
-    if (c && now - c.ts < 15000) return c.data;
+    if (!forceFresh && c && now - c.ts < 90000) return c.data;
     const { results } = await this.d1.prepare("SELECT service, country_key, COUNT(*) as cnt FROM numbers GROUP BY service, country_key").all();
     const out = {}; for (const r of results || []) { if (!out[r.service]) out[r.service] = {}; out[r.service][r.country_key] = r.cnt; }
     globalThis._numSummaryCache = { ts: now, data: out };
@@ -1369,11 +1468,13 @@ function adminWalletMenuPayload(walletConfig, statusNote = "") {
 function numbersMenuKb(walletConfig = {}) {
   const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
   const snOn = walletConfig.stock_notify_enabled !== false;
+  const numLimit = getCountryNumberLimit(walletConfig);
   return ikb([
     [btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" }), btn("➖ Remove Numbers", { callback_data: "adm_remove", style: "danger" })],
     [btn("🌐 Services (Add/Remove)", { callback_data: "adm_platforms_menu", style: "primary" }), btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" })],
-    [btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" }), btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" })],
-    [btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" }), btn("🧹 Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })],
+    [btn(`🔢 Numbers / Click: ${numLimit}`, { callback_data: "adm_num_limit_menu", style: "success" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })],
+    [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })],
+    [btn("🧹 Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })],
     [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
   ]);
 }
@@ -1432,7 +1533,7 @@ async function getChannelTitle(ch, tg) {
   try { const r = await tg.getChat(c); if (r.ok && r.result?.title) { CHANNEL_TITLE_CACHE[c] = r.result.title; return r.result.title; } } catch {}
   return c.replace(/^@/, "");
 }
-async function getUnjoinedChannels(userId, db, tg, env, walletConfig, force = false) {
+async function getUnjoinedChannels(userId, db, tg, env, walletConfig, force = false, ctx = null) {
   if (isAdminUser(userId, env, walletConfig)) return [];
   const req = walletConfig.required_channels !== undefined ? walletConfig.required_channels : DEFAULT_REQUIRED_CHANNELS;
   if (!req?.length) return [];
@@ -1449,11 +1550,18 @@ async function getUnjoinedChannels(userId, db, tg, env, walletConfig, force = fa
     } catch { return ch; }
   }));
   const unjoined = results.filter(Boolean);
-  if (!unjoined.length) { const u = await db.getUser(userId); if (u) { u.joined = nowTs(); await db.saveUser(userId, u); } }
+  if (!unjoined.length) {
+    const u = await db.getUser(userId);
+    if (u) {
+      u.joined = nowTs();
+      const sp = db.saveUser(userId, u);
+      if (ctx?.waitUntil) ctx.waitUntil(sp); else await sp;
+    }
+  }
   return unjoined;
 }
-async function ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig) {
-  const unjoined = await getUnjoinedChannels(uid, db, tg, env, walletConfig, false);
+async function ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig, ctx = null) {
+  const unjoined = await getUnjoinedChannels(uid, db, tg, env, walletConfig, false, ctx);
   if (!unjoined.length) return true;
   const titleList = await Promise.all(unjoined.map((ch) => getChannelTitle(ch, tg)));
   const titles = [], rows = [];
@@ -1510,32 +1618,20 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
   }
   const cachedCnt = globalThis._numSummaryCache?.data?.[svc]?.[ccode];
   let hasMore = cachedCnt !== undefined ? Number(cachedCnt) > 0 : null;
-  const prepOps = [db.addSoldBatch(soldItems)];
-  if (hasMore === null) prepOps.push(db.getNumbersList(svc, ccode, 1));
+  const bgSaveOps = [db.addSoldBatch(soldItems)];
   if (user) {
     user.service = svc; user.country = ccode; user.last_seen = now;
     const saveP = db.saveUser(uid, user);
-    if (ctx?.waitUntil) ctx.waitUntil(saveP); else prepOps.push(saveP);
+    if (ctx?.waitUntil) ctx.waitUntil(saveP); else bgSaveOps.push(saveP);
   }
   const [dial] = splitCountryProvider(ccode);
-  const msgHtml = `<blockquote><b>╭──────── ⋆⋅☆⋅⋆ ────────╮</b>\n<b>  ${getCountryFlagEmoji(dial)} ${getCountryDisplayName(ccode)} Fresh Number</b>\n<b>   ${getPlatformEmojiHtml(svc, platforms)} ${svc} • <tg-emoji emoji-id="5978841844673416652">⏳</tg-emoji> ${Math.round(holdSec / 60)}M</b>\n<b>   <tg-emoji emoji-id="6282702779341346176">🔄</tg-emoji> Refreshed: ${new Date().toLocaleTimeString("en-US", { hour12: true })}</b>\n<b>╰──────── ⋆⋅☆⋅⋆ ────────╯</b></blockquote>`;
+  const msgHtml = `<blockquote><b>╭──────── ⋆⋅☆⋅⋆ ────────╮</b>\n<b>  ${getCountryFlagEmoji(dial)} ${getCountryDisplayName(ccode)} Fresh Number</b>\n<b>   ${getPlatformEmojiHtml(svc, platforms)} ${svc} • <tg-emoji emoji-id="5978841844673416652">⏳</tg-emoji> ${Math.round(holdSec / 60)}M</b>\n<b>   <tg-emoji emoji-id="6282702779341346176">🔄</tg-emoji> Refreshed: ${formatBdClock(now)}</b>\n<b>╰──────── ⋆⋅☆⋅⋆ ────────╯</b></blockquote>`;
   const rows = fullNums.map((n) => [btn(n, { copy_text: n, icon_custom_emoji_id: CUSTOM_EMOJIS.number_copy, style: "success" })]);
   const methodVideoUrl = getMethodVideoUrl(walletConfig, svc);
   if (methodVideoUrl) rows.push([btn(`📹 ${svc} Method video`, { url: methodVideoUrl, style: "primary" })]);
   if (hasMore === null) {
-    const resList = await Promise.all(prepOps);
-    hasMore = Boolean(resList[1]?.length);
-    const rowB = [];
-    if (hasMore) rowB.push(btn("🔄 Change", { callback_data: `refresh|${svc}|${ccode}`, icon_custom_emoji_id: "6282702779341346176" }));
-    rowB.push(btn("🌍 Country", { callback_data: `country_list|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.globe }));
-    rows.push(rowB);
-    if (walletConfig?.show_check_otp_btn !== false && walletConfig?.otp_inbox_api?.enabled && (walletConfig.otp_inbox_api.apis || []).some((a) => a.enabled)) {
-      rows.push([btn("📩 Check OTP", { callback_data: "user_check_otp", style: "primary" })]);
-    }
-    const otpGroupUrl = walletConfig?.channel_logs?.otp_group?.channel_url || "";
-    if (walletConfig?.show_otp_group_btn === true && otpGroupUrl) rows.push([btn("👥 OTP Group", { url: otpGroupUrl, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group })]);
-    if (msgId) await tg.safeEditMessage(chatId, msgId, msgHtml, ikb(rows)); else await tg.sendMessage(chatId, msgHtml, { reply_markup: ikb(rows) });
-    return;
+    const moreRows = await db.getNumbersList(svc, ccode, 1);
+    hasMore = Boolean(moreRows?.length);
   }
   const rowB = [];
   if (hasMore) rowB.push(btn("🔄 Change", { callback_data: `refresh|${svc}|${ccode}`, icon_custom_emoji_id: "6282702779341346176" }));
@@ -1547,7 +1643,7 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
   const otpGroupUrl = walletConfig?.channel_logs?.otp_group?.channel_url || "";
   if (walletConfig?.show_otp_group_btn === true && otpGroupUrl) rows.push([btn("👥 OTP Group", { url: otpGroupUrl, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group })]);
   const sendP = msgId ? tg.safeEditMessage(chatId, msgId, msgHtml, ikb(rows)) : tg.sendMessage(chatId, msgHtml, { reply_markup: ikb(rows) });
-  await Promise.all([...prepOps, sendP]);
+  await Promise.all([...bgSaveOps, sendP]);
 }
 
 function getBulkCooldownRemaining(user) {
@@ -1763,11 +1859,12 @@ async function ensureTodayAutoLivePool(db, lb, walletConfig, now = nowTs()) {
   const todayKey = bdDate.toISOString().slice(0, 10);
   const poolSetDay = String(lb.settings?.pool_set_day || "");
   const autoLiveDay = String(lb.settings?.auto_live_day || "");
-  if (poolSetDay === todayKey) return false;
-  if ((poolSetDay && poolSetDay !== todayKey) || (autoLiveDay && autoLiveDay !== todayKey)) {
+  if (poolSetDay === todayKey && lb.settings?.pool_source !== "yday") return false;
+  if ((poolSetDay && poolSetDay !== todayKey) || (autoLiveDay && autoLiveDay !== todayKey) || (lb.settings?.pool_source === "yday") || (!poolSetDay && !autoLiveDay && Number(lb.settings?.bonus_pool || 0) > 0 && (!cfg.enabled || !cfg.auto_pool_enabled || cfg.auto_pool_percent <= 0))) {
     lb.settings.bonus_pool = 0;
     lb.settings.pool_set_day = "";
     lb.settings.auto_live_day = "";
+    delete lb.settings.pool_source;
     await db.saveLeaderboard(lb);
   }
   if (!cfg.enabled || !cfg.auto_pool_enabled || cfg.auto_pool_percent <= 0) return false;
@@ -2341,13 +2438,14 @@ loadBoard();
 
 async function getTrafficStats(db, walletConfig) {
   const mins = Number(walletConfig.live_traffic_minutes || 60);
-  const [events, summary] = await Promise.all([db.getOtpEventsSince(nowTs() - mins * 60, 2000), db.getAllNumbersSummary()]);
+  const [events, summary] = await Promise.all([db.getOtpEventsSince(nowTs() - mins * 60, 2000), db.getAllNumbersSummary(true)]);
   const stockedPairs = new Set();
   for (const [sName, cmap] of Object.entries(summary || {})) {
     const ns = normalizeServiceName(sName);
     for (const [ck, cnt] of Object.entries(cmap || {})) {
-      if (Number(cnt || 0) > 0 && !isServiceCountryHidden(walletConfig, ns, ck) && !isCountryHidden(walletConfig, ck)) {
-        stockedPairs.add(`${splitCountryProvider(ck)[0] || ck}|${ns}`);
+      if (Number(cnt || 0) > 0 && !isServiceCountryHidden(walletConfig, ns, ck)) {
+        const baseCk = (splitCountryProvider(ck)[0] || ck).replace(/^\+/, "");
+        stockedPairs.add(`${baseCk}|${ns}`);
       }
     }
   }
@@ -2355,8 +2453,8 @@ async function getTrafficStats(db, walletConfig) {
   for (const ev of events) {
     if (!ev.inbox) continue;
     const c = String(ev.country || "unknown"), s = normalizeServiceName(ev.service || "Unknown");
-    if (isServiceCountryHidden(walletConfig, s, c) || isCountryHidden(walletConfig, c)) continue;
-    const baseC = splitCountryProvider(c)[0] || c;
+    if (isServiceCountryHidden(walletConfig, s, c)) continue;
+    const baseC = (splitCountryProvider(c)[0] || c).replace(/^\+/, "");
     if (!stockedPairs.has(`${baseC}|${s}`)) continue;
     cCnt[c] = (cCnt[c] || 0) + 1; sCnt[s] = (sCnt[s] || 0) + 1;
   }
@@ -2425,18 +2523,18 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   const histSpan = Math.max(3600, now - historyStartUtc);
 
   const [evRes, recentRowsRes, allEvRes, soldRes, stockHist, summary] = await Promise.all([
-    db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE ts >= ? AND inbox = 1 ORDER BY ts DESC LIMIT 3000").bind(historyStartUtc).all(),
-    db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE inbox = 1 ORDER BY id DESC LIMIT 30").all(),
+    db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE ts >= ? AND inbox = 1 ORDER BY ts DESC LIMIT 3000").bind(historyStartUtc).all().catch(() => ({ results: [] })),
+    db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE inbox = 1 ORDER BY id DESC LIMIT 30").all().catch(() => ({ results: [] })),
     db.d1.prepare("SELECT country, service, COUNT(*) as cnt, MIN(ts) as first_ts, MAX(ts) as latest_ts FROM otp_events WHERE inbox = 1 GROUP BY country, service").all().catch(() => ({ results: [] })),
     db.d1.prepare("SELECT country, service, COUNT(*) as cnt, MIN(ts) as first_ts, MAX(ts) as latest_ts FROM sold GROUP BY country, service").all().catch(() => ({ results: [] })),
     db.getTrafficHistory().catch(() => ({})),
-    db.getAllNumbersSummary(),
+    db.getAllNumbersSummary(true).catch(() => ({})),
   ]);
   const events = evRes?.results || [];
   const lastRow = (recentRowsRes?.results || []).find((ev) => {
     const cRaw = String(ev.country || "unknown");
     const svc = normalizeServiceName(ev.service || "Unknown");
-    return !isServiceCountryHidden(walletConfig, svc, cRaw) && !isCountryHidden(walletConfig, cRaw);
+    return !isServiceCountryHidden(walletConfig, svc, cRaw);
   }) || null;
   const groups = new Map();
   const pastGroups = new Map();
@@ -2449,16 +2547,18 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     let total = 0;
     for (const [c, cnt] of Object.entries(cmap || {})) {
       const nCnt = Number(cnt || 0);
-      if (nCnt > 0 && !isServiceCountryHidden(walletConfig, ns, c) && !isCountryHidden(walletConfig, c)) {
+      if (nCnt > 0 && !isServiceCountryHidden(walletConfig, ns, c)) {
         normSummary[ns][c] = (normSummary[ns][c] || 0) + nCnt;
         total += nCnt;
       }
     }
     if (total > 0) svcSet.add(ns);
   }
+  const normBase = (v) => (splitCountryProvider(v)[0] || String(v || "")).replace(/^\+/, "");
   const hasStockFor = (baseCountry, svc) => {
     const sMap = normSummary[svc] || {};
-    return Object.entries(sMap).some(([k, cnt]) => Number(cnt || 0) > 0 && (splitCountryProvider(k)[0] || k) === baseCountry);
+    const bNorm = normBase(baseCountry);
+    return Object.entries(sMap).some(([k, cnt]) => Number(cnt || 0) > 0 && normBase(k) === bNorm);
   };
   const ensurePastRow = (baseCountry, svc) => {
     let prow = pastGroups.get(`${baseCountry}|${svc}`);
@@ -2489,11 +2589,10 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   for (const ev of events) {
     const cRaw = String(ev.country || "unknown");
     const svc = normalizeServiceName(ev.service || "Unknown");
-    if (isServiceCountryHidden(walletConfig, svc, cRaw) || isCountryHidden(walletConfig, cRaw)) continue;
+    if (isServiceCountryHidden(walletConfig, svc, cRaw)) continue;
     const ts = Number(ev.ts || 0);
     if (!latestEv || ts >= Number(latestEv.ts || 0)) latestEv = ev;
-    const [dial] = splitCountryProvider(cRaw);
-    const baseCountry = dial || cRaw;
+    const baseCountry = normBase(cRaw);
     const gKey = `${baseCountry}|${svc}`;
 
     let stockKey = "", hasStock = false;
@@ -2501,7 +2600,7 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     if (Number(sMap[cRaw] || 0) > 0) {
       stockKey = cRaw; hasStock = true;
     } else {
-      const matchStock = Object.entries(sMap).find(([k, cnt]) => Number(cnt || 0) > 0 && (splitCountryProvider(k)[0] || k) === baseCountry);
+      const matchStock = Object.entries(sMap).find(([k, cnt]) => Number(cnt || 0) > 0 && normBase(k) === baseCountry);
       if (matchStock) { stockKey = matchStock[0]; hasStock = true; }
     }
 
@@ -2509,8 +2608,8 @@ async function getTrafficAppData(db, walletConfig, platforms) {
       if (ts < todayStartUtc) continue;
       let row = groups.get(gKey);
       if (!row) {
-        const iso = (DIAL_TO_ISO[String(dial)] || "").toLowerCase();
-        const totalStk = Object.entries(sMap).filter(([k]) => (splitCountryProvider(k)[0] || k) === baseCountry).reduce((a, [, v]) => a + Number(v || 0), 0);
+        const iso = (DIAL_TO_ISO[String(baseCountry)] || "").toLowerCase();
+        const totalStk = Object.entries(sMap).filter(([k]) => normBase(k) === baseCountry).reduce((a, [, v]) => a + Number(v || 0), 0);
         row = {
           country: stockKey,
           dial: baseCountry,
@@ -2556,8 +2655,8 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   for (const r of (allEvRes?.results || [])) {
     const cRaw = String(r.country || "unknown");
     const svc = normalizeServiceName(r.service || "Unknown");
-    if (!cRaw || cRaw === "unknown" || isServiceCountryHidden(walletConfig, svc, cRaw) || isCountryHidden(walletConfig, cRaw)) continue;
-    const baseC = splitCountryProvider(cRaw)[0] || cRaw;
+    if (!cRaw || cRaw === "unknown" || isServiceCountryHidden(walletConfig, svc, cRaw)) continue;
+    const baseC = normBase(cRaw);
     if (hasStockFor(baseC, svc)) continue;
     const prow = ensurePastRow(baseC, svc);
     prow.count = Math.max(prow.count, Number(r.cnt || 0));
@@ -2569,8 +2668,8 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   for (const r of (soldRes?.results || [])) {
     const cRaw = String(r.country || "");
     const svc = normalizeServiceName(r.service || "Unknown");
-    if (!cRaw || isServiceCountryHidden(walletConfig, svc, cRaw) || isCountryHidden(walletConfig, cRaw)) continue;
-    const baseC = splitCountryProvider(cRaw)[0] || cRaw;
+    if (!cRaw || isServiceCountryHidden(walletConfig, svc, cRaw)) continue;
+    const baseC = normBase(cRaw);
     if (hasStockFor(baseC, svc)) continue;
     const prow = ensurePastRow(baseC, svc);
     prow.sold_count += Number(r.cnt || 0);
@@ -2582,8 +2681,8 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   for (const item of Object.values(stockHist || {})) {
     if (!item || !item.country || !item.service) continue;
     const svc = normalizeServiceName(item.service);
-    const baseC = splitCountryProvider(item.country)[0] || String(item.country);
-    if (isServiceCountryHidden(walletConfig, svc, baseC) || isCountryHidden(walletConfig, baseC)) continue;
+    const baseC = normBase(item.country);
+    if (isServiceCountryHidden(walletConfig, svc, baseC)) continue;
     if (hasStockFor(baseC, svc)) continue;
     const prow = ensurePastRow(baseC, svc);
     prow.added_count = Math.max(prow.added_count, Number(item.added_count || 0));
@@ -2596,7 +2695,7 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     const byBase = new Map();
     for (const [cRaw, cnt] of Object.entries(cMap)) {
       if (Number(cnt || 0) <= 0) continue;
-      const baseC = splitCountryProvider(cRaw)[0] || cRaw;
+      const baseC = normBase(cRaw);
       const cur = byBase.get(baseC) || { stockKey: cRaw, total: 0 };
       cur.total += Number(cnt || 0);
       byBase.set(baseC, cur);
@@ -3133,9 +3232,10 @@ async function tryNow(btnEl, svc, country){
 }
 async function loadTraffic(manual){
   try{
-    const res = await fetch("/api/traffic");
+    const res = await fetch("/api/traffic", { cache: "no-store" });
     const data = await res.json();
     if (!data.ok) {
+      if (!cachedData) document.getElementById("todayBox").innerHTML = '<div class="empty-box">' + esc(data.error || "Unable to load traffic. Tap 🔄 to retry.") + '</div>';
       if (manual) showToast(data.error || "Failed to refresh");
       return;
     }
@@ -3688,8 +3788,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   if (update.callback_query && ctx?.waitUntil) {
     ctx.waitUntil(tg.answerCallbackQuery(update.callback_query.id).catch(() => {}));
   }
+  const cbData = update.callback_query?.data || "";
+  const msgText = update.message?.text || "";
+  const needSummary = cbData === "get_number" || cbData.startsWith("svc|") || cbData.startsWith("country_list|") || cbData.startsWith("cty|") || cbData.startsWith("refresh|") || cbData === "bulk_menu" || msgText.includes("𝐆𝐞𝐭 𝐍𝐮𝐦𝐛𝐞𝐫") || msgText.toUpperCase().includes("GET NUMBER");
   const actorUid = update.callback_query?.from?.id || update.message?.from?.id || null;
-  await db.preloadCore(actorUid);
+  await db.preloadCore(actorUid, needSummary);
   const walletConfig = await db.getWalletConfig(), platforms = await db.getPlatforms();
 
   // Ban check for non-admin users
@@ -3717,7 +3820,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.sendMessage(chatId, "✅ <b>Verified!</b> Welcome to the bot.", { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), canShowClaimBonus(jUser, walletConfig), globalThis._appOrigin, uid) });
       return new Response("OK");
     }
-    if (!(await ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig))) return new Response("OK");
+    if (!(await ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig, ctx))) return new Response("OK");
     if (data === "get_number") {
       const sum = await db.getAllNumbersSummary();
       await tg.safeEditMessage(chatId, msgId, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, servicesKbAvailable(sum, walletConfig, platforms));
@@ -4456,13 +4559,42 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data === "adm_menu_numbers") {
         const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
         const snOn = walletConfig.stock_notify_enabled !== false;
-        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)\n🔔 <b>Auto Stock Notify All Users:</b> ${snOn ? "ON ✅" : "OFF ❌"}`, numbersMenuKb(walletConfig));
+        const numLimit = getCountryNumberLimit(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n🔢 <b>Numbers Per Click:</b> <b>${numLimit}</b> number(s)\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)\n🔔 <b>Auto Stock Notify All Users:</b> ${snOn ? "ON ✅" : "OFF ❌"}`, numbersMenuKb(walletConfig));
+      } else if (data === "adm_num_limit_menu") {
+        const curLim = getCountryNumberLimit(walletConfig);
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_num_limit" }; await db.saveUser(uid, u); }
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `🔢 <b>Numbers Per Click Setup</b>\n\n• <b>Current:</b> <b>${curLim}</b> number(s) per Get Number / Change click\n\nইউজার যখন <b>Get Number</b> বাটনে ক্লিক করে দেশ নির্বাচন করবে, একসাথে কয়টি নাম্বার যাবে তা নিচের বাটন থেকে বাছাই করুন অথবা নিজের সংখ্যা লিখে পাঠান (১–২০, বাতিল করতে /cancel):`,
+          ikb([
+            [1, 2, 3].map((v) => btn(`${v === curLim ? "✅ " : ""}${v} Number${v > 1 ? "s" : ""}`, { callback_data: `adm_num_limit_val|${v}`, style: v === curLim ? "success" : "primary" })),
+            [4, 5].map((v) => btn(`${v === curLim ? "✅ " : ""}${v} Numbers`, { callback_data: `adm_num_limit_val|${v}`, style: v === curLim ? "success" : "primary" })),
+            [btn("✏️ Custom Number", { callback_data: "adm_set_num_limit", style: "primary" }), btn("🔙 Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          ])
+        );
+      } else if (data.startsWith("adm_num_limit_val|")) {
+        const val = Math.max(1, Math.min(20, parseInt(data.split("|")[1], 10) || 2));
+        walletConfig.default_number_limit = val;
+        walletConfig.num_limit_explicit = true;
+        await db.saveWalletConfig(walletConfig);
+        const au = await db.getUser(uid); if (au?.pending_action) { au.pending_action = null; await db.saveUser(uid, au); }
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `✅ <b>Numbers Per Click Updated!</b>\n\nএখন থেকে ইউজার <b>Get Number</b>-এ ক্লিক করলে একসাথে <b>${val}টি নাম্বার</b> পাবে।`,
+          ikb([[btn("🔢 Change Again", { callback_data: "adm_num_limit_menu", style: "primary" }), btn("📱 Numbers Management", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
+        );
+      } else if (data === "adm_set_num_limit") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_num_limit" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `🔢 Enter how many numbers a user receives per click (current: <b>${getCountryNumberLimit(walletConfig)}</b>, enter <code>1</code>–<code>20</code> or /cancel):`);
       } else if (data === "adm_toggle_stock_notify") {
         walletConfig.stock_notify_enabled = !(walletConfig.stock_notify_enabled !== false);
         await db.saveWalletConfig(walletConfig);
         const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
         const snOn = walletConfig.stock_notify_enabled !== false;
-        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n🔔 Auto Stock Notification turned <b>${snOn ? "ON ✅" : "OFF ❌"}</b>!\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)`, numbersMenuKb(walletConfig));
+        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n🔔 Auto Stock Notification turned <b>${snOn ? "ON ✅" : "OFF ❌"}</b>!\n🔢 <b>Numbers Per Click:</b> <b>${getCountryNumberLimit(walletConfig)}</b>\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)`, numbersMenuKb(walletConfig));
       } else if (data === "adm_set_hold_time") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_hold_time" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `⏳ Enter new <b>Number Hold Time</b> in minutes (current: <b>${Math.round(getHoldSeconds(walletConfig) / 60)}M</b>, e.g. <code>30</code> or <code>60</code>):\n\nSend /cancel to abort.`);
@@ -4574,8 +4706,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const cfg = getLeaderboardConfig(lb);
         const now = nowTs();
         const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
-        const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
-        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey, yesterdayKey]);
+        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey]);
         const todayStats = lb.daily_stats?.[todayKey] || {};
         const todayOtps = Math.max(
           Object.values(todayStats).reduce((s, v) => s + Number(v || 0), 0),
@@ -4713,8 +4844,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const cfg = getLeaderboardConfig(lb);
         const now = nowTs();
         const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
-        const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
-        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey, yesterdayKey]);
+        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey]);
         const todayOtps = Math.max(
           Object.values(lb.daily_stats?.[todayKey] || {}).reduce((s, v) => s + Number(v || 0), 0),
           Object.values(lb.daily_service_payouts?.[todayKey] || {}).reduce((s, d) => s + Number(d?.otps || 0), 0)
@@ -4722,15 +4852,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
         const autoPct = cfg.auto_pool_percent;
         const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
-        const yOtps = Math.max(
-          Object.values(lb.daily_stats?.[yesterdayKey] || {}).reduce((s, v) => s + Number(v || 0), 0),
-          Object.values(lb.daily_service_payouts?.[yesterdayKey] || {}).reduce((s, d) => s + Number(d?.otps || 0), 0)
-        );
-        const yPayout = Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0));
-        const yShare = Number(((yPayout * autoPct) / 100).toFixed(2));
         const qRow = [];
         if (todayShare > 0) qRow.push(btn(`⚡ Use Today ${autoPct}% (৳${todayShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|set", style: "success" }));
-        if (yShare > 0) qRow.push(btn(`📅 Use Yday ${autoPct}% (৳${yShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|yday", style: "primary" }));
         const rows = [];
         if (qRow.length) rows.push(qRow);
         rows.push([
@@ -4745,13 +4868,12 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           btn("📊 Today OTP Breakdown", { callback_data: "adm_lb_today_otp_report", style: "primary" }),
           btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back }),
         ]);
-        const yLine = yOtps > 0 ? `\n• <b>Yesterday (${yesterdayKey}):</b> ${yOtps} OTPs • Paid ${fmtDualCurrency(yPayout, "BDT", walletConfig)} → <b>${autoPct}%:</b> ${fmtDualCurrency(yShare, "BDT", walletConfig)}` : "";
         await tg.safeEditMessage(
           chatId,
           msgId,
           `💰 <b>Bonus Pool &amp; Today OTP Calc</b>\n\n`
           + `• <b>Active Pool:</b> ${cfg.bonus_pool > 0 ? fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig) : `<i>⏳ ${escapeHtml(cfg.pending_text)} (Live ${formatLiveTime12h(cfg.auto_live_time)} BD)</i>`}\n`
-          + `• <b>Today (${todayKey}):</b> ${todayOtps} OTPs • Paid ${fmtDualCurrency(todayPayout, "BDT", walletConfig)} → <b>${autoPct}%:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}${yLine}\n`
+          + `• <b>Today (${todayKey}):</b> ${todayOtps} OTPs • Paid ${fmtDualCurrency(todayPayout, "BDT", walletConfig)} → <b>${autoPct}%:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}\n`
           + `• <b>Pending Text</b> <i>(বোনাসের আগে)</i>: <i>${escapeHtml(cfg.pending_text)}</i>\n`
           + `• <b>Counting Text</b> <i>(বোনাসের পর)</i>: <i>${escapeHtml(cfg.counting_text)}</i>`,
           ikb(rows)
@@ -4784,8 +4906,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const cfg = getLeaderboardConfig(lb);
         const now = nowTs();
         const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
-        const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
-        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey, yesterdayKey]);
+        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey]);
         const autoPct = cfg.auto_pool_percent;
         const todayOtps = Math.max(
           Object.values(lb.daily_stats?.[todayKey] || {}).reduce((s, v) => s + Number(v || 0), 0),
@@ -4793,12 +4914,6 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         );
         const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
         const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
-        const yOtps = Math.max(
-          Object.values(lb.daily_stats?.[yesterdayKey] || {}).reduce((s, v) => s + Number(v || 0), 0),
-          Object.values(lb.daily_service_payouts?.[yesterdayKey] || {}).reduce((s, d) => s + Number(d?.otps || 0), 0)
-        );
-        const yPayout = Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0));
-        const yShare = Number(((yPayout * autoPct) / 100).toFixed(2));
         const svcMap = lb.daily_service_payouts?.[todayKey] || {};
         const svcLines = Object.entries(svcMap).sort((a, b) => (b[1]?.payout || 0) - (a[1]?.payout || 0)).map(([s, d]) => {
           const sp = Number(d?.payout || 0), sc = Number(d?.otps || 0);
@@ -4812,9 +4927,6 @@ async function handleTelegramUpdate(update, env, ctx = null) {
             btn(`⚡ Set Pool = ৳${todayShare.toFixed(2)}`, { callback_data: "adm_lb_apply_pool|set", style: "primary" }),
           ]);
         }
-        if (yShare > 0) {
-          rows.push([btn(`📅 Set Pool = Yesterday ${autoPct}% (৳${yShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|yday", style: "primary" })]);
-        }
         rows.push([btn(`📈 Change Pool % (${autoPct}%)`, { callback_data: "adm_lb_set_auto_pct", style: "primary" }), btn("🔄 Refresh", { callback_data: "adm_lb_today_otp_report", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh })]);
         rows.push([btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(
@@ -4826,7 +4938,6 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           + `• <b>Total OTP Payout:</b> ${fmtDualCurrency(todayPayout, "BDT", walletConfig)}\n`
           + `• <b>${autoPct}% Bonus Share:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}\n\n`
           + `<b>🏷️ Service Breakdown (Today):</b>\n${svcLines.length ? svcLines.join("\n") : "<i>No OTP payouts recorded today yet.</i>"}\n\n`
-          + `📅 <b>Yesterday (<code>${yesterdayKey}</code>):</b> ${yOtps} OTPs • Paid ৳${yPayout.toFixed(2)} • <b>${autoPct}%:</b> ৳${yShare.toFixed(2)}\n`
           + `🎁 <b>Current Active Today Pool:</b> ${cfg.bonus_pool > 0 ? fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig) : `<i>⏳ ${escapeHtml(cfg.pending_text)} (Live ${formatLiveTime12h(cfg.auto_live_time)} BD)</i>`}\n`
           + `⏰ <b>Daily Auto Live Time:</b> <b>${formatLiveTime12h(cfg.auto_live_time)} BD</b>\n\n`
           + `<i>Auto Mode ${cfg.auto_pool_enabled ? `ON: ${formatLiveTime12h(cfg.auto_live_time)} BD-র আগে পেন্ডিং মেসেজ দেখাবে ও ঠিক ${formatLiveTime12h(cfg.auto_live_time)}-এ আজকের ${autoPct}% অটো লাইভ হবে` : "OFF (ম্যানুয়াল মোড)"}।</i>`,
@@ -4920,14 +5031,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const cfg = getLeaderboardConfig(lb);
         const now = nowTs();
         const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
-        const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
-        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey, yesterdayKey]);
-        const refKey = mode === "yday" ? yesterdayKey : todayKey;
-        const basePayout = Math.max(0, Number(lb.daily_payouts?.[refKey] || 0));
+        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey]);
+        const basePayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
         const share = Number(((basePayout * cfg.auto_pool_percent) / 100).toFixed(2));
         if (mode === "add") lb.settings.bonus_pool = Number((cfg.bonus_pool + share).toFixed(2));
         else lb.settings.bonus_pool = share;
         lb.settings.pool_set_day = lb.settings.bonus_pool > 0 ? todayKey : "";
+        delete lb.settings.pool_source;
         await db.saveLeaderboard(lb);
         const au = await db.getUser(uid); if (au?.pending_action) { au.pending_action = null; await db.saveUser(uid, au); }
         await tg.safeEditMessage(
@@ -4984,23 +5094,18 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const cfg = getLeaderboardConfig(lb);
         const now = nowTs();
         const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
-        const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
-        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey, yesterdayKey]);
+        await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey]);
         const autoPct = cfg.auto_pool_percent;
         const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
         const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
-        const yPayout = Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0));
-        const yShare = Number(((yPayout * autoPct) / 100).toFixed(2));
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_pool" }; await db.saveUser(uid, u); }
         const qBtns = [];
         if (todayShare > 0) qBtns.push(btn(`⚡ Use Today ${autoPct}% (৳${todayShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|set", style: "success" }));
-        if (yShare > 0) qBtns.push(btn(`📅 Use Yesterday ${autoPct}% (৳${yShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|yday", style: "primary" }));
         await tg.sendMessage(
           chatId,
           `💰 <b>Set Bonus Pool (BDT)</b>\n\n`
-          + `📊 <b>Suggested (${autoPct}% of OTP Payouts):</b>\n`
-          + `• Today (<code>${todayKey}</code>): ${fmtDualCurrency(todayShare, "BDT", walletConfig)} <i>(from ৳${todayPayout.toFixed(2)})</i>\n`
-          + `• Yesterday (<code>${yesterdayKey}</code>): ${fmtDualCurrency(yShare, "BDT", walletConfig)} <i>(from ৳${yPayout.toFixed(2)})</i>\n\n`
+          + `📊 <b>Suggested (${autoPct}% of Today's OTP Payouts):</b>\n`
+          + `• Today (<code>${todayKey}</code>): ${fmtDualCurrency(todayShare, "BDT", walletConfig)} <i>(from ৳${todayPayout.toFixed(2)})</i>\n\n`
           + `নিচের বাটনে ট্যাপ করে সরাসরি সেট করতে পারেন, অথবা নিজের ইচ্ছামতো কম-বেশি যেকোনো BDT অ্যামাউন্ট লিখে পাঠান (যেমন <code>500</code>, বা পেন্ডিং রাখতে <code>0</code>):\n\nSend /cancel to abort.`,
           qBtns.length ? { reply_markup: ikb([qBtns]) } : {}
         );
@@ -5440,7 +5545,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
 
   // Reply-keyboard buttons
   if (text.includes("𝐆𝐞𝐭 𝐍𝐮𝐦𝐛𝐞𝐫") || text.toUpperCase().includes("GET NUMBER")) {
-    if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
+    if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx))) return new Response("OK");
     await tg.sendMessage(chatId, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, { reply_markup: servicesKbAvailable(await db.getAllNumbersSummary(), walletConfig, platforms) });
     return new Response("OK");
   }
@@ -5690,6 +5795,17 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Number Hold Time updated to <b>${val} minute(s)</b>!`, { reply_markup: ikb([[btn("📱 Numbers Management", { callback_data: "adm_menu_numbers" })]]) });
+  } else if (pa.action === "adm_set_num_limit" && isAdminUser(uid, env, walletConfig)) {
+    const val = parseInt(text.trim(), 10);
+    if (isNaN(val) || val < 1 || val > 20) {
+      await tg.sendMessage(chatId, "❌ Invalid count. Enter a number between <code>1</code> and <code>20</code> (e.g. <code>1</code>, <code>2</code> or <code>3</code>), or /cancel.");
+      return new Response("OK");
+    }
+    walletConfig.default_number_limit = val;
+    walletConfig.num_limit_explicit = true;
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ Numbers Per Click updated to <b>${val} number(s)</b>!\n\nএখন থেকে ইউজার গেট নাম্বারে ক্লিক করলে একসাথে <b>${val}টি নাম্বার</b> পাবে।`, { reply_markup: ikb([[btn("🔢 Numbers / Click", { callback_data: "adm_num_limit_menu", style: "primary" }), btn("📱 Numbers Management", { callback_data: "adm_menu_numbers" })]]) });
   } else if (pa.action === "adm_set_min_wd" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text);
     if (isNaN(val) || val < 0) { await tg.sendMessage(chatId, "❌ Invalid amount. Enter a valid number (e.g. <code>50</code>) or /cancel."); return new Response("OK"); }
@@ -6224,17 +6340,21 @@ export default {
 
     if (path === "/api/traffic") {
       if (!env.DB) return new Response(JSON.stringify({ ok: false, error: "Missing DB" }), { status: 500, headers: { "Content-Type": "application/json" } });
-      const nowMs = Date.now(), tc = globalThis._trafficApiCache;
-      if (tc && (nowMs - tc.ts < 8000)) {
-        return new Response(tc.json, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      try {
+        const nowMs = Date.now(), tc = globalThis._trafficApiCache;
+        if (tc && (nowMs - tc.ts < 3000)) {
+          return new Response(tc.json, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+        }
+        const db = new BotDB(env.DB);
+        await db.preloadCore();
+        const [walletConfig, platforms] = await Promise.all([db.getWalletConfig(), db.getPlatforms()]);
+        const data = await getTrafficAppData(db, walletConfig, platforms);
+        const json = JSON.stringify(data);
+        globalThis._trafficApiCache = { ts: nowMs, json };
+        return new Response(json, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      } catch (e) {
+        return new Response(JSON.stringify({ ok: false, error: e?.message || "Traffic load error" }), { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
       }
-      const db = new BotDB(env.DB);
-      await db.preloadCore();
-      const [walletConfig, platforms] = await Promise.all([db.getWalletConfig(), db.getPlatforms()]);
-      const data = await getTrafficAppData(db, walletConfig, platforms);
-      const json = JSON.stringify(data);
-      globalThis._trafficApiCache = { ts: nowMs, json };
-      return new Response(json, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
 
     if (request.method === "POST" && path === "/api/traffic-try") {
