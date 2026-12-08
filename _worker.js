@@ -816,13 +816,15 @@ function hasPermission(userId, perm, env, walletConfig) {
 function autoClassifyButtonStyle(text, cb = null) {
   if (!text) return "primary";
   const tStr = String(text), tLow = tStr.toLowerCase(), cLow = String(cb || "").toLowerCase();
-  const danger = ["🔙", "❌", "🗑", "⛔", "🚫", "🔴", "back", "cancel", "delete", "remove", "reject", "ban", "clear", "reset", "close", "off", "disable", "noop", "no numbers", "পিছনে", "বাতিল", "মুছুন", "বন্ধ"];
-  if (danger.some((i) => tLow.includes(i) || tStr.includes(i))) return "danger";
+  const dangerIcons = ["🔙", "❌", "🗑", "⛔", "🚫", "🔴", "পিছনে", "বাতিল", "মুছুন", "বন্ধ"];
+  if (dangerIcons.some((i) => tLow.includes(i) || tStr.includes(i))) return "danger";
+  if (/\b(?:back|cancel|delete|remove|reject|ban|clear|reset|close|off|disable|no numbers)\b/i.test(tStr) && !/\badd\/remove\b/i.test(tStr)) return "danger";
   if (["_del", "del_", "_back", "back_", "cancel", "_remove", "remove_", "_reject", "reject_", "_ban", "_clear", "noop"].some((i) => cLow.includes(i))) return "danger";
   const cleanNum = tStr.replace(/[^\d+]/g, "");
   if (cleanNum.startsWith("+") || (/^\d+$/.test(cleanNum) && cleanNum.length >= 7)) return "success";
-  const success = ["✅", "🟢", "🎁", "💵", "💰", "➕", "confirm", "claim", "approve", "accept", "save", "add", "create", "withdraw", "get number", "pay", "enable", "start", "yes", "নিশ্চিত", "ক্লেইম", "উত্তোলন", "𝐆𝐞𝐭 𝐍𝐮𝐦𝐛𝐞𝐫"];
-  if (success.some((i) => tLow.includes(i) || tStr.includes(i))) return "success";
+  const successIcons = ["✅", "🟢", "🎁", "💵", "💰", "➕", "নিশ্চিত", "ক্লেইম", "উত্তোলন", "𝐆𝐞𝐭 𝐍𝐮𝐦𝐛𝐞𝐫"];
+  if (successIcons.some((i) => tLow.includes(i) || tStr.includes(i))) return "success";
+  if (/\b(?:confirm|claim|approve|accept|save|add|create|withdraw|get number|pay|enable|start|yes)\b/i.test(tStr)) return "success";
   if (["confirm", "claim", "approve", "save", "withdraw", "get_", "add_", "check_join"].some((i) => cLow.includes(i))) return "success";
   return "primary";
 }
@@ -936,19 +938,26 @@ class TelegramAPI {
             for (const eid of kbEmojiIds) badSet.add(eid);
           }
         } else {
-          r = await post({ ...cleanPayload, text: stripTgEmojiTags(cleanPayload.text), reply_markup: stripKb(cleanPayload.reply_markup, true, true) });
+          // Try stripping <tg-emoji> tags and custom button emojis FIRST while preserving button colors (style)!
+          r = await post({ ...cleanPayload, text: stripTgEmojiTags(cleanPayload.text), reply_markup: stripKb(cleanPayload.reply_markup, dropStyle, true) });
           if (r?.ok) {
-            globalThis._disableBtnStyle = true;
+            if (dropStyle) globalThis._disableBtnStyle = true;
             if (typeof cleanPayload.text === "string" && /<tg-emoji/i.test(cleanPayload.text)) globalThis._disableTgEmojiTags = true;
             if (kbEmojiIds.length) {
               const badSet = globalThis._badBtnEmojiIds || (globalThis._badBtnEmojiIds = new Set());
               for (const eid of kbEmojiIds) badSet.add(eid);
             }
+          } else {
+            r = await post({ ...cleanPayload, text: stripTgEmojiTags(cleanPayload.text), reply_markup: stripKb(cleanPayload.reply_markup, true, true) });
+            if (r?.ok) {
+              if (desc.includes("style")) globalThis._disableBtnStyle = true;
+              if (typeof cleanPayload.text === "string" && /<tg-emoji/i.test(cleanPayload.text)) globalThis._disableTgEmojiTags = true;
+            }
           }
         }
       }
       if (!r?.ok && /<tg-emoji/i.test(String(cleanPayload.text || ""))) {
-        r = await post({ ...cleanPayload, text: stripTgEmojiTags(cleanPayload.text), ...(cleanPayload.reply_markup ? { reply_markup: stripKb(cleanPayload.reply_markup, true, true) } : {}) });
+        r = await post({ ...cleanPayload, text: stripTgEmojiTags(cleanPayload.text), ...(cleanPayload.reply_markup ? { reply_markup: stripKb(cleanPayload.reply_markup, false, true) } : {}) });
         if (r?.ok) globalThis._disableTgEmojiTags = true;
       }
       if (!r?.ok && cleanPayload.parse_mode) {
@@ -1562,7 +1571,7 @@ function mainMenuKb(isAdmin = false, showClaimBonus = true, appOrigin = "", uid 
     ],
   ];
   if (isAdmin) {
-    rows[3].push({ text: "👑 Admin Panel" });
+    rows[3].push({ text: "👑 Admin Panel", style: "primary" });
   }
   return rkb(rows);
 }
@@ -1572,13 +1581,13 @@ function servicesKbAvailable(summary, walletConfig, platforms) {
     let total = 0;
     for (const [c, cnt] of Object.entries(cmap || {})) if (!isServiceCountryHidden(walletConfig, svc, c)) total += cnt;
     if (total > 0) {
-      const [bText, bOpts] = serviceBtnProps(svc, platforms, { callback_data: `svc|${svc}` });
+      const [bText, bOpts] = serviceBtnProps(svc, platforms, { callback_data: `svc|${svc}`, style: "primary" });
       buttons.push(btn(bText, bOpts));
     }
   }
   const rows = [];
   if (buttons.length) { for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2)); }
-  else rows.push([btn("🚫 No Numbers Available", { callback_data: "noop", icon_custom_emoji_id: CUSTOM_EMOJIS.trash })]);
+  else rows.push([btn("🚫 No Numbers Available", { callback_data: "noop", icon_custom_emoji_id: CUSTOM_EMOJIS.trash, style: "danger" })]);
   if (walletConfig?.bulk_system_enabled !== false) rows.push([btn("🟢 Bulk Number", { callback_data: "bulk_menu", style: "success" })]);
   return ikb(rows);
 }
@@ -1587,11 +1596,11 @@ function countriesKb(svc, cmap, walletConfig) {
   for (const c of Object.keys(cmap || {}).sort()) {
     if (isServiceCountryHidden(walletConfig, svc, c) || !(cmap[c] > 0)) continue;
     const flagEid = resolveCountryFlagEid(c, walletConfig);
-    buttons.push(btn(getCountryButtonLabel(c), { callback_data: `cty|${svc}|${c}`, ...(flagEid ? { icon_custom_emoji_id: flagEid } : {}) }));
+    buttons.push(btn(getCountryButtonLabel(c), { callback_data: `cty|${svc}|${c}`, ...(flagEid ? { icon_custom_emoji_id: flagEid } : {}), style: "primary" }));
   }
   const rows = [];
   for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
-  rows.push([btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  rows.push([btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back, style: "danger" })]);
   return ikb(rows);
 }
 function walletViewKb(walletConfig, user = null) {
@@ -1599,11 +1608,11 @@ function walletViewKb(walletConfig, user = null) {
   const cur = getUserCurrency(user, walletConfig);
   const curLabel = cur === "USD" ? "💱 Currency: 🇺🇸 USD ($) ⇄ BDT" : "💱 Currency: 🇧🇩 BDT (৳) ⇄ USD";
   const rows = [
-    [btn("💸 Withdraw", { callback_data: "withdraw_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.withdraw, style: "success" }), btn("⚙️ Set Wallet", { callback_data: "set_wallet_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.set_wallet })],
+    [btn("💸 Withdraw", { callback_data: "withdraw_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.withdraw, style: "success" }), btn("⚙️ Set Wallet", { callback_data: "set_wallet_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.set_wallet, style: "primary" })],
     ...(dualOn ? [[btn(curLabel, { callback_data: "toggle_currency|wallet", style: "primary" })]] : []),
-    [btn("👥 Referral", { callback_data: "referral_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.users }), btn("🔄 Refresh", { callback_data: "refresh_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh })],
+    [btn("👥 Referral", { callback_data: "referral_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.users, style: "primary" }), btn("🔄 Refresh", { callback_data: "refresh_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh, style: "primary" })],
   ];
-  if (walletConfig?.withdraw_tutorial_url) rows.push([btn("📺 Withdraw Tutorial", { url: walletConfig.withdraw_tutorial_url })]);
+  if (walletConfig?.withdraw_tutorial_url) rows.push([btn("📺 Withdraw Tutorial", { url: walletConfig.withdraw_tutorial_url, style: "primary" })]);
   return ikb(rows);
 }
 function adminWalletMenuPayload(walletConfig, statusNote = "") {
@@ -1626,36 +1635,36 @@ function numbersMenuKb(walletConfig = {}) {
   const numLimit = getCountryNumberLimit(walletConfig);
   return ikb([
     [btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" }), btn("➖ Remove Numbers", { callback_data: "adm_remove", style: "danger" })],
-    [btn("🌐 Services (Add/Remove)", { callback_data: "adm_platforms_menu", style: "primary" }), btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" })],
+    [btn("🌐 Services (Add/Remove)", { callback_data: "adm_platforms_menu", style: "primary" }), btn("🌍 Manage Countries", { callback_data: "adm_countries_menu", style: "primary" })],
     [btn(`🔢 Numbers / Click: ${numLimit}`, { callback_data: "adm_num_limit_menu", style: "success" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })],
     [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn("👥 OTP Group Link", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group, style: "primary" })],
     [btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" }), btn("🧹 Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })],
-    [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+    [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back, style: "danger" })],
   ]);
 }
 function adminPanelKb(uid, env, walletConfig) {
   const isSup = isSuperAdmin(uid, env), rows = [], m = [];
-  if (isSup) rows.push([btn("👑 Manage Admins (Super Admin)", { callback_data: "adm_manage_admins_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.shield })]);
+  if (isSup) rows.push([btn("👑 Manage Admins (Super Admin)", { callback_data: "adm_manage_admins_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.shield, style: "primary" })]);
   if (isSup || hasPermission(uid, "numbers", env, walletConfig) || hasPermission(uid, "filter", env, walletConfig)) {
-    m.push(btn("📱 Numbers Management", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.mobile }));
-    m.push(btn("🟢 Bulk Number Manage", { callback_data: "adm_bulk_settings_menu" }));
+    m.push(btn("📱 Numbers Management", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.mobile, style: "success" }));
+    m.push(btn("🟢 Bulk Number Manage", { callback_data: "adm_bulk_settings_menu", style: "success" }));
   }
   if (isSup || hasPermission(uid, "stats", env, walletConfig) || isAdminUser(uid, env, walletConfig)) {
-    m.push(btn("📊 Traffic & Stats", { callback_data: "adm_menu_stats", icon_custom_emoji_id: CUSTOM_EMOJIS.chart }));
-    m.push(btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.lb_trophy }));
+    m.push(btn("📊 Traffic & Stats", { callback_data: "adm_menu_stats", icon_custom_emoji_id: CUSTOM_EMOJIS.chart, style: "primary" }));
+    m.push(btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.lb_trophy, style: "primary" }));
   }
   if (isSup || hasPermission(uid, "wallet", env, walletConfig) || hasPermission(uid, "withdraw", env, walletConfig)) {
-    m.push(btn("💰 Wallet & Withdraw", { callback_data: "adm_menu_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.wallet }));
-    m.push(btn("🎁 Reward Management", { callback_data: "adm_reward_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.dollar }));
+    m.push(btn("💰 Wallet & Withdraw", { callback_data: "adm_menu_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.wallet, style: "success" }));
+    m.push(btn("🎁 Reward Management", { callback_data: "adm_reward_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.dollar, style: "primary" }));
   }
-  if (isSup || hasPermission(uid, "platforms", env, walletConfig)) m.push(btn("🌐 Services (Add/Remove)", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.folder }));
-  if (isSup || hasPermission(uid, "stats", env, walletConfig) || isAdminUser(uid, env, walletConfig)) m.push(btn("👥 User Management", { callback_data: "adm_menu_users", icon_custom_emoji_id: CUSTOM_EMOJIS.users }));
+  if (isSup || hasPermission(uid, "platforms", env, walletConfig)) m.push(btn("🌐 Services (Add/Remove)", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.folder, style: "primary" }));
+  if (isSup || hasPermission(uid, "stats", env, walletConfig) || isAdminUser(uid, env, walletConfig)) m.push(btn("👥 User Management", { callback_data: "adm_menu_users", icon_custom_emoji_id: CUSTOM_EMOJIS.users, style: "primary" }));
   if (isSup || hasPermission(uid, "broadcast", env, walletConfig)) {
-    m.push(btn("📢 Broadcast & Channels", { callback_data: "adm_menu_broadcast", icon_custom_emoji_id: CUSTOM_EMOJIS.broadcast }));
-    m.push(btn("🔒 Force Join Channels", { callback_data: "adm_channels_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.channel_settings }));
+    m.push(btn("📢 Broadcast & Channels", { callback_data: "adm_menu_broadcast", icon_custom_emoji_id: CUSTOM_EMOJIS.broadcast, style: "primary" }));
+    m.push(btn("🔒 Force Join Channels", { callback_data: "adm_channels_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.channel_settings, style: "primary" }));
   }
-  if (isSup || hasPermission(uid, "otp_inbox", env, walletConfig)) m.push(btn("📥 OTP System & Inbox", { callback_data: "adm_menu_otp", icon_custom_emoji_id: CUSTOM_EMOJIS.otp_settings }));
-  if (isSup || hasPermission(uid, "control", env, walletConfig)) m.push(btn("⚙️ System & Security", { callback_data: "adm_menu_system", icon_custom_emoji_id: CUSTOM_EMOJIS.shield }));
+  if (isSup || hasPermission(uid, "otp_inbox", env, walletConfig)) m.push(btn("📥 OTP System & Inbox", { callback_data: "adm_menu_otp", icon_custom_emoji_id: CUSTOM_EMOJIS.otp_settings, style: "success" }));
+  if (isSup || hasPermission(uid, "control", env, walletConfig)) m.push(btn("⚙️ System & Security", { callback_data: "adm_menu_system", icon_custom_emoji_id: CUSTOM_EMOJIS.shield, style: "primary" }));
   for (let i = 0; i < m.length; i += 2) rows.push(m.slice(i, i + 2));
   return ikb(rows);
 }
@@ -1824,8 +1833,8 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
     hasMore = Boolean(moreRows?.length);
   }
   const rowB = [];
-  if (hasMore) rowB.push(btn("🔄 Change", { callback_data: `refresh|${svc}|${ccode}`, icon_custom_emoji_id: "6282702779341346176" }));
-  rowB.push(btn("🌍 Country", { callback_data: `country_list|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.globe }));
+  if (hasMore) rowB.push(btn("🔄 Change", { callback_data: `refresh|${svc}|${ccode}`, icon_custom_emoji_id: "6282702779341346176", style: "primary" }));
+  rowB.push(btn("🌍 Country", { callback_data: `country_list|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.globe, style: "primary" }));
   rows.push(rowB);
   const otpGroupUrl = String(walletConfig?.channel_logs?.otp_group?.channel_url || "").trim();
   const showOtpGroup = /^https?:\/\//i.test(otpGroupUrl) && walletConfig?.show_otp_group_btn !== false;
@@ -4187,9 +4196,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           return btn(nextNum, { copy_text: nextNum, icon_custom_emoji_id: CUSTOM_EMOJIS.number_copy, style: "success" });
         }
         const cloned = { ...b };
-        if (cloned.callback_data === "user_check_otp" && !cloned.style) cloned.style = "primary";
-        if (cloned.url && String(cloned.text || "").includes("OTP Group") && !cloned.style) cloned.style = "primary";
-        if (cloned.url && String(cloned.text || "").includes("Method video") && !cloned.style) cloned.style = "primary";
+        if (!cloned.style && !globalThis._disableBtnStyle) cloned.style = autoClassifyButtonStyle(cloned.text, cloned.callback_data);
         return cloned;
       }));
       await tg.call("editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: ikb(newRows) });
