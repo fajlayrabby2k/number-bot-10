@@ -301,7 +301,7 @@ const DEFAULT_WALLET_CONFIG = {
   oxapay: { api_key: "", currency: "POL", network: "POLYGON", callback_url: "" },
   manual_withdraw: { enabled: true, min_amount: 10.0, instructions: "Send Bkash number to receive manual payment." },
   auto_withdraw_limit_per_day: 3, withdraw_tutorial_url: "",
-  hidden_numbers: {}, stock_notify_enabled: true, use_custom_emojis: true, live_traffic_minutes: 60, live_traffic_window: 15, live_traffic_fast: 6, live_traffic_med: 3, live_traffic_mode: 1, live_traffic_show_time: true,
+  hidden_numbers: {}, stock_notify_enabled: true, use_custom_emojis: true, live_traffic_minutes: 60, live_traffic_window: 60, live_traffic_fast: 6, live_traffic_med: 3, live_traffic_mode: 1, live_traffic_show_time: true,
   external_traffic_api: { enabled: true, url: "", last_sync: 0, last_count: 0 },
   withdraw_methods: {
     Bkash: { min_withdraw: 10.0, emoji_id: "6237975191784266396" },
@@ -989,7 +989,7 @@ class BotDB {
     const cfg = await this.getKV("wallet_config", DEFAULT_WALLET_CONFIG);
     for (const [k, v] of Object.entries(DEFAULT_WALLET_CONFIG)) if (cfg[k] === undefined) cfg[k] = JSON.parse(JSON.stringify(v));
     if (!cfg.num_limit_explicit && Number(cfg.default_number_limit) === 3) cfg.default_number_limit = NUMBERS_PER_REQUEST;
-    if (!cfg.ts_window_explicit && Number(cfg.live_traffic_window) === 10) cfg.live_traffic_window = 15;
+    if (!cfg.ts_window_60_init) cfg.live_traffic_window = 60;
     if (Array.isArray(cfg.custom_countries)) {
       for (const c of cfg.custom_countries) if (c?.code && c?.name) COUNTRY_MAP[String(c.code)] = c.name;
     }
@@ -2496,7 +2496,7 @@ function trafficViewKb(appOrigin = "", plain = false, uid = "") {
 }
 
 function getTrafficSpeedConfig(walletConfig = {}) {
-  const windowMins = Math.max(1, Math.min(120, Math.round(Number(walletConfig?.live_traffic_window ?? 15))));
+  const windowMins = Math.max(1, Math.min(120, Math.round(Number(walletConfig?.live_traffic_window ?? 60))));
   const fastMin = Math.max(2, Math.round(Number(walletConfig?.live_traffic_fast ?? 6)));
   const medMin = Math.max(1, Math.min(fastMin - 1, Math.round(Number(walletConfig?.live_traffic_med ?? 3))));
   return { windowMins, fastMin, medMin };
@@ -2542,19 +2542,26 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   const svcSet = new Set();
   const pastSvcSet = new Set();
   const normSummary = {};
+  const normSvcCanon = new Map();
   for (const [sName, cmap] of Object.entries(summary || {})) {
     const ns = normalizeServiceName(sName);
-    if (!normSummary[ns]) normSummary[ns] = {};
+    const canon = normSvcCanon.get(ns.toLowerCase()) || ns;
+    normSvcCanon.set(ns.toLowerCase(), canon);
+    if (!normSummary[canon]) normSummary[canon] = {};
     let total = 0;
     for (const [c, cnt] of Object.entries(cmap || {})) {
       const nCnt = Number(cnt || 0);
-      if (nCnt > 0 && !isServiceCountryHidden(walletConfig, ns, c)) {
-        normSummary[ns][c] = (normSummary[ns][c] || 0) + nCnt;
+      if (nCnt > 0 && !isServiceCountryHidden(walletConfig, canon, c) && !isServiceCountryHidden(walletConfig, sName, c)) {
+        normSummary[canon][c] = (normSummary[canon][c] || 0) + nCnt;
         total += nCnt;
       }
     }
-    if (total > 0) svcSet.add(ns);
+    if (total > 0) svcSet.add(canon);
   }
+  const resolveCanonSvc = (raw) => {
+    const ns = normalizeServiceName(raw || "Unknown");
+    return normSvcCanon.get(ns.toLowerCase()) || ns;
+  };
   const normBase = (v) => (splitCountryProvider(v)[0] || String(v || "")).replace(/^\+/, "");
   const hasStockFor = (baseCountry, svc) => {
     const sMap = normSummary[svc] || {};
@@ -2589,7 +2596,7 @@ async function getTrafficAppData(db, walletConfig, platforms) {
 
   for (const ev of events) {
     const cRaw = String(ev.country || "unknown");
-    const svc = normalizeServiceName(ev.service || "Unknown");
+    const svc = resolveCanonSvc(ev.service);
     if (isServiceCountryHidden(walletConfig, svc, cRaw)) continue;
     const ts = Number(ev.ts || 0);
     if (!latestEv || ts >= Number(latestEv.ts || 0)) latestEv = ev;
@@ -2655,7 +2662,7 @@ async function getTrafficAppData(db, walletConfig, platforms) {
 
   for (const r of (allEvRes?.results || [])) {
     const cRaw = String(r.country || "unknown");
-    const svc = normalizeServiceName(r.service || "Unknown");
+    const svc = resolveCanonSvc(r.service);
     if (!cRaw || cRaw === "unknown" || isServiceCountryHidden(walletConfig, svc, cRaw)) continue;
     const baseC = normBase(cRaw);
     if (hasStockFor(baseC, svc)) continue;
@@ -2668,7 +2675,7 @@ async function getTrafficAppData(db, walletConfig, platforms) {
 
   for (const r of (soldRes?.results || [])) {
     const cRaw = String(r.country || "");
-    const svc = normalizeServiceName(r.service || "Unknown");
+    const svc = resolveCanonSvc(r.service);
     if (!cRaw || isServiceCountryHidden(walletConfig, svc, cRaw)) continue;
     const baseC = normBase(cRaw);
     if (hasStockFor(baseC, svc)) continue;
@@ -2961,7 +2968,7 @@ function renderTrafficAppHtml() {
 
   <div class="sec-hdr">
     <div class="sec-l"><span class="tk-dot" style="width:10px;height:10px"></span> Live now</div>
-    <div class="sec-r">tap Get Number to start</div>
+    <div class="sec-r" id="liveWinNote">tap Get Number to start</div>
   </div>
   <div id="liveBox">
     <div class="card"><div class="empty-box">No country is giving OTPs right now.<br>The moment one starts, it shows up here.</div></div>
@@ -3172,6 +3179,8 @@ function renderView(data){
   const todayC = activePlat === "ALL" ? (data.today_countries || 0) : new Set(todayRows.map((r) => r.dial)).size;
   const pastC = activePlat === "ALL" ? (data.past_countries || 0) : new Set(pastRows.map((r) => r.dial)).size;
   document.getElementById("liveCountries").textContent = liveC + (liveC === 1 ? " country" : " countries");
+  const winEl = document.getElementById("liveWinNote");
+  if (winEl) winEl.textContent = "Last " + (data.live_window_mins || 60) + "m • tap Get Number";
   document.getElementById("lastTime").textContent = data.last_otp_time || "—";
   document.getElementById("todayCnt").textContent = todayC + (todayC === 1 ? " country today" : " countries today");
   document.getElementById("pastCnt").textContent = pastC + (pastC === 1 ? " country finished" : " countries finished");
@@ -4673,7 +4682,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data.startsWith("adm_ts_val|")) {
         const [, field, rawV] = data.split("|");
         const val = Math.max(1, Math.round(parseFloat(rawV) || 1));
-        if (field === "window") { walletConfig.live_traffic_window = Math.min(120, val); walletConfig.ts_window_explicit = true; }
+        if (field === "window") { walletConfig.live_traffic_window = Math.min(120, val); walletConfig.ts_window_explicit = true; walletConfig.ts_window_60_init = true; }
         else if (field === "fast") {
           walletConfig.live_traffic_fast = Math.max(2, val);
           if (Number(walletConfig.live_traffic_med ?? 3) >= walletConfig.live_traffic_fast) walletConfig.live_traffic_med = Math.max(1, walletConfig.live_traffic_fast - 1);
@@ -4692,13 +4701,14 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           ikb([[btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" }), btn("🔙 Traffic & Stats", { callback_data: "adm_menu_stats", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
         );
       } else if (data === "adm_ts_reset") {
-        walletConfig.live_traffic_window = 15;
+        walletConfig.live_traffic_window = 60;
         walletConfig.ts_window_explicit = true;
+        walletConfig.ts_window_60_init = true;
         walletConfig.live_traffic_fast = 6;
         walletConfig.live_traffic_med = 3;
         await db.saveWalletConfig(walletConfig);
         globalThis._trafficApiCache = null;
-        await tg.safeEditMessage(chatId, msgId, `✅ Traffic speed settings reset to default:\n\n• ⏱️ Window: <b>15m</b> • 🟢 Fast: <b>6+</b> • 🔵 Medium: <b>3–5</b> • 🟡 Slow: <b>1–2</b>`, ikb([[btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" })]]));
+        await tg.safeEditMessage(chatId, msgId, `✅ Traffic speed settings reset to default:\n\n• ⏱️ Window: <b>60m</b> • 🟢 Fast: <b>6+</b> • 🔵 Medium: <b>3–5</b> • 🟡 Slow: <b>1–2</b>`, ikb([[btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" })]]));
       }
       else if (data === "adm_lb_settings_menu") {
         const pCtx = {};
@@ -6057,7 +6067,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.sendMessage(chatId, "❌ Invalid number. Enter a positive integer (e.g. <code>10</code> or <code>25</code>) or /cancel.");
       return new Response("OK");
     }
-    if (pa.field === "window") { walletConfig.live_traffic_window = Math.min(120, val); walletConfig.ts_window_explicit = true; }
+    if (pa.field === "window") { walletConfig.live_traffic_window = Math.min(120, val); walletConfig.ts_window_explicit = true; walletConfig.ts_window_60_init = true; }
     else if (pa.field === "fast") {
       walletConfig.live_traffic_fast = Math.max(2, val);
       if (Number(walletConfig.live_traffic_med ?? 3) >= walletConfig.live_traffic_fast) walletConfig.live_traffic_med = Math.max(1, walletConfig.live_traffic_fast - 1);
@@ -6347,7 +6357,13 @@ export default {
           return new Response(tc.json, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
         }
         const db = new BotDB(env.DB);
-        await db.preloadCore();
+        const [kvRows, platformsFallback] = await Promise.all([
+          db.d1.prepare("SELECT key, value FROM kv_store WHERE key IN ('wallet_config', 'platforms')").all().catch(() => ({ results: [] })),
+          Promise.resolve(DEFAULT_PLATFORMS),
+        ]);
+        for (const r of (kvRows?.results || [])) {
+          try { db._cache.set(r.key, JSON.parse(r.value)); } catch {}
+        }
         const [walletConfig, platforms] = await Promise.all([db.getWalletConfig(), db.getPlatforms()]);
         const data = await getTrafficAppData(db, walletConfig, platforms);
         const json = JSON.stringify(data);
