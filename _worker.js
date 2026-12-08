@@ -1663,23 +1663,27 @@ function adminPanelKb(uid, env, walletConfig) {
 // ============ 6. CORE SERVICES ============
 function parseChannelEntry(ch) {
   if (ch && typeof ch === "object") {
-    return { id: String(ch.id || "").trim(), url: String(ch.url || "").trim() };
+    return {
+      id: String(ch.id || "").trim(),
+      url: String(ch.url || "").trim(),
+      kind: ch.kind === "group" ? "group" : "channel",
+    };
   }
   const s = String(ch || "").trim();
   if (s.includes("|")) {
     const [idPart, urlPart] = s.split("|", 2).map((x) => x.trim());
-    return { id: idPart, url: urlPart };
+    return { id: idPart, url: urlPart, kind: "channel" };
   }
-  if (/^https?:\/\/t\.me\//i.test(s)) {
-    const slug = s.replace(/^https?:\/\/t\.me\//i, "").split(/[/?]/)[0];
-    if (slug && !slug.startsWith("+")) {
-      return { id: `@${slug}`, url: `https://t.me/${slug}` };
+  if (/^https?:\/\/(?:t\.me|telegram\.me)\//i.test(s)) {
+    const slug = s.replace(/^https?:\/\/(?:t\.me|telegram\.me)\//i, "").split(/[/?#]/)[0];
+    if (slug && !slug.startsWith("+") && !/^(joinchat|addlist)$/i.test(slug)) {
+      return { id: `@${slug}`, url: `https://t.me/${slug}`, kind: "channel" };
     }
-    return { id: s, url: s };
+    return { id: "", url: s, kind: "channel" };
   }
   const clean = s.startsWith("@") ? s : (/^-?\d+$/.test(s) ? s : `@${s}`);
   const url = clean.startsWith("@") ? `https://t.me/${clean.slice(1)}` : "";
-  return { id: clean, url };
+  return { id: clean, url, kind: "channel" };
 }
 function getMainChannelUrl(walletConfig = {}) {
   if (walletConfig?.main_channel_cleared) return "";
@@ -1689,6 +1693,10 @@ function getMainChannelUrl(walletConfig = {}) {
     return `https://t.me/${explicit.replace(/^@/, "")}`;
   }
   const req = Array.isArray(walletConfig?.required_channels) ? walletConfig.required_channels : [];
+  for (const ch of req) {
+    const entry = parseChannelEntry(ch);
+    if (entry?.url && entry.kind !== "group" && !/ROXYSMSNEWS/i.test(entry.url) && !/ROXYSMSNEWS/i.test(entry.id || "")) return entry.url;
+  }
   for (const ch of req) {
     const entry = parseChannelEntry(ch);
     if (entry?.url && !/ROXYSMSNEWS/i.test(entry.url) && !/ROXYSMSNEWS/i.test(entry.id || "")) return entry.url;
@@ -1740,18 +1748,19 @@ async function getUnjoinedChannels(userId, db, tg, env, walletConfig, force = fa
   }
   return unjoined;
 }
-async function ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig, ctx = null) {
-  const unjoined = await getUnjoinedChannels(uid, db, tg, env, walletConfig, false, ctx);
+async function ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig, ctx = null, force = false) {
+  const unjoined = await getUnjoinedChannels(uid, db, tg, env, walletConfig, force, ctx);
   if (!unjoined.length) return true;
   const titleList = await Promise.all(unjoined.map((ch) => getChannelTitle(ch, tg)));
   const titles = [], rows = [];
   unjoined.forEach((ch, idx) => {
     const entry = parseChannelEntry(ch), title = titleList[idx];
-    titles.push(`• ${title}`);
-    if (entry.url) rows.push([btn(`📢 ${title}`, { url: entry.url })]);
+    const icon = entry.kind === "group" ? "👥" : "📢";
+    titles.push(`${icon} ${title}`);
+    if (entry.url) rows.push([btn(`${icon} ${title}`, { url: entry.url, style: "primary" })]);
   });
-  rows.push([btn("✅ I have joined", { callback_data: "check_join", icon_custom_emoji_id: CUSTOM_EMOJIS.check })]);
-  const prompt = `🔒 <b>Access Restricted</b>\n\nYou must join the following channel(s)/group(s) to use this bot:\n${titles.join("\n")}\n\nPlease join and click '✅ I have joined' to verify.`;
+  rows.push([btn("✅ I have joined", { callback_data: "check_join", icon_custom_emoji_id: CUSTOM_EMOJIS.check, style: "success" })]);
+  const prompt = `🔒 <b>Access Restricted</b>\n\nবটটি ব্যবহার করতে আগে নিচের চ্যানেল ও গ্রুপে জয়েন করুন:\n${titles.join("\n")}\n\nজয়েন করার পর <b>✅ I have joined</b> বাটনে ক্লিক করুন।`;
   if (msgId) await tg.safeEditMessage(chatId, msgId, prompt, ikb(rows));
   else await tg.sendMessage(chatId, prompt, { reply_markup: ikb(rows) });
   return false;
@@ -3625,47 +3634,6 @@ function fnvHash(str) {
   return (h >>> 0).toString(36);
 }
 
-function maskPhoneForGroup(numStr) {
-  const d = String(numStr || "").replace(/[^\d]/g, "");
-  if (!d) return "***";
-  if (d.length <= 5) return `+${d.slice(0, 2)}${"*".repeat(Math.max(2, d.length - 2))}`;
-  const head = d.slice(0, Math.min(5, Math.floor(d.length / 2)));
-  const tail = d.slice(-2);
-  return `+${head}${"*".repeat(Math.max(3, d.length - head.length - tail.length))}${tail}`;
-}
-function maskOtpForGroup(codeStr) {
-  const raw = String(codeStr || "").trim();
-  if (!raw || raw === "N/A") return "***";
-  const clean = raw.replace(/[\s-]+/g, "");
-  if (clean.length <= 3) return "*".repeat(clean.length || 3);
-  if (clean.length === 4) return `${clean[0]}***`;
-  return `${clean.slice(0, 2)}${"*".repeat(clean.length - 3)}${clean.slice(-1)}`;
-}
-function maskSmsForGroup(smsBody, codeStr, displayNum) {
-  let s = String(smsBody || "").trim();
-  if (!s) return "";
-  const maskedOtp = maskOtpForGroup(codeStr);
-  if (codeStr && codeStr !== "N/A") {
-    const cleanCode = String(codeStr).replace(/[^\da-zA-Z]/g, "");
-    const rawEsc = String(codeStr).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    s = s.replace(new RegExp(rawEsc, "gi"), maskedOtp);
-    if (cleanCode.length >= 4) {
-      const flexPat = cleanCode.split("").map((ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\s-]?");
-      s = s.replace(new RegExp(flexPat, "gi"), maskedOtp);
-    }
-  }
-  const numDigits = String(displayNum || "").replace(/[^\d]/g, "");
-  if (numDigits.length >= 6) {
-    s = s.replace(new RegExp(`\\+?${numDigits}`, "g"), maskPhoneForGroup(numDigits));
-    if (numDigits.length >= 9) {
-      s = s.replace(new RegExp(`0?${numDigits.slice(-8)}`, "g"), maskPhoneForGroup(numDigits));
-    }
-  }
-  s = s.replace(/https?:\/\/\S+/gi, "[hidden-link]");
-  s = s.replace(/\b\d{3}[-\s]\d{3,4}\b/g, (m) => maskOtpForGroup(m));
-  s = s.replace(/\b\d{4,8}\b/g, (m) => maskOtpForGroup(m));
-  return s.slice(0, 220);
-}
 function resolveOtpGroupPostChatId(walletConfig) {
   const grp = walletConfig?.channel_logs?.otp_group || {};
   const explicit = String(grp.chat_id || "").trim();
@@ -3685,31 +3653,77 @@ function isOtpGroupFeedEnabled(walletConfig) {
   if (grp.manually_disabled === true) return false;
   return Boolean(resolveOtpGroupPostChatId(walletConfig));
 }
-function formatOtpGroupFeedMessage(platforms, countryCode, svcName, displayNum, codeStr, smsBody, ts) {
-  const [dial] = splitCountryProvider(countryCode);
-  const maskedNum = maskPhoneForGroup(displayNum);
-  const maskedCode = maskOtpForGroup(codeStr);
-  const maskedSms = maskSmsForGroup(smsBody, codeStr, displayNum);
-  const smsLine = maskedSms ? `\n💬 <b>SMS:</b> <i>${escapeHtml(maskedSms)}</i>` : "";
+function maskPhoneChevrons(numStr, dial = "") {
+  const d = String(numStr || "").replace(/[^\d]/g, "");
+  if (!d) return "»»»»»";
+  const pref = (dial && d.startsWith(String(dial))) ? String(dial) : d.slice(0, Math.min(2, d.length));
+  const tail = d.length > pref.length + 2 ? d.slice(-3) : d.slice(-2);
+  return `${pref}»»»»»${tail}`;
+}
+function maskSmsForGroup(smsBody, displayNum, dial = "") {
+  let s = String(smsBody || "").trim();
+  if (!s) return "";
+  const maskedNum = maskPhoneChevrons(displayNum, dial);
+  const numDigits = String(displayNum || "").replace(/[^\d]/g, "");
+  if (numDigits.length >= 6) {
+    s = s.replace(new RegExp(`\\+?${numDigits}`, "g"), maskedNum);
+    if (numDigits.length >= 9) {
+      s = s.replace(new RegExp(`0?${numDigits.slice(-8)}`, "g"), maskedNum);
+    }
+  }
+  return s.slice(0, 350);
+}
+async function getBotUrl(tg) {
+  if (!globalThis._cachedBotUrl && tg) {
+    const me = await tg.getMe().catch(() => null);
+    if (me?.ok && me.result?.username) {
+      globalThis._cachedBotUrl = `https://t.me/${me.result.username}`;
+    }
+  }
+  return globalThis._cachedBotUrl || "";
+}
+function formatOtpGroupFeedMessage(platforms, countryCode, svcName, displayNum, codeStr, smsBody) {
+  const [rawDial] = splitCountryProvider(countryCode);
+  const dial = /^\d+$/.test(rawDial) ? rawDial : (() => { const [d] = extractCountryCode(displayNum); return d !== "unknown" ? d : ""; })();
+  const iso = (DIAL_TO_ISO[String(dial)] || getCountryDisplayName(countryCode).replace(/[^A-Za-z]/g, "").slice(0, 2) || "UN").toUpperCase();
+  const flagHtml = getCountryFlagEmoji(dial || rawDial);
+  const svcNorm = normalizeServiceName(svcName || "Unknown");
+  const svcPlat = platforms?.[svcNorm] || platforms?.[svcName] || DEFAULT_PLATFORMS[svcNorm] || {};
+  const shortSvc = String(svcPlat.short || svcNorm || svcName || "OTP").toUpperCase();
+  const svcIcon = getPlatformEmojiHtml(svcNorm || svcName, platforms);
+  const maskedNum = maskPhoneChevrons(displayNum, dial);
+  const bubbleHtml = tgEmoji(CUSTOM_EMOJIS.otp_bubbles, "💬");
+  const smsText = maskSmsForGroup(smsBody, displayNum, dial) || (codeStr && codeStr !== "N/A" ? `Your ${svcNorm || svcName} verification code is ${codeStr}` : "New OTP received");
   return (
-    `<blockquote>⚡ <b>NEW OTP RECEIVED</b></blockquote>\n\n` +
-    `🌍 <b>Country:</b> ${getCountryFlagEmoji(dial)} ${escapeHtml(getCountryDisplayName(countryCode))}\n` +
-    `${getPlatformEmojiHtml(svcName, platforms)} <b>Service:</b> ${escapeHtml(svcName)}\n` +
-    `📞 <b>Number:</b> <code>${escapeHtml(maskedNum)}</code>\n` +
-    `🔑 <b>OTP Code:</b> <code>${escapeHtml(maskedCode)}</code>` +
-    `${smsLine}\n` +
-    `🕒 <b>Time:</b> <code>${formatBdClock(ts || nowTs())}</code>`
+    `<blockquote>${flagHtml} <b>${escapeHtml(iso)}</b> • ${svcIcon} <b>${escapeHtml(shortSvc)}</b> •\n` +
+    `${escapeHtml(maskedNum)}\n\n` +
+    `${bubbleHtml}\n` +
+    `${escapeHtml(smsText)}</blockquote>`
   );
 }
-async function sendOtpGroupFeed(tg, walletConfig, platforms, countryCode, svcName, displayNum, codeStr, smsBody, ts) {
+function buildOtpGroupFeedKeyboard(codeStr, botUrl, channelUrl) {
+  const rows = [];
+  if (codeStr && codeStr !== "N/A") {
+    rows.push([btn(`🔑 ${codeStr}`, { copy_text: codeStr, style: "primary" })]);
+  }
+  const row2 = [];
+  if (botUrl) row2.push(btn("📞 Number", { url: botUrl, icon_custom_emoji_id: CUSTOM_EMOJIS.phone, style: "success" }));
+  if (channelUrl) row2.push(btn("✈️ Channel", { url: channelUrl, icon_custom_emoji_id: CUSTOM_EMOJIS.telegram, style: "success" }));
+  if (row2.length) rows.push(row2);
+  return rows.length ? ikb(rows) : null;
+}
+async function sendOtpGroupFeed(tg, walletConfig, platforms, countryCode, svcName, displayNum, codeStr, smsBody, _ts) {
   if (!isOtpGroupFeedEnabled(walletConfig)) return null;
   const grp = walletConfig?.channel_logs?.otp_group || {};
   const targetChatId = resolveOtpGroupPostChatId(walletConfig);
   if (!targetChatId) return null;
   const grpTg = grp.bot_token ? new TelegramAPI(grp.bot_token) : tg;
-  const msg = formatOtpGroupFeedMessage(platforms, countryCode, svcName, displayNum, codeStr, smsBody, ts);
+  const botUrl = await getBotUrl(tg);
+  const channelUrl = getMainChannelUrl(walletConfig);
+  const msg = formatOtpGroupFeedMessage(platforms, countryCode, svcName, displayNum, codeStr, smsBody);
+  const kb = buildOtpGroupFeedKeyboard(codeStr, botUrl, channelUrl);
   try {
-    const res = await grpTg.sendMessage(targetChatId, msg, { disable_web_page_preview: true });
+    const res = await grpTg.sendMessage(targetChatId, msg, { disable_web_page_preview: true, ...(kb ? { reply_markup: kb } : {}) });
     globalThis._lastOtpGroupStatus = { ok: Boolean(res?.ok), target: targetChatId, err: res?.ok ? "" : String(res?.description || "Telegram rejected message"), ts: nowTs() };
     return res;
   } catch (e) {
@@ -5553,16 +5567,50 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await db.saveWalletConfig(walletConfig);
         await tg.safeEditMessage(chatId, msgId, "✅ Support username removed. <b>💬 Live Support Chat</b> will now use in-bot chat.", ikb([[btn("👤 Support Username Setup", { callback_data: "adm_support_user_menu", style: "primary" }), btn("🔙 Back", { callback_data: "adm_menu_broadcast", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_channels_menu") {
-        const chs = walletConfig.required_channels || [];
-        const rows = chs.map((c, idx) => { const e = parseChannelEntry(c); return [btn(`❌ Remove: ${e.id}`, { callback_data: `adm_del_ch|${idx}`, style: "danger" })]; });
-        rows.push([btn("➕ Add Channel / Group", { callback_data: "adm_add_channel", style: "success" }), btn("📢 Main Channel Link", { callback_data: "adm_main_channel_menu", style: "primary" })]);
+        const chs = (walletConfig.required_channels || []).map((c) => parseChannelEntry(c));
+        const chCount = chs.filter((c) => c.kind !== "group").length;
+        const grpCount = chs.filter((c) => c.kind === "group").length;
+        const mUrl = getMainChannelUrl(walletConfig);
+        const otpGrp = walletConfig?.channel_logs?.otp_group || {};
+        const otpTarget = resolveOtpGroupPostChatId(walletConfig);
+        const otpUrl = String(otpGrp.channel_url || "").trim();
+        const otpAlreadyAdded = otpTarget && chs.some((c) => c.id === otpTarget || (otpUrl && c.url === otpUrl));
+        const rows = chs.map((e, idx) => [btn(`❌ Remove ${e.kind === "group" ? "👥" : "📢"} ${e.id}`, { callback_data: `adm_del_ch|${idx}`, style: "danger" })]);
+        rows.push([
+          btn("➕ Add Channel", { callback_data: "adm_add_ch_kind|channel", style: "success" }),
+          btn("➕ Add Group", { callback_data: "adm_add_ch_kind|group", style: "success" }),
+        ]);
+        if (otpTarget && otpUrl && !otpAlreadyAdded) {
+          rows.push([btn("👥 Add Connected OTP Group", { callback_data: "adm_add_otp_ch", style: "primary" })]);
+        }
+        rows.push([btn("📢 Main Channel Link", { callback_data: "adm_main_channel_menu", style: "primary" })]);
         if (chs.length) rows.push([btn("🗑️ Clear All (Disable Force Join)", { callback_data: "adm_clear_channels", style: "danger" })]);
         rows.push([btn("🔙 Back", { callback_data: "adm_menu_broadcast", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-        const listTxt = chs.length ? chs.map((c, i) => `${i + 1}. <code>${escapeHtml(parseChannelEntry(c).id)}</code>`).join("\n") : "<i>No required channels (Force Join disabled)</i>";
-        await tg.safeEditMessage(chatId, msgId, `🔒 <b>Required Channels (Force Join)</b>\n\n${listTxt}`, ikb(rows));
-      } else if (data === "adm_add_channel") {
-        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_add_channel" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, "📢 Send the Channel/Group username or link:\n\n• Public: <code>@YourChannel</code> or <code>https://t.me/YourChannel</code>\n• Private Group/Channel: <code>-1001234567890 | https://t.me/+InviteLink</code>\n\n<i>(Note: Bot must be Admin in that channel/group!)</i>\nSend /cancel to abort.");
+        const listTxt = chs.length
+          ? chs.map((e, i) => `${i + 1}. ${e.kind === "group" ? "👥 Group" : "📢 Channel"}: <code>${escapeHtml(e.id)}</code>${e.url ? ` (${escapeHtml(e.url)})` : ""}`).join("\n")
+          : "<i>No required channels/groups (Force Join disabled)</i>";
+        await tg.safeEditMessage(chatId, msgId, `🔒 <b>Required Join Settings (Force Join)</b>\n\n📊 <b>Setup:</b> <b>${chCount}/2</b> Channels • <b>${grpCount}/1</b> Group\n📢 <b>Main Channel (OTP Group ✈️ Btn):</b> ${mUrl ? `<code>${escapeHtml(mUrl)}</code>` : "<i>Not Set</i>"}\n\n${listTxt}\n\n<i>বট /start করলে ইউজারকে এই চ্যানেল ও গ্রুপগুলোতে আগে জয়েন করতে হবে। (বটকে সবগুলোতে Admin করুন)</i>`, ikb(rows));
+      } else if (data === "adm_add_channel" || data.startsWith("adm_add_ch_kind|")) {
+        const kind = data.startsWith("adm_add_ch_kind|") ? (data.split("|")[1] === "group" ? "group" : "channel") : "channel";
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_add_channel", kind }; await db.saveUser(uid, u); }
+        const kindLbl = kind === "group" ? "Group (গ্রুপ)" : "Channel (চ্যানেল)";
+        await tg.sendMessage(chatId, `📢 Send the required <b>${kindLbl}</b> username or link:\n\n• Public: <code>@Your${kind === "group" ? "Group" : "Channel"}</code> or <code>https://t.me/Your${kind === "group" ? "Group" : "Channel"}</code>\n• Private: <code>-1001234567890 | https://t.me/+InviteLink</code>\n\n<i>(নোট: বটটিকে অবশ্যই ওই ${kind === "group" ? "গ্রুপে" : "চ্যানেলে"} <b>Admin</b> করতে হবে, নইলে জয়েন চেক করা যাবে না!)</i>\nSend /cancel to abort.`);
+      } else if (data === "adm_add_otp_ch") {
+        const otpGrp = walletConfig?.channel_logs?.otp_group || {};
+        const otpTarget = resolveOtpGroupPostChatId(walletConfig);
+        const otpUrl = String(otpGrp.channel_url || "").trim();
+        if (!otpTarget || !otpUrl) {
+          await tg.safeEditMessage(chatId, msgId, "⚠️ OTP Group link or Chat ID is not set yet.", ikb([[btn("🔙 Back", { callback_data: "adm_channels_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+          return new Response("OK");
+        }
+        if (!Array.isArray(walletConfig.required_channels)) walletConfig.required_channels = [];
+        const exists = walletConfig.required_channels.some((c) => { const e = parseChannelEntry(c); return e.id === otpTarget || e.url === otpUrl; });
+        if (!exists) {
+          walletConfig.required_channels.push({ id: otpTarget, url: otpUrl, kind: "group" });
+          walletConfig.channels_updated_at = nowTs();
+          await db.saveWalletConfig(walletConfig);
+        }
+        await tg.safeEditMessage(chatId, msgId, `✅ Connected OTP Group added to Required Join list!\n👥 <code>${escapeHtml(otpTarget)}</code>`, ikb([[btn("🔒 Back to Force Join", { callback_data: "adm_channels_menu", style: "primary" })]]));
       } else if (data.startsWith("adm_del_ch|")) {
         const idx = parseInt(data.split("|")[1], 10);
         if (Array.isArray(walletConfig.required_channels) && idx >= 0 && idx < walletConfig.required_channels.length) {
@@ -5621,6 +5669,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const curUrl = grp.channel_url || "";
         const targetChat = resolveOtpGroupPostChatId(walletConfig);
         const curSrc = walletConfig.otp_source_chat_id || env.OTP_SOURCE_CHAT_ID || "";
+        const mainChUrl = getMainChannelUrl(walletConfig);
         const showGrpBtn = Boolean(curUrl) && walletConfig.show_otp_group_btn !== false;
         const fwdOn = isOtpGroupFeedEnabled(walletConfig);
         const lastSt = globalThis._lastOtpGroupStatus;
@@ -5628,12 +5677,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const kb = ikb([
           [btn(fwdOn ? "📨 Group OTP Feed: ON ✅" : "📨 Group OTP Feed: OFF ❌", { callback_data: "adm_toggle_otp_group_fwd", style: fwdOn ? "success" : "danger" }), btn(showGrpBtn ? "📩 User Btn: ON" : "📩 User Btn: OFF", { callback_data: "adm_toggle_otp_group_btn", style: showGrpBtn ? "success" : "primary" })],
           [btn("🔗 Set Group Link (URL)", { callback_data: "adm_set_otp_group_url", style: "success" }), btn("💬 Set Group Chat ID", { callback_data: "adm_set_otp_group_chat_id", style: "primary" })],
+          [btn("📢 Set Main Channel Link", { callback_data: "adm_main_channel_menu", style: "primary" })],
           ...(targetChat ? [[btn("🧪 Send Test Masked OTP", { callback_data: "adm_otp_group_test", style: "primary" })]] : []),
           ...(curUrl ? [[btn("🗑️ Remove Group Link", { callback_data: "adm_del_otp_group_url", style: "danger" })]] : []),
           [btn("🆔 Set OTP Source Chat ID", { callback_data: "adm_set_otp_source_id" })],
           [btn("🔙 Back", { callback_data: "adm_menu_otp", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, `📩 <b>OTP Group Settings</b>\n\n• <b>Live Masked Feed to Group:</b> ${fwdOn ? "🟢 ON (All Users' OTPs forwarded)" : "🔴 OFF (Set Group ID or @link)"}\n• <b>Target Group Chat ID:</b> ${targetChat ? `<code>${escapeHtml(targetChat)}</code>` : "<i>Not Set</i>"}\n• <b>Group Join Link (Button):</b> ${curUrl ? `<code>${escapeHtml(curUrl)}</code>` : "<i>Not Set</i>"}\n• <b>User '📩 OTP Group' Button:</b> ${showGrpBtn ? "🟢 Visible" : "🔴 Hidden"}\n• <b>OTP Source Chat ID:</b> ${curSrc ? `<code>${escapeHtml(curSrc)}</code>` : "<i>Not Set</i>"}${stLine}\n\n💡 <i>টিপস: আপনার গ্রুপে বটকে Admin বানিয়ে গ্রুপে <code>/setotpgroup</code> লিখলেই অটো কানেক্ট হয়ে যাবে, অথবা নিচের <b>🧪 Send Test Masked OTP</b> চাপুন।</i>`, kb);
+        await tg.safeEditMessage(chatId, msgId, `📩 <b>OTP Group Settings</b>\n\n• <b>Live Masked Feed to Group:</b> ${fwdOn ? "🟢 ON (All Users' OTPs forwarded)" : "🔴 OFF (Set Group ID or @link)"}\n• <b>Target Group Chat ID:</b> ${targetChat ? `<code>${escapeHtml(targetChat)}</code>` : "<i>Not Set</i>"}\n• <b>Group Join Link (Button):</b> ${curUrl ? `<code>${escapeHtml(curUrl)}</code>` : "<i>Not Set</i>"}\n• <b>Main Channel ('✈️ Channel' Btn in Group):</b> ${mainChUrl ? `<code>${escapeHtml(mainChUrl)}</code>` : "<i>Not Set</i>"}\n• <b>User '📩 OTP Group' Button:</b> ${showGrpBtn ? "🟢 Visible" : "🔴 Hidden"}\n• <b>OTP Source Chat ID:</b> ${curSrc ? `<code>${escapeHtml(curSrc)}</code>` : "<i>Not Set</i>"}${stLine}\n\n💡 <i>টিপস: আপনার গ্রুপে বটকে Admin বানিয়ে গ্রুপে <code>/setotpgroup</code> লিখলেই অটো কানেক্ট হয়ে যাবে, অথবা নিচের <b>🧪 Send Test Masked OTP</b> চাপুন।</i>`, kb);
       } else if (data === "adm_toggle_otp_group_fwd") {
         if (!walletConfig.channel_logs) walletConfig.channel_logs = {};
         if (!walletConfig.channel_logs.otp_group) walletConfig.channel_logs.otp_group = { enabled: true, chat_id: "", bot_token: "", channel_url: "" };
@@ -5654,10 +5704,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         }
         const grp = walletConfig?.channel_logs?.otp_group || {};
         const grpTg = grp.bot_token ? new TelegramAPI(grp.bot_token) : tg;
-        const sampleMsg = formatOtpGroupFeedMessage(platforms, "234", "Facebook", "2348012345678", "482915", "Your Facebook confirmation code is 482915", nowTs());
-        const res = await grpTg.sendMessage(targetChat, sampleMsg, { disable_web_page_preview: true });
+        const botUrl = await getBotUrl(tg);
+        const channelUrl = getMainChannelUrl(walletConfig);
+        const sampleMsg = formatOtpGroupFeedMessage(platforms, "39", "Facebook", "393401234689", "523430", "<#> 523430 is your Facebook code\nH29Q+Fsn4Sr");
+        const sampleKb = buildOtpGroupFeedKeyboard("523430", botUrl, channelUrl);
+        const res = await grpTg.sendMessage(targetChat, sampleMsg, { disable_web_page_preview: true, ...(sampleKb ? { reply_markup: sampleKb } : {}) });
         const statusTxt = res?.ok
-          ? `✅ Test masked OTP sent successfully to <code>${escapeHtml(targetChat)}</code>!`
+          ? `✅ Test OTP card sent successfully to <code>${escapeHtml(targetChat)}</code>!`
           : `❌ Failed to send to <code>${escapeHtml(targetChat)}</code>: <code>${escapeHtml(res?.description || "Bot must be Admin in that group")}</code>`;
         await tg.safeEditMessage(chatId, msgId, statusTxt, ikb([[btn("🔙 Back to OTP Group Settings", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_del_otp_group_url") {
@@ -6000,7 +6053,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
         }
       }
-      if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
+      if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx, true))) return new Response("OK");
       if (arg.startsWith("d_")) {
         const p = arg.slice(2), idx = p.indexOf("_");
         if (idx > 0) { await deliverNumbersToUser(db, tg, chatId, null, uid, normalizeServiceName(p.slice(0, idx)), p.slice(idx + 1), walletConfig, platforms, ctx); return new Response("OK"); }
@@ -6013,7 +6066,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       return new Response("OK");
     }
     if (cmd === "/profile" || cmd === "/me") {
-      if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
+      if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx, true))) return new Response("OK");
       await tg.sendMessage(chatId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), { reply_markup: profileViewKb(walletConfig, await db.getUser(uid)) });
       return new Response("OK");
     }
@@ -6754,14 +6807,41 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveWalletConfig(walletConfig); u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ API <b>${escapeHtml(name)}</b> added & enabled!`, { reply_markup: ikb([[btn("📋 Manage APIs", { callback_data: "adm_otp_api_list" }), btn("🔄 Poll Now", { callback_data: "adm_otp_api_poll" })]]) });
   } else if (pa.action === "adm_add_channel" && isAdminUser(uid, env, walletConfig)) {
+    const kind = pa.kind === "group" ? "group" : "channel";
     const entry = parseChannelEntry(text);
-    if (!entry.id) { await tg.sendMessage(chatId, "❌ Invalid channel format. Try again or /cancel."); return new Response("OK"); }
+    entry.kind = kind;
+    if (!entry.id) {
+      await tg.sendMessage(chatId, "❌ প্রাইভেট ইনভাইট লিংকের (<code>t.me/+...</code>) সাথে অবশ্যই Chat ID দিতে হবে!\n\nসঠিক নিয়ম:\n• Public: <code>@Username</code> বা <code>https://t.me/Username</code>\n• Private: <code>-1001234567890 | https://t.me/+InviteLink</code>\n\nTry again or /cancel.");
+      return new Response("OK");
+    }
+    const chatCheck = await tg.getChat(entry.id).catch(() => null);
+    let warnNote = "";
+    if (chatCheck?.ok && chatCheck.result?.id) {
+      entry.id = String(chatCheck.result.id);
+      if (!entry.url && chatCheck.result.username) entry.url = `https://t.me/${chatCheck.result.username}`;
+      if (chatCheck.result.title) CHANNEL_TITLE_CACHE[entry.id] = chatCheck.result.title;
+      if (chatCheck.result.type === "supergroup" || chatCheck.result.type === "group") entry.kind = "group";
+    } else {
+      warnNote = `\n⚠️ <i>সতর্কতা: বট এখনো <code>${escapeHtml(entry.id)}</code>-তে অ্যাডমিন এক্সেস পায়নি (${escapeHtml(chatCheck?.description || "Bot must be Admin")})। দয়া করে বটটিকে অ্যাডমিন করুন!</i>`;
+    }
     if (!Array.isArray(walletConfig.required_channels)) walletConfig.required_channels = [];
-    walletConfig.required_channels.push(entry);
+    if (!walletConfig.required_channels.some((c) => parseChannelEntry(c).id === entry.id)) {
+      walletConfig.required_channels.push(entry);
+    }
+    if (entry.kind === "channel" && entry.url && !walletConfig.main_channel_url) {
+      walletConfig.main_channel_url = entry.url;
+      walletConfig.main_channel_cleared = false;
+    }
     walletConfig.channels_updated_at = nowTs();
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
-    await tg.sendMessage(chatId, `✅ Added required channel/group: <code>${escapeHtml(entry.id)}</code>\n\nAll non-admin users must now join this to use the bot!`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
+    const chNow = walletConfig.required_channels.filter((c) => parseChannelEntry(c).kind !== "group").length;
+    const grpNow = walletConfig.required_channels.filter((c) => parseChannelEntry(c).kind === "group").length;
+    await tg.sendMessage(
+      chatId,
+      `✅ Added ${entry.kind === "group" ? "👥 <b>Group</b>" : "📢 <b>Channel</b>"}: <code>${escapeHtml(entry.id)}</code>\n📊 <b>Total Force Join:</b> ${chNow}/2 Channels • ${grpNow}/1 Group${warnNote}\n\nসব নন-অ্যাডমিন ইউজার বট /start করলে এগুলোতে জয়েন না করা পর্যন্ত ঢুকতে পারবে না।`,
+      { reply_markup: ikb([[btn("➕ Add Channel", { callback_data: "adm_add_ch_kind|channel", style: "success" }), btn("➕ Add Group", { callback_data: "adm_add_ch_kind|group", style: "success" })], [btn("🔒 Force Join Settings", { callback_data: "adm_channels_menu", style: "primary" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]]) }
+    );
   } else if (pa.action === "adm_set_method_video" && isAdminUser(uid, env, walletConfig)) {
     const link = text.trim();
     if (!/^https?:\/\/\S+$/i.test(link)) {
@@ -6823,7 +6903,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     const resolvedTarget = resolveOtpGroupPostChatId(walletConfig);
     const note = resolvedTarget
       ? `${checkNote}\n\n📨 সব ইউজারের হাইড করা লাইভ OTP এখন <code>${escapeHtml(resolvedTarget)}</code> গ্রুপে যাবে।`
-      : `\n\n⚠️ প্রাইভেট গ্রুপে (` + "`t.me/+...`" + `) লিংক থেকে সরাসরি পোস্ট করা যায় না। গ্রুপের ভিতরে বটকে <b>Admin</b> করে <code>/setotpgroup</code> লিখুন অথবা <code>/id</code> লিখে ID নিয়ে <b>💬 Set Group Chat ID</b>-তে দিন।`;
+      : `\n\n⚠️ প্রাইভেট গ্রুপে (<code>t.me/+...</code>) লিংক থেকে সরাসরি পোস্ট করা যায় না। গ্রুপের ভিতরে বটকে <b>Admin</b> করে <code>/setotpgroup</code> লিখুন অথবা <code>/id</code> লিখে ID নিয়ে <b>💬 Set Group Chat ID</b>-তে দিন।`;
     await tg.sendMessage(chatId, `✅ <b>OTP Group</b> link updated to:\n<code>${escapeHtml(link)}</code>${note}`, { reply_markup: ikb([[btn("🧪 Send Test Masked OTP", { callback_data: "adm_otp_group_test", style: "success" }), btn("💬 Set Group Chat ID", { callback_data: "adm_set_otp_group_chat_id", style: "primary" })], [btn("📩 OTP Group Settings", { callback_data: "adm_otp_group_menu" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]]) });
   } else if (pa.action === "adm_set_otp_group_chat_id" && isAdminUser(uid, env, walletConfig)) {
     const raw = text.trim();
