@@ -1553,7 +1553,7 @@ class BotDB {
 function mainMenuKb(isAdmin = false, showClaimBonus = true, appOrigin = "", uid = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=4` : "?v=4";
+  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=5` : "?v=5";
   const row2 = [{ text: "💰 My Wallet", style: "success" }];
   if (showClaimBonus) row2.push({ text: "💎 Claim Bonus", style: "primary" });
   const rows = [
@@ -1983,7 +1983,7 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null, outCtx = null) {
     const preservedTodayPool = isTodayManual ? Math.max(0, Number(lb.settings?.bonus_pool ?? 0)) : 0;
     let pool = isTodayManual ? 0 : ((staleDay === targetDay || (!poolSetDay && !autoLiveDay)) ? Math.max(0, Number(lb.settings?.bonus_pool ?? 0)) : 0);
     if (cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && poolSetDay !== targetDay) {
-      const yPool = Number(((Math.max(0, Number(lb.daily_payouts?.[targetDay] || 0)) * cfg.auto_pool_percent) / 100).toFixed(2));
+      const yPool = calcAutoPoolShare(lb.daily_payouts?.[targetDay] || 0, cfg.auto_pool_percent);
       if (yPool > pool) pool = yPool;
     }
     const yStats = lb.daily_stats?.[targetDay] || {};
@@ -2060,6 +2060,11 @@ function formatLiveTime12h(hhmm) {
   const h12 = hh % 12 === 0 ? 12 : hh % 12;
   return `${h12}:${String(mm).padStart(2, "0")} ${ap}`;
 }
+function calcAutoPoolShare(payout, pct) {
+  const raw = (Math.max(0, Number(payout || 0)) * Math.max(0, Number(pct || 0))) / 100;
+  if (raw <= 0) return 0;
+  return raw < 0.01 ? Number(raw.toFixed(4)) : Number(raw.toFixed(2));
+}
 async function ensureTodayAutoLivePool(db, lb, walletConfig, now = nowTs()) {
   const cfg = getLeaderboardConfig(lb);
   const bdDate = new Date((now + 6 * 3600) * 1000);
@@ -2088,7 +2093,7 @@ async function ensureTodayAutoLivePool(db, lb, walletConfig, now = nowTs()) {
   }
   await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey]);
   const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
-  const share = Number(((todayPayout * cfg.auto_pool_percent) / 100).toFixed(2));
+  const share = calcAutoPoolShare(todayPayout, cfg.auto_pool_percent);
   if (Number(lb.settings?.bonus_pool || 0) !== share || String(lb.settings?.auto_live_day || "") !== todayKey) {
     lb.settings.bonus_pool = share;
     lb.settings.auto_live_day = todayKey;
@@ -2163,7 +2168,8 @@ async function getLeaderboardAppData(db, uid, tg = null) {
   const curTodayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
   const cached = globalThis._lbBoardCache;
   const crossedLiveTime = cached?.board?.auto_pool_enabled && !cached?.board?.live_started && Number(cached?.board?.live_ts || 0) > 0 && now >= Number(cached.board.live_ts);
-  if (cached && (nowMs - cached.ts < 8000) && cached.dayKey === curTodayKey && !crossedLiveTime) {
+  const missingStartedPool = cached?.board?.auto_pool_enabled && cached?.board?.live_started && Number(cached.board.today_otps || 0) > 0 && Number(cached.board.bonus_pool || 0) === 0;
+  if (cached && (nowMs - cached.ts < 8000) && cached.dayKey === curTodayKey && !crossedLiveTime && !missingStartedPool) {
     const meUser = uid ? await db.getUser(uid) : null;
     const cur = getUserCurrency(meUser, cached.walletConfig);
     const uStr = uid ? String(uid) : "";
@@ -2205,7 +2211,10 @@ async function getLeaderboardAppData(db, uid, tg = null) {
   }
   const todayOtps = Object.values(lb.daily_stats?.[todayKey] || {}).reduce((s, v) => s + Number(v || 0), 0);
   const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
-  const todayAutoPool = Number(((todayPayout * cfg.auto_pool_percent) / 100).toFixed(2));
+  const todayAutoPool = calcAutoPoolShare(todayPayout, cfg.auto_pool_percent);
+  const effectiveBonusPool = (liveStarted && cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && String(lb.settings?.pool_set_day || "") !== todayKey)
+    ? Math.max(cfg.bonus_pool, todayAutoPool)
+    : cfg.bonus_pool;
   const sorted = Object.entries(aggStats).filter(([, c]) => c > 0).sort((a, b) => b[1] - a[1]);
   const rankMap = new Map();
   sorted.forEach(([uId], idx) => rankMap.set(String(uId), idx + 1));
@@ -2216,7 +2225,7 @@ async function getLeaderboardAppData(db, uid, tg = null) {
   const top10 = topSlice.map(([uId, cnt], i) => {
     const u = userMap.get(String(uId));
     const pct = i < 5 ? Number(cfg.rank_percents[i] || 0) : 0;
-    const bonus = Number(((cfg.bonus_pool * pct) / 100).toFixed(2));
+    const bonus = Number(((effectiveBonusPool * pct) / 100).toFixed(4));
     return {
       rank: i + 1,
       uid: String(uId),
@@ -2233,7 +2242,7 @@ async function getLeaderboardAppData(db, uid, tg = null) {
     enabled: cfg.enabled,
     dual_currency_enabled: isDualCurrencyEnabled(walletConfig),
     usd_rate: usdRate,
-    bonus_pool: cfg.bonus_pool,
+    bonus_pool: effectiveBonusPool,
     auto_pool_enabled: cfg.auto_pool_enabled,
     auto_pool_percent: cfg.auto_pool_percent,
     auto_live_time: cfg.auto_live_time,
@@ -2285,7 +2294,7 @@ async function formatLeaderboardMessage(db, uid, tg = null) {
   const ci = data.cycle, cur = data.currency || "BDT", wc = { usd_to_bdt_rate: data.usd_rate || USD_TO_BDT };
   const resetStr = `${String(ci.hours_left).padStart(2, "0")}h ${String(ci.mins_left).padStart(2, "0")}m`;
   const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
-  const hasPool = Number(data.bonus_pool || 0) > 0;
+  const hasPool = (Number(data.bonus_pool || 0) > 0) || (Boolean(data.auto_pool_enabled) && Boolean(data.live_started) && Number(data.auto_pool_percent || 0) > 0);
   const liveRem = Math.max(0, Number(data.live_rem_sec || 0));
   const liveStr = `${String(Math.floor(liveRem / 3600)).padStart(2, "0")}h ${String(Math.floor((liveRem % 3600) / 60)).padStart(2, "0")}m`;
   const liveHint = (data.auto_pool_enabled && data.auto_pool_percent > 0 && !data.live_started)
@@ -2313,7 +2322,7 @@ async function formatLeaderboardMessage(db, uid, tg = null) {
 function leaderboardViewKb(appOrigin = "", plain = false, uid = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=2` : "?v=2";
+  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=5` : "?v=5";
   if (plain) {
     return ikb([
       [{ text: "🏆 Leaderboard", web_app: { url: `${origin}/leaderboard-app${uq}` } }],
@@ -2537,6 +2546,7 @@ function switchTab(t){
   document.getElementById("viewBoard").style.display = t==="board" ? "" : "none";
   document.getElementById("viewRules").style.display = t==="rules" ? "" : "none";
 }
+let liveReloadDone = false;
 function tickCd(){
   const d = lastBoardData;
   const isWaitingLive = d && Number(d.bonus_pool || 0) <= 0 && d.auto_pool_enabled && !d.live_started && Number(d.live_ts || 0) > 0;
@@ -2546,10 +2556,14 @@ function tickCd(){
   const h = Math.floor(rem/3600), m = Math.floor((rem%3600)/60), s = rem%60;
   document.getElementById("cdBoxes").innerHTML =
     '<span class="cd-box">'+String(h).padStart(2,"0")+'h</span><span class="cd-box">'+String(m).padStart(2,"0")+'m</span><span class="cd-box">'+String(s).padStart(2,"0")+'s</span>';
+  if (isWaitingLive && rem <= 0 && !liveReloadDone) {
+    liveReloadDone = true;
+    setTimeout(loadBoard, 600);
+  }
 }
 async function loadBoard(){
   try{
-    const res = await fetch("/api/leaderboard?uid=" + encodeURIComponent(uid));
+    const res = await fetch("/api/leaderboard?uid=" + encodeURIComponent(uid) + "&t=" + Date.now(), { cache: "no-store" });
     const data = await res.json();
     if (!data.ok) return;
     lastBoardData = data;
@@ -2562,11 +2576,12 @@ async function loadBoard(){
 }
 function renderBoard(data){
     const pool = Number(data.bonus_pool || 0);
+    const showLivePool = (pool > 0) || (Boolean(data.auto_pool_enabled) && Boolean(data.live_started) && Number(data.auto_pool_percent || 0) > 0);
     const rawPending = String(data.pending_text || "").trim();
     const pendingMsg = (!rawPending || rawPending === "আজকের বোনাস OTP সাপ্লাইয়ের ওপর নির্ভর করবে") ? "ওটিপি কাউন্ট হচ্ছে..." : rawPending;
     const countingMsg = String(data.counting_text || "").trim() || "বোনাস যোগ হবে রাত ১২ টা পর্যন্ত";
     const poolEl = document.getElementById("poolTxt");
-    if (pool > 0) {
+    if (showLivePool) {
       poolEl.innerHTML = '🏆 TODAY BONUS: <span style="color:#fff">' + fmtMoney(pool) + ' ' + curCode + '</span>'
         + '<div class="pool-counting"><span class="pool-dot" style="background:#34d399;box-shadow:0 0 8px #34d399;width:6px;height:6px"></span>' + esc(countingMsg) + '</div>';
     } else {
@@ -2623,12 +2638,12 @@ function renderBoard(data){
     }
     const pcts = data.rank_percents || [40,30,20,6,4];
     const reqs = data.requirements || {};
-    const rulesHeader = pool > 0
+    const rulesHeader = showLivePool
       ? '<h3>🏆 Today Top 5 Bonus Split (Pool: '+fmtMoney(pool)+' '+curCode+')</h3>'
       : '<h3>🏆 আজকের বোনাস</h3><div style="background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);border-radius:10px;padding:10px;color:#fde68a;font-size:12.5px;margin-bottom:8px">📊 ' + esc(pendingMsg) + '</div>';
     document.getElementById("viewRules").innerHTML =
       '<div class="rules-card">' + rulesHeader
-      + pcts.map((p, i) => '<div class="rule-row"><span>Rank #'+(i+1)+' ('+p+'%)</span><b style="color:#34d399">'+(pool > 0 ? (fmtMoney((pool*p)/100)+' '+curCode) : (p+'% of Today Pool'))+'</b></div>').join("")
+      + pcts.map((p, i) => '<div class="rule-row"><span>Rank #'+(i+1)+' ('+p+'%)</span><b style="color:#34d399">'+(showLivePool ? (fmtMoney((pool*p)/100)+' '+curCode) : (p+'% of Today Pool'))+'</b></div>').join("")
       + '<div class="rule-row"><span>Ranks #6 - #10</span><span style="color:#94a3b8">Displayed on Board</span></div></div>'
       + '<div class="rules-card"><h3>⏰ Auto Payout &amp; Tier Info</h3>'
       + '<div class="rule-row"><span>Exchange Rate</span><b style="color:#38bdf8">$1 USD = ৳'+usdRate.toFixed(2)+' BDT</b></div>'
@@ -2638,6 +2653,7 @@ function renderBoard(data){
       + '<div class="rule-row"><span>🥈 Silver</span><b>'+(reqs.silver_min||5)+'+ OTPs/day</b></div></div>';
 }
 loadBoard();
+setInterval(loadBoard, 20000);
 </script>
 </body>
 </html>`;
@@ -2688,7 +2704,7 @@ function formatBdClock(ts) {
 function trafficViewKb(appOrigin = "", plain = false, uid = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=4` : "?v=4";
+  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=5` : "?v=5";
   if (plain) {
     return ikb([
       [{ text: "📊 Live Traffic", web_app: { url: `${origin}/traffic-app${uq}` } }],
@@ -3822,7 +3838,7 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
         const nowBdMins = bdDt.getUTCHours() * 60 + bdDt.getUTCMinutes();
         const [lh, lm] = lbCfg.auto_live_time.split(":").map(Number);
         if (nowBdMins >= (lh * 60 + lm)) {
-          lb.settings.bonus_pool = Number(((lb.daily_payouts[ck] * lbCfg.auto_pool_percent) / 100).toFixed(2));
+          lb.settings.bonus_pool = calcAutoPoolShare(lb.daily_payouts[ck], lbCfg.auto_pool_percent);
           lb.settings.auto_live_day = ck;
         } else {
           lb.settings.bonus_pool = 0;
@@ -5086,7 +5102,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         );
         const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
         const autoPct = cfg.auto_pool_percent;
-        const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
+        const todayShare = calcAutoPoolShare(todayPayout, autoPct);
         const liveTimeStr = formatLiveTime12h(cfg.auto_live_time);
         const liveStateTxt = cfg.bonus_pool > 0
           ? `${fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig)} (${lb.settings?.pool_set_day === todayKey ? "Manual" : `${liveTimeStr} Auto`})`
@@ -5223,7 +5239,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         );
         const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
         const autoPct = cfg.auto_pool_percent;
-        const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
+        const todayShare = calcAutoPoolShare(todayPayout, autoPct);
         const qRow = [];
         if (todayShare > 0) qRow.push(btn(`⚡ Use Today ${autoPct}% (৳${todayShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|set", style: "success" }));
         const rows = [];
@@ -5285,7 +5301,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           Object.values(lb.daily_service_payouts?.[todayKey] || {}).reduce((s, d) => s + Number(d?.otps || 0), 0)
         );
         const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
-        const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
+        const todayShare = calcAutoPoolShare(todayPayout, autoPct);
         const svcMap = lb.daily_service_payouts?.[todayKey] || {};
         const svcLines = Object.entries(svcMap).sort((a, b) => (b[1]?.payout || 0) - (a[1]?.payout || 0)).map(([s, d]) => {
           const sp = Number(d?.payout || 0), sc = Number(d?.otps || 0);
@@ -5469,7 +5485,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [todayKey]);
         const autoPct = cfg.auto_pool_percent;
         const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
-        const todayShare = Number(((todayPayout * autoPct) / 100).toFixed(2));
+        const todayShare = calcAutoPoolShare(todayPayout, autoPct);
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_pool" }; await db.saveUser(uid, u); }
         const qBtns = [];
         if (todayShare > 0) qBtns.push(btn(`⚡ Use Today ${autoPct}% (৳${todayShare.toFixed(2)})`, { callback_data: "adm_lb_apply_pool|set", style: "success" }));
@@ -5483,12 +5499,17 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         );
       } else if (data === "adm_lb_remove_pool") {
         const lb = await db.getFreshLeaderboard();
-        const todayKey = new Date((nowTs() + 6 * 3600) * 1000).toISOString().slice(0, 10);
+        const cfg = getLeaderboardConfig(lb);
+        const bdDate = new Date((nowTs() + 6 * 3600) * 1000);
+        const todayKey = bdDate.toISOString().slice(0, 10);
+        const nowBdMins = bdDate.getUTCHours() * 60 + bdDate.getUTCMinutes();
+        const [lh, lm] = cfg.auto_live_time.split(":").map(Number);
+        const pastLive = nowBdMins >= (lh * 60 + lm);
         lb.settings.bonus_pool = 0;
-        lb.settings.pool_set_day = todayKey;
+        lb.settings.pool_set_day = pastLive ? todayKey : "";
         lb.settings.auto_live_day = "";
         await db.saveLeaderboard(lb);
-        await tg.safeEditMessage(chatId, msgId, `🗑️ Today's Leaderboard Bonus Pool has been removed!\n\n📊 <i>লিডারবোর্ডে এখন পেন্ডিং মেসেজ ("${escapeHtml(getLeaderboardConfig(lb).pending_text)}") দেখাবে।</i>`, ikb([[btn("🏆 Back to Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        await tg.safeEditMessage(chatId, msgId, `🗑️ Today's Leaderboard Bonus Pool has been removed!\n\n📊 <i>লিডারবোর্ডে এখন পেন্ডিং মেসেজ ("${escapeHtml(cfg.pending_text)}") দেখাবে।</i>`, ikb([[btn("🏆 Back to Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_lb_set_pcts") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_pcts" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `📊 Enter <b>5 percentages</b> separated by space for Top 1 to Top 5:\n\nDefault: <code>40 30 20 6 4</code>\n<i>(Top 1=40%, Top 2=30%, Top 3=20%, Top 4=6%, Top 5=4%)</i>\n\nSend /cancel to abort.`);
