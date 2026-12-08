@@ -3016,7 +3016,7 @@ function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").
 let customIcons = {};
 function svcBadge(s){
   const ci = customIcons[s];
-  if (ci && /^https?:\/\//i.test(ci)) return '<span class="svc-dot" style="background:transparent;overflow:hidden"><img src="'+esc(ci)+'" alt="" style="width:100%;height:100%;object-fit:cover;border-radius:6px"></span>';
+  if (ci && /^https?:/i.test(String(ci)) && String(ci).includes("://")) return '<span class="svc-dot" style="background:transparent;overflow:hidden"><img src="'+esc(ci)+'" alt="" style="width:100%;height:100%;object-fit:cover;border-radius:6px"></span>';
   if (ci) return '<span class="svc-dot" style="background:#1e293b;font-size:13px">'+esc(ci)+'</span>';
   const m = svcMeta[s] || { bg: "#4f46e5", ch: String(s||"S")[0].toUpperCase() };
   return '<span class="svc-dot" style="background:'+m.bg+'">'+esc(m.ch)+'</span>';
