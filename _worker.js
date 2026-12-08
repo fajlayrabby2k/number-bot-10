@@ -44,7 +44,7 @@ function fmtDualCurrency(bdtAmt, currency = "BDT", walletConfig = {}) {
   const other = cur === "USD" ? "BDT" : "USD";
   return `<b>${fmtCurrency(bdtAmt, cur, walletConfig, { code: true })}</b> (<code>${fmtCurrency(bdtAmt, other, walletConfig)}</code>)`;
 }
-const DEFAULT_REQUIRED_CHANNELS = ["@ROXYSMSNEWS"];
+const DEFAULT_REQUIRED_CHANNELS = [];
 
 const ADMIN_PERMISSIONS = {
   numbers: "📱 Add/Remove Numbers",
@@ -297,7 +297,7 @@ const DEFAULT_WALLET_CONFIG = {
     Instagram: { global: 0.5, country: {} }, Tiktok: { global: 0.5, country: {} },
   },
   min_withdraw: 10.0, withdraw_enabled: true, referral_percent: 5.0,
-  required_channels: ["@ROXYSMSNEWS"], usd_to_bdt_rate: 128.0, default_currency: "BDT", dual_currency_enabled: true, usd_to_bdt_migrated: true,
+  required_channels: [], usd_to_bdt_rate: 128.0, default_currency: "BDT", dual_currency_enabled: true, usd_to_bdt_migrated: true, main_channel_url: "", support_username: "",
   oxapay: { api_key: "", currency: "POL", network: "POLYGON", callback_url: "" },
   manual_withdraw: { enabled: true, min_amount: 10.0, instructions: "Send Bkash number to receive manual payment." },
   auto_withdraw_limit_per_day: 3, withdraw_tutorial_url: "",
@@ -337,11 +337,7 @@ const DEFAULT_LEADERBOARD = {
   },
 };
 
-const CHANNEL_TITLE_CACHE = {
-  "@ROXYSMSNEWS": "𝗥𝗢𝗫𝗬 𝗦𝗠𝗦 𝗡𝗘𝗪𝗦",
-  "@ROXYMETHOT": "𝐑𝐎𝐗𝐘 𝐌𝐄𝐓𝐇𝐎𝐃",
-  "@ROXYSMSBACKUP": "𝐑𝐎𝐗𝐘 𝐒𝗠𝗦 𝐖𝐎𝐑𝐋𝐃",
-};
+const CHANNEL_TITLE_CACHE = {};
 
 // ============ 2. UTILITIES & PURE-JS XLSX PARSER ============
 function nowTs() { return Math.floor(Date.now() / 1000); }
@@ -1245,28 +1241,62 @@ class BotDB {
     const now = nowTs();
     await this.d1.prepare("UPDATE sold SET expires_at = ? WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?)").bind(now - 1, String(uid), now).run();
   }
-  async findActiveSoldByCandidates(cands, now) {
+  async findActiveSoldByCandidates(cands, now, rawInput = "") {
+    const rawStr = String(rawInput || "").trim();
+    const hasMask = /[*xX#]/.test(rawStr);
     const cleans = [], l6 = [], l4 = [];
+    let maskPrefix = "", maskSuffix = "";
+    if (hasMask) {
+      const m = rawStr.match(/^(\+?\d+)[^0-9]+(\d+)$/);
+      if (m) {
+        maskPrefix = m[1].replace(/[^\d]/g, "");
+        maskSuffix = m[2].replace(/[^\d]/g, "");
+      }
+    }
     for (const c of cands || []) {
       const cl = String(c).replace(/[^\d]/g, "");
-      if (cl.length >= 6) { cleans.push(cl); if (cl.replace(/^0+/, "")) cleans.push(cl.replace(/^0+/, "")); l6.push(cl.slice(-6)); }
+      if (cl.length >= 6) {
+        cleans.push(cl);
+        const nz = cl.replace(/^0+/, "");
+        if (nz) cleans.push(nz);
+        l6.push(cl.slice(-6));
+      }
       if (cl.length >= 4) l4.push(cl.slice(-4));
     }
     const map = new Map();
-    if (cleans.length) {
+    if (!hasMask && cleans.length) {
       const u = [...new Set(cleans)].slice(0, 30);
       const { results } = await this.d1.prepare(`SELECT * FROM sold WHERE (expires_at IS NULL OR expires_at > ?) AND clean_number IN (${u.map(() => "?").join(",")}) ORDER BY ts DESC`).bind(now, ...u).all();
       for (const r of results || []) map.set(r.id, r);
+      // Fallback ONLY for local-format numbers missing country dial prefix (must match full trailing digits, never partial last_4 collisions)
+      if (!map.size && l6.length) {
+        const u6 = [...new Set(l6)].slice(0, 20);
+        const { results: r6 } = await this.d1.prepare(`SELECT * FROM sold WHERE (expires_at IS NULL OR expires_at > ?) AND last_6 IN (${u6.map(() => "?").join(",")}) ORDER BY ts DESC`).bind(now, ...u6).all();
+        for (const r of r6 || []) {
+          const sc = String(r.clean_number || "");
+          if (u.some((cand) => cand.length >= 7 && (sc === cand || sc.endsWith(cand) || cand.endsWith(sc)))) {
+            map.set(r.id, r);
+          }
+        }
+      }
+      return [...map.values()];
     }
-    if (!map.size && l6.length) {
-      const u = [...new Set(l6)].slice(0, 20);
-      const { results } = await this.d1.prepare(`SELECT * FROM sold WHERE (expires_at IS NULL OR expires_at > ?) AND last_6 IN (${u.map(() => "?").join(",")}) ORDER BY ts DESC`).bind(now, ...u).all();
-      for (const r of results || []) map.set(r.id, r);
-    }
-    if (!map.size && l4.length) {
-      const u = [...new Set(l4)].slice(0, 20);
-      const { results } = await this.d1.prepare(`SELECT * FROM sold WHERE (expires_at IS NULL OR expires_at > ?) AND last_4 IN (${u.map(() => "?").join(",")}) ORDER BY ts DESC`).bind(now, ...u).all();
-      for (const r of results || []) map.set(r.id, r);
+    if (hasMask) {
+      const sfx = maskSuffix || (l4[0] || "");
+      if (sfx.length >= 6) {
+        const { results } = await this.d1.prepare(`SELECT * FROM sold WHERE (expires_at IS NULL OR expires_at > ?) AND last_6 = ? ORDER BY ts DESC`).bind(now, sfx.slice(-6)).all();
+        for (const r of results || []) {
+          const sc = String(r.clean_number || "");
+          if ((!maskPrefix || sc.startsWith(maskPrefix)) && sc.endsWith(sfx)) map.set(r.id, r);
+        }
+      }
+      if (!map.size && sfx.length >= 4) {
+        const { results } = await this.d1.prepare(`SELECT * FROM sold WHERE (expires_at IS NULL OR expires_at > ?) AND last_4 = ? ORDER BY ts DESC`).bind(now, sfx.slice(-4)).all();
+        for (const r of results || []) {
+          const sc = String(r.clean_number || "");
+          if ((!maskPrefix || sc.startsWith(maskPrefix)) && sc.endsWith(sfx)) map.set(r.id, r);
+        }
+      }
     }
     return [...map.values()];
   }
@@ -1390,7 +1420,7 @@ class BotDB {
 function mainMenuKb(isAdmin = false, showClaimBonus = true, appOrigin = "", uid = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=2` : "?v=2";
+  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=3` : "?v=3";
   const row2 = [{ text: "💰 My Wallet", style: "success" }];
   if (showClaimBonus) row2.push({ text: "💎 Claim Bonus", style: "primary" });
   const rows = [
@@ -1526,6 +1556,31 @@ function parseChannelEntry(ch) {
   const clean = s.startsWith("@") ? s : (/^-?\d+$/.test(s) ? s : `@${s}`);
   const url = clean.startsWith("@") ? `https://t.me/${clean.slice(1)}` : "";
   return { id: clean, url };
+}
+function getMainChannelUrl(walletConfig = {}) {
+  if (walletConfig?.main_channel_cleared) return "";
+  const explicit = String(walletConfig?.main_channel_url || "").trim();
+  if (explicit) {
+    if (/^https?:\/\//i.test(explicit)) return explicit;
+    return `https://t.me/${explicit.replace(/^@/, "")}`;
+  }
+  const req = Array.isArray(walletConfig?.required_channels) ? walletConfig.required_channels : [];
+  for (const ch of req) {
+    const entry = parseChannelEntry(ch);
+    if (entry?.url && !/ROXYSMSNEWS/i.test(entry.url) && !/ROXYSMSNEWS/i.test(entry.id || "")) return entry.url;
+  }
+  return "";
+}
+function getLiveSupportUsername(walletConfig = {}) {
+  const raw = String(walletConfig?.support_username || "").trim();
+  if (!raw) return "";
+  const m = /^https?:\/\/(?:t\.me|telegram\.me)\/([A-Za-z0-9_]{3,32})(?:[/?#].*)?$/i.exec(raw);
+  const uname = m ? m[1] : raw.replace(/^@/, "");
+  return /^[A-Za-z0-9_]{3,32}$/.test(uname) ? uname : "";
+}
+function getLiveSupportUrl(walletConfig = {}) {
+  const uname = getLiveSupportUsername(walletConfig);
+  return uname ? `https://t.me/${uname}` : "";
 }
 async function getChannelTitle(ch, tg) {
   const entry = parseChannelEntry(ch);
@@ -2482,7 +2537,7 @@ function formatBdClock(ts) {
 function trafficViewKb(appOrigin = "", plain = false, uid = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=2` : "?v=2";
+  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=3` : "?v=3";
   if (plain) {
     return ikb([
       [{ text: "📊 Live Traffic", web_app: { url: `${origin}/traffic-app${uq}` } }],
@@ -2849,8 +2904,14 @@ function renderTrafficAppHtml() {
   .vol-btn{background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.18);color:#e2e8f0;font-size:11.5px;font-weight:700;padding:6px 12px;border-radius:99px;cursor:pointer;display:flex;align-items:center;gap:4px}
   .vol-btn:active{transform:scale(.95)}
   .eq{display:flex;align-items:center;gap:4px;height:20px}
-  .eq i{display:block;width:3.5px;border-radius:4px;background:rgba(147,197,253,.28);transition:height .25s,background .25s}
+  .eq i{display:block;width:3.5px;border-radius:4px;background:rgba(147,197,253,.35);transform-origin:center;animation:eqDance .9s ease-in-out infinite}
   .eq i.on{background:linear-gradient(180deg,#4ade80,#38bdf8)}
+  @keyframes eqDance{0%,100%{transform:scaleY(.35)}50%{transform:scaleY(1.15)}}
+  @keyframes waveBob{0%,100%{transform:translateY(2.5px) scaleY(.82)}50%{transform:translateY(-2.5px) scaleY(1.14)}}
+  @keyframes waveSlide{0%,100%{transform:translateX(0)}50%{transform:translateX(-42%)}}
+  @keyframes barRun{0%{transform:translateX(-55%)}100%{transform:translateX(155%)}}
+  .wave-osc{transform-origin:center;animation:waveBob 2.2s ease-in-out infinite}
+  .wave-scroll{animation:waveSlide 4.5s linear infinite}
   .stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
   .st-card{border-radius:16px;padding:12px;display:flex;align-items:center;gap:10px;position:relative;overflow:hidden;box-shadow:0 2px 10px rgba(15,23,42,.05)}
   .st-green{background:linear-gradient(135deg,#ecfdf5,#dcfce7);border:1px solid #bbf7d0}
@@ -2909,8 +2970,8 @@ function renderTrafficAppHtml() {
   .lc-bot{display:flex;align-items:center;justify-content:space-between;gap:10px}
   .lc-stat{flex:1;min-width:0}
   .lc-recv{display:flex;align-items:center;gap:5px;font-size:11.5px;font-weight:700;color:#15803d;margin-bottom:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .prog-stripe{height:5px;border-radius:99px;background:repeating-linear-gradient(125deg,#dcfce7 0 8px,#f0fdf4 8px 16px);overflow:hidden}
-  .prog-stripe i{display:block;height:100%;width:68%;border-radius:99px;background:linear-gradient(90deg,#4ade80,#16a34a)}
+  .prog-stripe{height:5px;border-radius:99px;background:#dcfce7;overflow:hidden;position:relative}
+  .prog-stripe i{display:block;height:100%;width:48%;border-radius:99px;background:linear-gradient(90deg,#4ade80,#16a34a,#4ade80);animation:barRun 1.7s ease-in-out infinite}
   .get-num-btn{background:linear-gradient(135deg,#22c55e,#16a34a);border:0;color:#fff;font-size:12.5px;font-weight:800;padding:8px 14px;border-radius:99px;cursor:pointer;white-space:nowrap;box-shadow:0 4px 12px rgba(22,163,74,.3)}
   .get-num-btn:active{transform:scale(.96)}
   .get-num-btn:disabled{opacity:.6}
@@ -2937,7 +2998,7 @@ function renderTrafficAppHtml() {
     </div>
     <div class="ticker">
       <div class="tk-lbl"><span class="tk-dot"></span> LIVE OTP</div>
-      <div class="tk-txt" id="tickerTxt">Waiting for the next OTP...</div>
+      <div class="tk-txt" id="tickerTxt"><span>⚡ Running &middot; OTP Receiving...</span></div>
     </div>
     <div class="vol-row">
       <button class="vol-btn" onclick="chgVol(-1)">🔉 Vol &minus;</button>
@@ -2958,8 +3019,8 @@ function renderTrafficAppHtml() {
       <div class="st-dot"></div>
       <div class="st-ico">🕒</div>
       <div>
-        <div class="st-val" id="lastTime">—</div>
-        <div class="st-sub">last OTP received</div>
+        <div class="st-val" id="lastTime">⚡ Running</div>
+        <div class="st-sub">OTP stream active</div>
       </div>
     </div>
   </div>
@@ -3039,9 +3100,9 @@ function showToast(msg){
 }
 function renderEq(){
   const eq = document.getElementById("eqBars");
-  const heights = [7,11,15,9,17,13,18,12,16,9,14,10,7];
+  const heights = [9,14,18,11,19,15,20,13,18,10,16,12,9];
   const activeCnt = muted ? 0 : Math.round((volLevel / 10) * heights.length);
-  eq.innerHTML = heights.map((h, i) => '<i class="'+(i<activeCnt?'on':'')+'" style="height:'+h+'px"></i>').join("");
+  eq.innerHTML = heights.map((h, i) => '<i class="'+(i<activeCnt?'on':'')+'" style="height:'+h+'px;animation-delay:'+(i*0.09).toFixed(2)+'s;animation-duration:'+(0.75+(i%4)*0.14).toFixed(2)+'s"></i>').join("");
 }
 function chgVol(d){
   volLevel = Math.max(0, Math.min(10, volLevel + d * 2));
@@ -3088,26 +3149,32 @@ function setPlat(p){
 function sparkSvg(pts, w, h, endDot, strokeCol){
   const col = strokeCol || "#2563eb";
   const fillCol = col === "#22c55e" ? "rgba(34,197,94,0.14)" : (strokeCol ? "rgba(148,163,184,0.12)" : "rgba(59,130,246,0.10)");
-  const arr = Array.isArray(pts) && pts.length >= 2 ? pts : [0,0,0,0,0,0];
-  const maxV = Math.max(1, ...arr), pad = 4, uw = w - (endDot ? 10 : 4), uh = h - pad * 2;
-  const coords = arr.map((v, i) => {
-    const x = 2 + (i / (arr.length - 1)) * uw;
-    const y = h - pad - (v / maxV) * uh;
-    return [x, y];
-  });
-  let d = "M" + coords[0][0].toFixed(1) + "," + coords[0][1].toFixed(1);
-  for (let i = 1; i < coords.length; i++) {
-    const xc = ((coords[i - 1][0] + coords[i][0]) / 2).toFixed(1);
-    const yc = ((coords[i - 1][1] + coords[i][1]) / 2).toFixed(1);
-    d += " Q" + coords[i - 1][0].toFixed(1) + "," + coords[i - 1][1].toFixed(1) + " " + xc + "," + yc;
-  }
-  const last = coords[coords.length - 1];
-  d += " L" + last[0].toFixed(1) + "," + last[1].toFixed(1);
-  const area = d + " L" + last[0].toFixed(1) + "," + h + " L" + coords[0][0].toFixed(1) + "," + h + " Z";
-  const dot = endDot ? '<circle cx="'+last[0].toFixed(1)+'" cy="'+last[1].toFixed(1)+'" r="4" fill="#fff" stroke="'+col+'" stroke-width="2.2"/>' : "";
-  return '<svg viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none" style="width:100%;height:100%;display:block">'
+  const rawArr = Array.isArray(pts) && pts.length >= 2 ? pts : [0,0,0,0,0,0];
+  const isFlat = Math.max(0, ...rawArr) <= 0;
+  const arr = isFlat ? [1.2, 2.5, 1.4, 3.1, 1.8, 3.4, 2.0, 2.9, 1.5, 3.2, 1.7, 2.6] : rawArr;
+  const maxV = Math.max(1, ...arr), pad = 5, uw = w - (endDot ? 10 : 4), uh = h - pad * 2;
+  const buildWave = (vals, xOffset, spanW) => {
+    const coords = vals.map((v, i) => [xOffset + (i / (vals.length - 1)) * spanW, h - pad - (v / maxV) * uh]);
+    let d = "M" + coords[0][0].toFixed(1) + "," + coords[0][1].toFixed(1);
+    for (let i = 1; i < coords.length; i++) {
+      const xc = ((coords[i - 1][0] + coords[i][0]) / 2).toFixed(1);
+      const yc = ((coords[i - 1][1] + coords[i][1]) / 2).toFixed(1);
+      d += " Q" + coords[i - 1][0].toFixed(1) + "," + coords[i - 1][1].toFixed(1) + " " + xc + "," + yc;
+    }
+    const last = coords[coords.length - 1];
+    d += " L" + last[0].toFixed(1) + "," + last[1].toFixed(1);
+    return { d, coords, last };
+  };
+  const loopVals = arr.concat(arr.slice(1));
+  const w1 = buildWave(loopVals, 0, uw * 2);
+  const area = w1.d + " L" + w1.last[0].toFixed(1) + "," + h + " L" + w1.coords[0][0].toFixed(1) + "," + h + " Z";
+  const single = buildWave(arr, 2, uw);
+  const dot = endDot ? '<circle cx="'+single.last[0].toFixed(1)+'" cy="'+single.last[1].toFixed(1)+'" r="4" fill="#fff" stroke="'+col+'" stroke-width="2.2"><animate attributeName="r" values="3.5;5.2;3.5" dur="1.3s" repeatCount="indefinite"/></circle>' : "";
+  return '<svg viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none" style="width:100%;height:100%;display:block;overflow:hidden">'
+    + '<g class="wave-osc"><g class="wave-scroll">'
     + '<path d="'+area+'" fill="'+fillCol+'"/>'
-    + '<path d="'+d+'" fill="none" stroke="'+col+'" stroke-width="2" stroke-linecap="round"/>'
+    + '<path d="'+w1.d+'" fill="none" stroke="'+col+'" stroke-width="2" stroke-linecap="round"/>'
+    + '</g></g>'
     + dot + '</svg>';
 }
 function speedGauge(spd){
@@ -3128,14 +3195,14 @@ function liveCardHtml(r){
     + speedGauge(r.speed) + '</div>'
     + '<div class="lc-wave">' + sparkSvg(r.live_buckets, 300, 38, true, "#22c55e") + '</div>'
     + '<div class="lc-bot"><div class="lc-stat">'
-    + '<div class="lc-recv">✅ <span>' + r.live_count + ' OTP (' + winM + 'm) &middot; ' + r.count + ' today &middot; ' + esc(r.live_start_time || r.start_time) + '</span></div>'
+    + '<div class="lc-recv">⚡ <span>OTP Receiving &middot; Running (' + esc(r.live_start_time || r.start_time) + ')</span></div>'
     + '<div class="prog-stripe"><i></i></div></div>'
     + '<button class="get-num-btn" data-svc="' + esc(r.service) + '" data-country="' + esc(r.country) + '">⚡ Get Number &rarr;</button>'
     + '</div></div>';
 }
 function rowHtml(r){
   const stLine = r.count > 0
-    ? ('▶ ' + r.count + ' OTP &middot; ' + esc(r.start_time))
+    ? ('⚡ OTP Receiving &middot; ' + esc(r.start_time))
     : ('📦 ' + (r.stock_count || 0) + ' in stock');
   const waveCol = r.is_live ? "#22c55e" : null;
   const actBtn = r.is_live
@@ -3151,7 +3218,7 @@ function rowHtml(r){
 }
 function pastRowHtml(r){
   const statTxt = r.count > 0
-    ? (r.count + ' OTP &middot; ' + esc(r.day_tag) + ' &middot; ' + esc(r.latest_time))
+    ? ('⚡ Worked &middot; ' + esc(r.day_tag) + ' &middot; ' + esc(r.latest_time))
     : ((r.sold_count || r.added_count) ? ('Stock: ' + (r.sold_count || r.added_count) + ' used &middot; ' + esc(r.day_tag)) : (esc(r.day_tag) + ' &middot; ' + esc(r.latest_time)));
   return '<div class="row past">'
     + '<div class="row-l">' + flagHtml(r)
@@ -3181,7 +3248,7 @@ function renderView(data){
   document.getElementById("liveCountries").textContent = liveC + (liveC === 1 ? " country" : " countries");
   const winEl = document.getElementById("liveWinNote");
   if (winEl) winEl.textContent = "Last " + (data.live_window_mins || 60) + "m • tap Get Number";
-  document.getElementById("lastTime").textContent = data.last_otp_time || "—";
+  document.getElementById("lastTime").textContent = liveC > 0 ? "⚡ Receiving" : "⚡ Running";
   document.getElementById("todayCnt").textContent = todayC + (todayC === 1 ? " country today" : " countries today");
   document.getElementById("pastCnt").textContent = pastC + (pastC === 1 ? " country finished" : " countries finished");
 
@@ -3209,17 +3276,19 @@ function renderView(data){
 }
 async function tryNow(btnEl, svc, country){
   const origHtml = btnEl.innerHTML;
-  btnEl.disabled = true; btnEl.textContent = "Sending...";
+  const isGetNum = btnEl.classList.contains("get-num-btn");
+  const reqMode = isGetNum ? "select_service" : "direct";
+  btnEl.disabled = true; btnEl.textContent = isGetNum ? "Opening..." : "Sending...";
   try{
     if (!uid) {
-      showToast("Open inside Telegram bot to get numbers");
+      showToast(isGetNum ? "Open inside Telegram bot to select a service" : "Open inside Telegram bot to get numbers");
       btnEl.disabled = false; btnEl.innerHTML = origHtml;
       return;
     }
     const res = await fetch("/api/traffic-try", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ uid, service: svc, country })
+      body: JSON.stringify({ uid, service: svc, country, mode: reqMode })
     });
     const out = await res.json().catch(() => ({ ok: false }));
     if (out.ok) {
@@ -3227,7 +3296,7 @@ async function tryNow(btnEl, svc, country){
         showToast("Join required channels in bot chat first!");
         btnEl.disabled = false; btnEl.innerHTML = origHtml;
       } else {
-        showToast("Sent " + svc + " to your chat!");
+        showToast(out.mode === "select_service" ? "Select a Service opened in chat!" : ("Sent " + svc + " to your chat!"));
         btnEl.disabled = false; btnEl.innerHTML = origHtml;
         if (tg) setTimeout(() => { try { tg.close(); } catch(e){} }, 350);
       }
@@ -3256,12 +3325,13 @@ async function loadTraffic(manual){
         playBeep(false);
       }
       lastEventId = ev.id;
-      const evLiveCnt = Number(ev.live_count || 1);
       const pillFlag = ev.iso ? '<img src="https://flagcdn.com/w40/'+esc(ev.iso)+'.png" style="width:16px;height:12px;border-radius:3px;object-fit:cover" alt="">' : esc(ev.flag||'🌍');
-      document.getElementById("tickerTxt").innerHTML = age <= 900
-        ? '<span class="tk-amber">🟠 ' + esc(ev.service) + ' (' + esc(ev.masked_num) + ') &middot; ' + esc(ev.time) + '</span>'
-          + '<span class="tk-pill">' + pillFlag + ' ' + evLiveCnt + ' OTP</span>'
-        : '<span style="margin:0 auto;color:#93c5fd">Waiting for the next OTP...</span>';
+      document.getElementById("tickerTxt").innerHTML = (age <= ((data.live_window_mins || 60) * 60))
+        ? '<span class="tk-amber">⚡ Running OTP &middot; ' + esc(ev.service) + ' (' + esc(ev.country_name || "Live") + ')</span>'
+          + '<span class="tk-pill">' + pillFlag + ' Receiving</span>'
+        : '<span style="margin:0 auto;color:#93c5fd">⚡ Running &middot; OTP Receiving...</span>';
+    } else {
+      document.getElementById("tickerTxt").innerHTML = '<span style="margin:0 auto;color:#93c5fd">⚡ Running &middot; OTP Receiving...</span>';
     }
     renderView(data);
     if (manual) showToast("Traffic refreshed");
@@ -3425,11 +3495,17 @@ function fnvHash(str) {
 }
 
 async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, service, otpCode, smsBody = "", eventTag = "") {
-  const cleanNum = String(number || "").replace(/[^\d]/g, "");
+  const rawInput = String(number || "").trim();
+  const cleanNum = rawInput.replace(/[^\d]/g, "");
   if (!cleanNum) return false;
   const codeStr = String(otpCode || "N/A").trim() || "N/A", now = nowTs();
-  const matches = await db.findActiveSoldByCandidates([cleanNum, `+${cleanNum}`], now);
-  const matched = matches.find((r) => service !== "Unknown" && normalizeServiceName(r.service) === normalizeServiceName(service)) || matches[0];
+  const matches = await db.findActiveSoldByCandidates([cleanNum, `+${cleanNum}`], now, rawInput);
+  const normInSvc = service && service !== "Unknown" ? normalizeServiceName(service) : "";
+  const exactSvcMatch = normInSvc ? matches.find((r) => normalizeServiceName(r.service) === normInSvc) : null;
+  const knownPlatSet = new Set([...Object.keys(platforms || {}), ...Object.values(SERVICE_NORM_MAP)].map((s) => s.toLowerCase()));
+  const isKnownIncomingSvc = normInSvc && knownPlatSet.has(normInSvc.toLowerCase());
+  // Only fall back across services if incoming service is generic/unknown (e.g. "Verify"/"SMS"), never route a known Facebook OTP to a WhatsApp holder
+  const matched = exactSvcMatch || (!isKnownIncomingSvc ? matches[0] : matches.find((r) => String(r.clean_number || "") === cleanNum && (!r.service || r.service === "Unknown")) || null);
   const doFilter = Boolean(walletConfig.number_filter?.enabled && cleanNum.length >= 7 && cleanNum !== codeStr);
 
   if (!matched) {
@@ -3672,7 +3748,7 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
       if (toDeliver.length) {
         for (const p of [...toDeliver].reverse()) {
           try {
-            if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, p.clean, normalizeServiceName(p.svc), p.extractedCode, p.sms, p.eventTag)) {
+            if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, p.num, normalizeServiceName(p.svc), p.extractedCode, p.sms, p.eventTag)) {
               total++;
               apiDelivered++;
             }
@@ -5181,19 +5257,48 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       }
       else if (data === "adm_menu_broadcast") {
         const snOn = walletConfig.stock_notify_enabled !== false;
-        await tg.safeEditMessage(chatId, msgId, `📢 <b>Announcement &amp; Channels</b>\n\n🔔 <b>Auto Stock Notify on Add Numbers:</b> ${snOn ? "ON ✅" : "OFF ❌"}\n📣 <i>Send Announcement দিয়ে টেক্সট, ছবি, ভিডিও, ডকুমেন্ট বা ফরওয়ার্ড পোস্ট সবই সব ইউজারকে পাঠাতে পারবেন।</i>`, ikb([[btn("📣 Send Announcement", { callback_data: "adm_announcement", style: "success" })], [btn("🔒 Required Channels", { callback_data: "adm_channels_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.channel_settings }), btn(`🔔 Auto Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
-      }
-      else if (data === "adm_channels_menu") {
+        const mUrl = getMainChannelUrl(walletConfig);
+        const supUser = getLiveSupportUsername(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, `📢 <b>Announcement &amp; Channels</b>\n\n📢 <b>Main Channel (Support):</b> ${mUrl ? `<code>${escapeHtml(mUrl)}</code>` : "<i>Not Set</i>"}\n💬 <b>Live Support Username:</b> ${supUser ? `<code>@${escapeHtml(supUser)}</code>` : "<i>Not Set (In-bot chat)</i>"}\n🔔 <b>Auto Stock Notify on Add Numbers:</b> ${snOn ? "ON ✅" : "OFF ❌"}\n📣 <i>Send Announcement দিয়ে টেক্সট, ছবি, ভিডিও, ডকুমেন্ট বা ফরওয়ার্ড পোস্ট সবই সব ইউজারকে পাঠাতে পারবেন।</i>`, ikb([[btn("📣 Send Announcement", { callback_data: "adm_announcement", style: "success" })], [btn("📢 Main Channel Link", { callback_data: "adm_main_channel_menu", style: "primary" }), btn("👤 Support Username", { callback_data: "adm_support_user_menu", style: "primary" })], [btn("🔒 Required Channels", { callback_data: "adm_channels_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.channel_settings }), btn(`🔔 Auto Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data === "adm_main_channel_menu") {
+        const curUrl = getMainChannelUrl(walletConfig);
+        const rows = [[btn("✏️ Set Main Channel Link", { callback_data: "adm_set_main_channel", style: "success" })]];
+        if (curUrl) rows.push([btn("🗑️ Remove Main Channel Button", { callback_data: "adm_clear_main_channel", style: "danger" })]);
+        rows.push([btn("🔙 Back", { callback_data: "adm_menu_broadcast", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        await tg.safeEditMessage(chatId, msgId, `📢 <b>Support Main Channel Setup</b>\n\n• <b>Current Link:</b> ${curUrl ? `<code>${escapeHtml(curUrl)}</code>` : "<i>Not Set (Hidden in Support menu)</i>"}\n\nইউজারের <b>💬 Support</b> মেনুতে <b>📢 Main Channel</b> বাটন চাপলে এই চ্যানেলের লিংকে নিয়ে যাবে।`, ikb(rows));
+      } else if (data === "adm_set_main_channel") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_main_channel" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, "📢 Send your <b>Main Channel</b> username or invite link (e.g. <code>@YourChannel</code> or <code>https://t.me/YourChannel</code>):\n\nSend /cancel to abort.");
+      } else if (data === "adm_clear_main_channel") {
+        walletConfig.main_channel_url = "";
+        walletConfig.main_channel_cleared = true;
+        await db.saveWalletConfig(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, "✅ Main Channel button removed from Support menu.", ikb([[btn("📢 Main Channel Setup", { callback_data: "adm_main_channel_menu", style: "primary" }), btn("🔙 Back", { callback_data: "adm_menu_broadcast", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data === "adm_support_user_menu") {
+        const curUser = getLiveSupportUsername(walletConfig);
+        const curLink = getLiveSupportUrl(walletConfig);
+        const rows = [[btn("✏️ Set Support Username", { callback_data: "adm_set_support_user", style: "success" })]];
+        if (curUser) rows.push([btn("🗑️ Remove Support Username", { callback_data: "adm_clear_support_user", style: "danger" })]);
+        rows.push([btn("🔙 Back", { callback_data: "adm_menu_broadcast", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        await tg.safeEditMessage(chatId, msgId, `👤 <b>Live Support Username Setup</b>\n\n• <b>Current Username:</b> ${curUser ? `<code>@${escapeHtml(curUser)}</code> (${escapeHtml(curLink)})` : "<i>Not Set (Uses In-Bot Live Chat)</i>"}\n\nইউজারের <b>💬 Support</b> মেনুতে <b>💬 Live Support Chat</b> বাটন চাপলে সরাসরি আপনার এই ইউজারনেমে মেসেজ করার জন্য নিয়ে যাবে।`, ikb(rows));
+      } else if (data === "adm_set_support_user") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_support_user" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, "👤 Send your <b>Live Support</b> Telegram username or link (e.g. <code>@YourUsername</code> or <code>https://t.me/YourUsername</code>):\n\nSend /cancel to abort.");
+      } else if (data === "adm_clear_support_user") {
+        walletConfig.support_username = "";
+        await db.saveWalletConfig(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, "✅ Support username removed. <b>💬 Live Support Chat</b> will now use in-bot chat.", ikb([[btn("👤 Support Username Setup", { callback_data: "adm_support_user_menu", style: "primary" }), btn("🔙 Back", { callback_data: "adm_menu_broadcast", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data === "adm_channels_menu") {
         const chs = walletConfig.required_channels || [];
         const rows = chs.map((c, idx) => { const e = parseChannelEntry(c); return [btn(`❌ Remove: ${e.id}`, { callback_data: `adm_del_ch|${idx}`, style: "danger" })]; });
-        rows.push([btn("➕ Add Channel / Group", { callback_data: "adm_add_channel", style: "success" })]);
+        rows.push([btn("➕ Add Channel / Group", { callback_data: "adm_add_channel", style: "success" }), btn("📢 Main Channel Link", { callback_data: "adm_main_channel_menu", style: "primary" })]);
         if (chs.length) rows.push([btn("🗑️ Clear All (Disable Force Join)", { callback_data: "adm_clear_channels", style: "danger" })]);
         rows.push([btn("🔙 Back", { callback_data: "adm_menu_broadcast", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         const listTxt = chs.length ? chs.map((c, i) => `${i + 1}. <code>${escapeHtml(parseChannelEntry(c).id)}</code>`).join("\n") : "<i>No required channels (Force Join disabled)</i>";
         await tg.safeEditMessage(chatId, msgId, `🔒 <b>Required Channels (Force Join)</b>\n\n${listTxt}`, ikb(rows));
       } else if (data === "adm_add_channel") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_add_channel" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, "📢 Send the Channel/Group username or link:\n\n• Public: <code>@ROXYSMSNEWS</code> or <code>https://t.me/ROXYSMSNEWS</code>\n• Private Group/Channel: <code>-1001234567890 | https://t.me/+InviteLink</code>\n\n<i>(Note: Bot must be Admin in that channel/group!)</i>\nSend /cancel to abort.");
+        await tg.sendMessage(chatId, "📢 Send the Channel/Group username or link:\n\n• Public: <code>@YourChannel</code> or <code>https://t.me/YourChannel</code>\n• Private Group/Channel: <code>-1001234567890 | https://t.me/+InviteLink</code>\n\n<i>(Note: Bot must be Admin in that channel/group!)</i>\nSend /cancel to abort.");
       } else if (data.startsWith("adm_del_ch|")) {
         const idx = parseInt(data.split("|")[1], 10);
         if (Array.isArray(walletConfig.required_channels) && idx >= 0 && idx < walletConfig.required_channels.length) {
@@ -5594,7 +5699,14 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     return new Response("OK");
   }
   if (text.includes("𝐒𝐮𝐩𝐩𝐨𝐫𝐭") || text.toUpperCase().includes("SUPPORT")) {
-    await tg.sendMessage(chatId, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.support_pro, "❓")} Help & Support</b></blockquote>`, { reply_markup: ikb([[btn("💬 Live Support Chat", { callback_data: "start_live_support", style: "success" })], [btn("📢 Main Channel", { url: "https://t.me/ROXYSMSNEWS" })]]) });
+    const mainChUrl = getMainChannelUrl(walletConfig);
+    const liveSupUrl = getLiveSupportUrl(walletConfig);
+    const supBtn = liveSupUrl
+      ? btn("💬 Live Support Chat", { url: liveSupUrl, style: "success" })
+      : btn("💬 Live Support Chat", { callback_data: "start_live_support", style: "success" });
+    const supRows = [[supBtn]];
+    if (mainChUrl) supRows.push([btn("📢 Main Channel", { url: mainChUrl })]);
+    await tg.sendMessage(chatId, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.support_pro, "❓")} Help & Support</b></blockquote>`, { reply_markup: ikb(supRows) });
     return new Response("OK");
   }
   if ((text.includes("𝐀𝐝𝐦𝐢𝐧 𝐏𝐚𝐧𝐞𝐥") || text.toUpperCase().includes("ADMIN PANEL")) && isAdminUser(uid, env, walletConfig)) {
@@ -6280,6 +6392,27 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Method video link for <b>${escapeHtml(svc)}</b> saved!\n<code>${escapeHtml(link)}</code>`, { reply_markup: ikb([[btn("📹 Method Videos", { callback_data: "adm_method_videos_menu" })]]) });
+  } else if (pa.action === "adm_set_main_channel" && isAdminUser(uid, env, walletConfig)) {
+    const raw = text.trim();
+    const link = /^https?:\/\/t\.me\//i.test(raw) ? raw : (raw.startsWith("@") ? `https://t.me/${raw.slice(1)}` : (/^[A-Za-z0-9_]{4,}$/.test(raw) ? `https://t.me/${raw}` : ""));
+    if (!link) { await tg.sendMessage(chatId, "❌ Invalid link/username. Send <code>@YourChannel</code> or <code>https://t.me/YourChannel</code>, or /cancel."); return new Response("OK"); }
+    walletConfig.main_channel_url = link;
+    walletConfig.main_channel_cleared = false;
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ Support <b>Main Channel</b> updated to:\n<code>${escapeHtml(link)}</code>`, { reply_markup: ikb([[btn("📢 Announcement & Channels", { callback_data: "adm_menu_broadcast", style: "primary" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]]) });
+  } else if (pa.action === "adm_set_support_user" && isAdminUser(uid, env, walletConfig)) {
+    const raw = text.trim();
+    const m = /^https?:\/\/(?:t\.me|telegram\.me)\/([A-Za-z0-9_]{3,32})(?:[/?#].*)?$/i.exec(raw);
+    const uname = m ? m[1] : raw.replace(/^@/, "");
+    if (!/^[A-Za-z0-9_]{3,32}$/.test(uname)) {
+      await tg.sendMessage(chatId, "❌ Invalid username. Send <code>@YourUsername</code> or <code>https://t.me/YourUsername</code>, or /cancel.");
+      return new Response("OK");
+    }
+    walletConfig.support_username = `@${uname}`;
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ <b>Live Support Username</b> updated to <code>@${escapeHtml(uname)}</code> (<code>https://t.me/${escapeHtml(uname)}</code>).\n\nইউজারের <b>💬 Support → 💬 Live Support Chat</b> চাপলে এখন সরাসরি আপনার আইডিতে নিয়ে যাবে।`, { reply_markup: ikb([[btn("👤 Support Username Setup", { callback_data: "adm_support_user_menu", style: "primary" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]]) });
   } else if (pa.action === "adm_set_otp_group_url" && isAdminUser(uid, env, walletConfig)) {
     const link = text.trim();
     if (!/^https?:\/\/t\.me\//i.test(link)) { await tg.sendMessage(chatId, "❌ Invalid Telegram link. Must start with <code>https://t.me/</code>. Try again or /cancel."); return new Response("OK"); }
@@ -6381,6 +6514,7 @@ export default {
         const sUid = String(body.uid || "").trim();
         const svc = normalizeServiceName(body.service || "Facebook");
         const ccode = String(body.country || "").trim();
+        const reqMode = String(body.mode || "direct").trim();
         if (!sUid) return new Response(JSON.stringify({ ok: false, error: "Missing user ID" }), { status: 400, headers: { "Content-Type": "application/json" } });
         const db = new BotDB(env.DB), tg = new TelegramAPI(env.BOT_TOKEN);
         await db.preloadCore(sUid);
@@ -6389,6 +6523,10 @@ export default {
           return new Response(JSON.stringify({ ok: true, joined_required: true }), { headers: { "Content-Type": "application/json" } });
         }
         const summary = await db.getAllNumbersSummary();
+        if (reqMode === "select_service") {
+          await tg.sendMessage(sUid, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, { reply_markup: servicesKbAvailable(summary, walletConfig, platforms) });
+          return new Response(JSON.stringify({ ok: true, mode: "select_service" }), { headers: { "Content-Type": "application/json" } });
+        }
         const svcMap = summary?.[svc] || {};
         const [dial] = splitCountryProvider(ccode);
         let targetCountry = Number(svcMap[ccode] || 0) > 0 ? ccode : "";
