@@ -340,7 +340,7 @@ const DEFAULT_LEADERBOARD = {
     bonus_pool: 0,
     auto_pool_enabled: true,
     auto_pool_percent: 10,
-    auto_live_time: "17:00",
+    auto_live_time: "18:00",
     auto_live_day: "",
     rank_percents: [40, 30, 20, 6, 4],
     reward_text: "",
@@ -1979,10 +1979,10 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null, outCtx = null) {
     }
     await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [targetDay]);
     const cfg = getLeaderboardConfig(lb);
-    const isTodayManual = poolSetDay === todayKey;
+    const isTodayManual = poolSetDay === todayKey && Number(lb.settings?.bonus_pool ?? 0) > 0;
     const preservedTodayPool = isTodayManual ? Math.max(0, Number(lb.settings?.bonus_pool ?? 0)) : 0;
     let pool = isTodayManual ? 0 : ((staleDay === targetDay || (!poolSetDay && !autoLiveDay)) ? Math.max(0, Number(lb.settings?.bonus_pool ?? 0)) : 0);
-    if (cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && poolSetDay !== targetDay) {
+    if (cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && !(poolSetDay === targetDay && Number(lb.settings?.bonus_pool ?? 0) > 0)) {
       const yPool = calcAutoPoolShare(lb.daily_payouts?.[targetDay] || 0, cfg.auto_pool_percent);
       if (yPool > pool) pool = yPool;
     }
@@ -2071,8 +2071,9 @@ async function ensureTodayAutoLivePool(db, lb, walletConfig, now = nowTs()) {
   const todayKey = bdDate.toISOString().slice(0, 10);
   const poolSetDay = String(lb.settings?.pool_set_day || "");
   const autoLiveDay = String(lb.settings?.auto_live_day || "");
-  if (poolSetDay === todayKey && lb.settings?.pool_source !== "yday") return false;
-  if ((poolSetDay && poolSetDay !== todayKey) || (autoLiveDay && autoLiveDay !== todayKey) || (lb.settings?.pool_source === "yday") || (!poolSetDay && !autoLiveDay && Number(lb.settings?.bonus_pool || 0) > 0 && (!cfg.enabled || !cfg.auto_pool_enabled || cfg.auto_pool_percent <= 0))) {
+  const isManualPoolToday = poolSetDay === todayKey && Number(lb.settings?.bonus_pool || 0) > 0 && lb.settings?.pool_source !== "yday";
+  if (isManualPoolToday) return false;
+  if ((poolSetDay && poolSetDay !== todayKey) || (poolSetDay === todayKey && Number(lb.settings?.bonus_pool || 0) <= 0) || (autoLiveDay && autoLiveDay !== todayKey) || (lb.settings?.pool_source === "yday") || (!poolSetDay && !autoLiveDay && Number(lb.settings?.bonus_pool || 0) > 0 && (!cfg.enabled || !cfg.auto_pool_enabled || cfg.auto_pool_percent <= 0))) {
     lb.settings.bonus_pool = 0;
     lb.settings.pool_set_day = "";
     lb.settings.auto_live_day = "";
@@ -2209,10 +2210,14 @@ async function getLeaderboardAppData(db, uid, tg = null) {
     const ds = lb.daily_stats?.[dk] || {};
     for (const [uId, c] of Object.entries(ds)) aggStats[uId] = (aggStats[uId] || 0) + Number(c || 0);
   }
-  const todayOtps = Object.values(lb.daily_stats?.[todayKey] || {}).reduce((s, v) => s + Number(v || 0), 0);
+  const todayOtps = Math.max(
+    Object.values(lb.daily_stats?.[todayKey] || {}).reduce((s, v) => s + Number(v || 0), 0),
+    Object.values(lb.daily_service_payouts?.[todayKey] || {}).reduce((s, d) => s + Number(d?.otps || 0), 0)
+  );
   const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
   const todayAutoPool = calcAutoPoolShare(todayPayout, cfg.auto_pool_percent);
-  const effectiveBonusPool = (liveStarted && cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && String(lb.settings?.pool_set_day || "") !== todayKey)
+  const isManualPoolToday = (String(lb.settings?.pool_set_day || "") === todayKey) && Number(cfg.bonus_pool || 0) > 0 && lb.settings?.pool_source !== "yday";
+  const effectiveBonusPool = (liveStarted && cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && !isManualPoolToday)
     ? Math.max(cfg.bonus_pool, todayAutoPool)
     : cfg.bonus_pool;
   const sorted = Object.entries(aggStats).filter(([, c]) => c > 0).sort((a, b) => b[1] - a[1]);
@@ -3827,7 +3832,8 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
     const prevSvc = lb.daily_service_payouts[ck][svcName] || { otps: 0, payout: 0 };
     lb.daily_service_payouts[ck][svcName] = { otps: Number(prevSvc.otps || 0) + 1, payout: Number((Number(prevSvc.payout || 0) + rate).toFixed(4)) };
     const lbCfg = getLeaderboardConfig(lb);
-    if (String(lb.settings?.pool_set_day || "") !== ck) {
+    const isManualPoolToday = String(lb.settings?.pool_set_day || "") === ck && Number(lb.settings?.bonus_pool || 0) > 0 && lb.settings?.pool_source !== "yday";
+    if (!isManualPoolToday) {
       if ((lb.settings?.pool_set_day && lb.settings.pool_set_day !== ck) || (lb.settings?.auto_live_day && lb.settings.auto_live_day !== ck)) {
         lb.settings.bonus_pool = 0;
         lb.settings.pool_set_day = "";
@@ -5500,16 +5506,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data === "adm_lb_remove_pool") {
         const lb = await db.getFreshLeaderboard();
         const cfg = getLeaderboardConfig(lb);
-        const bdDate = new Date((nowTs() + 6 * 3600) * 1000);
-        const todayKey = bdDate.toISOString().slice(0, 10);
-        const nowBdMins = bdDate.getUTCHours() * 60 + bdDate.getUTCMinutes();
-        const [lh, lm] = cfg.auto_live_time.split(":").map(Number);
-        const pastLive = nowBdMins >= (lh * 60 + lm);
         lb.settings.bonus_pool = 0;
-        lb.settings.pool_set_day = pastLive ? todayKey : "";
+        lb.settings.pool_set_day = "";
         lb.settings.auto_live_day = "";
         await db.saveLeaderboard(lb);
-        await tg.safeEditMessage(chatId, msgId, `🗑️ Today's Leaderboard Bonus Pool has been removed!\n\n📊 <i>লিডারবোর্ডে এখন পেন্ডিং মেসেজ ("${escapeHtml(cfg.pending_text)}") দেখাবে।</i>`, ikb([[btn("🏆 Back to Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        await tg.safeEditMessage(chatId, msgId, `🗑️ Today's Leaderboard Bonus Pool has been reset to ৳0!\n\n📊 <i>লাইভ সময়ের আগে পেন্ডিং মেসেজ দেখাবে, অথবা পুরোপুরি বন্ধ রাখতে Auto Live OFF করতে পারেন।</i>`, ikb([[btn("🏆 Back to Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_lb_set_pcts") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_pcts" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `📊 Enter <b>5 percentages</b> separated by space for Top 1 to Top 5:\n\nDefault: <code>40 30 20 6 4</code>\n<i>(Top 1=40%, Top 2=30%, Top 3=20%, Top 4=6%, Top 5=4%)</i>\n\nSend /cancel to abort.`);
