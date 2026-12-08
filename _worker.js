@@ -15,7 +15,12 @@ function getUsdRate(walletConfig) {
   const r = Number(walletConfig?.usd_to_bdt_rate || USD_TO_BDT);
   return (!isNaN(r) && r > 0) ? r : USD_TO_BDT;
 }
+function isDualCurrencyEnabled(walletConfig = null) {
+  if (walletConfig && walletConfig.dual_currency_enabled !== undefined) return walletConfig.dual_currency_enabled !== false;
+  return globalThis._dualCurrencyEnabled !== false;
+}
 function getUserCurrency(user, walletConfig) {
+  if (!isDualCurrencyEnabled(walletConfig)) return "BDT";
   const uc = String(user?.currency || walletConfig?.default_currency || "BDT").toUpperCase();
   return uc === "USD" ? "USD" : "BDT";
 }
@@ -32,6 +37,9 @@ function fmtCurrency(bdtAmt, currency = "BDT", walletConfig = {}, opts = {}) {
   return `৳${n.toFixed(dec)}${opts.code ? " BDT" : ""}`;
 }
 function fmtDualCurrency(bdtAmt, currency = "BDT", walletConfig = {}) {
+  if (!isDualCurrencyEnabled(walletConfig)) {
+    return `<b>${fmtCurrency(bdtAmt, "BDT", walletConfig, { code: true })}</b>`;
+  }
   const cur = String(currency || "BDT").toUpperCase() === "USD" ? "USD" : "BDT";
   const other = cur === "USD" ? "BDT" : "USD";
   return `<b>${fmtCurrency(bdtAmt, cur, walletConfig, { code: true })}</b> (<code>${fmtCurrency(bdtAmt, other, walletConfig)}</code>)`;
@@ -265,14 +273,21 @@ const SERVICE_NORM_MAP = {
   ig: "Instagram", instagram: "Instagram", tt: "Tiktok", tiktok: "Tiktok", imo: "IMO",
 };
 
+const DEFAULT_SERVICE_NORMAL_ICONS = {
+  Facebook: "📘", WhatsApp: "💬", Google: "🔍", Telegram: "✈️",
+  Instagram: "📸", Tiktok: "🎵", TikTok: "🎵", IMO: "📞",
+  Uber: "🚗", Discord: "🎮", Snapchat: "👻", Twitter: "🐦",
+  PayPal: "💳", Amazon: "📦", Shein: "👗", eBay: "🛒",
+  Shop: "🛍️", Rednote: "📕", Alligator: "🐊",
+};
 const DEFAULT_PLATFORMS = {
-  Facebook: { name: "Facebook", emoji_id: "5330470948854314862", short: "FB" },
-  WhatsApp: { name: "WhatsApp", emoji_id: "5233354831984353090", short: "WA" },
-  Google: { name: "Google", emoji_id: "", short: "G" },
-  Telegram: { name: "Telegram", emoji_id: "5364125616801073577", short: "TG" },
-  Instagram: { name: "Instagram", emoji_id: "5364310996179503764", short: "IG" },
-  Tiktok: { name: "Tiktok", emoji_id: "5391044040860906456", short: "TT" },
-  IMO: { name: "IMO", emoji_id: "6237849688544910140", short: "IMO" },
+  Facebook: { name: "Facebook", emoji_id: "5330470948854314862", icon: "📘", short: "FB" },
+  WhatsApp: { name: "WhatsApp", emoji_id: "5233354831984353090", icon: "💬", short: "WA" },
+  Google: { name: "Google", emoji_id: "", icon: "🔍", short: "G" },
+  Telegram: { name: "Telegram", emoji_id: "5364125616801073577", icon: "✈️", short: "TG" },
+  Instagram: { name: "Instagram", emoji_id: "5364310996179503764", icon: "📸", short: "IG" },
+  Tiktok: { name: "Tiktok", emoji_id: "5391044040860906456", icon: "🎵", short: "TT" },
+  IMO: { name: "IMO", emoji_id: "6237849688544910140", icon: "📞", short: "IMO" },
 };
 
 const DEFAULT_WALLET_CONFIG = {
@@ -282,11 +297,11 @@ const DEFAULT_WALLET_CONFIG = {
     Instagram: { global: 0.5, country: {} }, Tiktok: { global: 0.5, country: {} },
   },
   min_withdraw: 10.0, withdraw_enabled: true, referral_percent: 5.0,
-  required_channels: ["@ROXYSMSNEWS"], usd_to_bdt_rate: 128.0, default_currency: "BDT", usd_to_bdt_migrated: true,
+  required_channels: ["@ROXYSMSNEWS"], usd_to_bdt_rate: 128.0, default_currency: "BDT", dual_currency_enabled: true, usd_to_bdt_migrated: true,
   oxapay: { api_key: "", currency: "POL", network: "POLYGON", callback_url: "" },
   manual_withdraw: { enabled: true, min_amount: 10.0, instructions: "Send Bkash number to receive manual payment." },
   auto_withdraw_limit_per_day: 3, withdraw_tutorial_url: "",
-  hidden_numbers: {}, stock_notify_enabled: true, live_traffic_minutes: 60, live_traffic_window: 10, live_traffic_fast: 6, live_traffic_med: 3, live_traffic_mode: 1, live_traffic_show_time: true,
+  hidden_numbers: {}, stock_notify_enabled: true, use_custom_emojis: true, live_traffic_minutes: 60, live_traffic_window: 10, live_traffic_fast: 6, live_traffic_med: 3, live_traffic_mode: 1, live_traffic_show_time: true,
   external_traffic_api: { enabled: true, url: "", last_sync: 0, last_count: 0 },
   withdraw_methods: {
     Bkash: { min_withdraw: 10.0, emoji_id: "6237975191784266396" },
@@ -331,12 +346,15 @@ const CHANNEL_TITLE_CACHE = {
 // ============ 2. UTILITIES & PURE-JS XLSX PARSER ============
 function nowTs() { return Math.floor(Date.now() / 1000); }
 function escapeHtml(str) { return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
-function tgEmoji(emojiId, fallback = "✨") { return `<tg-emoji emoji-id="${emojiId || CUSTOM_EMOJIS.diamond}">${fallback}</tg-emoji>`; }
+function tgEmoji(emojiId, fallback = "✨") {
+  if (globalThis._useCustomEmojis === false) return fallback;
+  return `<tg-emoji emoji-id="${emojiId || CUSTOM_EMOJIS.diamond}">${fallback}</tg-emoji>`;
+}
 
 const _sortedPrem = Object.keys(EMOJI_TO_CUSTOM_TAG).sort((a, b) => b.length - a.length);
 const _premRegex = new RegExp(_sortedPrem.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
 function premiumizeText(t) {
-  if (!t || typeof t !== "string") return t;
+  if (!t || typeof t !== "string" || globalThis._useCustomEmojis === false) return t;
   return t.split(/(<tg-emoji[^>]*>.*?<\/tg-emoji>)/g).map((tok) => tok.startsWith("<tg-emoji") ? tok : tok.replace(_premRegex, (m) => EMOJI_TO_CUSTOM_TAG[m] || m)).join("");
 }
 
@@ -395,8 +413,9 @@ function resolveCountryFlagEid(countryCode, walletConfig = null) {
   return null;
 }
 function getCountryFlagEmoji(countryCode, walletConfig = null) {
+  if (globalThis._useCustomEmojis === false) return getCountryFlagUnicode(countryCode);
   const eid = resolveCountryFlagEid(countryCode, walletConfig);
-  return eid ? `<tg-emoji emoji-id="${eid}">🇺🇳</tg-emoji>` : `<tg-emoji emoji-id="${CUSTOM_EMOJIS.globe}">🌐</tg-emoji>`;
+  return eid ? `<tg-emoji emoji-id="${eid}">${getCountryFlagUnicode(countryCode)}</tg-emoji>` : `<tg-emoji emoji-id="${CUSTOM_EMOJIS.globe}">🌐</tg-emoji>`;
 }
 function normalizeServiceName(svcName) {
   if (!svcName) return "Facebook";
@@ -408,27 +427,46 @@ function getPlatformObj(platName, platforms = {}) {
   const norm = normalizeServiceName(platName);
   return platforms?.[platName] || platforms?.[norm] || null;
 }
-function getPlatformEmojiHtml(platName, platforms = {}, fallback = "🌐") {
+function getDefaultServiceNormalIcon(platName, platforms = {}) {
   const norm = normalizeServiceName(platName);
   const pObj = getPlatformObj(platName, platforms);
-  if (pObj?.emoji_id) return `<tg-emoji emoji-id="${pObj.emoji_id}">${escapeHtml(pObj.icon || fallback)}</tg-emoji>`;
-  if (pObj?.icon) return escapeHtml(pObj.icon);
+  return pObj?.icon || DEFAULT_SERVICE_NORMAL_ICONS[platName] || DEFAULT_SERVICE_NORMAL_ICONS[norm] || "📱";
+}
+function getPlatformEmojiHtml(platName, platforms = {}, fallback = "📱") {
+  const norm = normalizeServiceName(platName);
+  const pObj = getPlatformObj(platName, platforms);
+  const normIcon = getDefaultServiceNormalIcon(platName, platforms) || fallback;
+  if (globalThis._useCustomEmojis === false) return escapeHtml(normIcon);
+  if (pObj?.emoji_id) return `<tg-emoji emoji-id="${pObj.emoji_id}">${escapeHtml(normIcon)}</tg-emoji>`;
+  if (pObj?.icon_cleared) return escapeHtml(normIcon);
   const eid = PLATFORM_EMOJIS[norm] || CUSTOM_EMOJIS.mobile;
-  return `<tg-emoji emoji-id="${eid}">${fallback}</tg-emoji>`;
+  return `<tg-emoji emoji-id="${eid}">${escapeHtml(normIcon)}</tg-emoji>`;
 }
 function getPlatformEmojiId(platName, platforms = {}) {
+  if (globalThis._useCustomEmojis === false) return "";
   const norm = normalizeServiceName(platName);
   const pObj = getPlatformObj(platName, platforms);
   if (pObj?.emoji_id) return String(pObj.emoji_id);
-  if (pObj?.icon || pObj?.icon_cleared) return "";
+  if (pObj?.icon_cleared) return "";
   return PLATFORM_EMOJIS[norm] || "";
 }
 function serviceBtnProps(svc, platforms = {}, baseOpts = {}) {
   const eid = getPlatformEmojiId(svc, platforms);
   const pObj = getPlatformObj(svc, platforms);
-  const label = (!eid && pObj?.icon) ? `${pObj.icon} ${svc}` : svc;
-  const opts = eid ? { ...baseOpts, icon_custom_emoji_id: eid } : (pObj?.icon ? { ...baseOpts } : { ...baseOpts, icon_custom_emoji_id: CUSTOM_EMOJIS.mobile });
+  const fbIcon = getDefaultServiceNormalIcon(svc, platforms);
+  const label = `${fbIcon} ${svc}`;
+  const opts = eid
+    ? { ...baseOpts, icon_custom_emoji_id: eid }
+    : (pObj?.icon_cleared ? { ...baseOpts } : { ...baseOpts, icon_custom_emoji_id: CUSTOM_EMOJIS.mobile });
   return [label, opts];
+}
+function wdMethodIcon(m) {
+  const s = String(m || "").toLowerCase();
+  if (s.includes("bkash")) return "🏦";
+  if (s.includes("nagad")) return "📱";
+  if (s.includes("binance") || s.includes("usdt") || s.includes("crypto")) return "🪙";
+  if (s.includes("rocket")) return "🚀";
+  return "💳";
 }
 function parseServiceIconInput(rawInput, entities = []) {
   const customEntity = (entities || []).find((e) => e.type === "custom_emoji");
@@ -440,6 +478,8 @@ function parseServiceIconInput(rawInput, entities = []) {
   if (tgTag) return { kind: "emoji_id", emoji_id: tgTag[1], icon: "" };
   const tgLink = clean.match(/^tg:\/\/emoji\?id=(\d{10,25})/i);
   if (tgLink) return { kind: "emoji_id", emoji_id: tgLink[1], icon: "" };
+  const addEmojiPack = clean.match(/^(?:https?:\/\/)?t\.me\/addemoji\/([A-Za-z0-9_]+)/i);
+  if (addEmojiPack) return { kind: "emoji_pack", pack_name: addEmojiPack[1] };
   if (/^\d{10,25}$/.test(clean)) return { kind: "emoji_id", emoji_id: clean, icon: "" };
   if (/^https?:\/\/\S+$/i.test(clean)) return { kind: "icon_url", icon_url: clean };
   if (clean) return { kind: "icon", icon: Array.from(clean).slice(0, 4).join("") };
@@ -667,13 +707,25 @@ function autoClassifyButtonStyle(text, cb = null) {
   return "primary";
 }
 
+const _btnRawText = new WeakMap();
+function stripLeadingEmojis(str) {
+  return String(str || "").replace(/^[\s\uFE0F\u200D]*(?:(?:[\u{1F1E6}-\u{1F1FF}]{2})|(?:\p{Extended_Pictographic}[\uFE0F\u20E3]?(?:\u200D\p{Extended_Pictographic}[\uFE0F\u20E3]?)*)|[\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF]|\d\uFE0F?\u20E3)+[\s\uFE0F\u200D]*/gu, "").trim();
+}
 function btn(text, opts = {}) {
-  const b = { text: String(text), style: opts.style || autoClassifyButtonStyle(text, opts.callback_data) };
+  const rawText = String(text);
+  const style = opts.style || autoClassifyButtonStyle(rawText, opts.callback_data);
+  const allowCustom = globalThis._useCustomEmojis !== false;
+  const hasCustom = allowCustom && Boolean(opts.icon_custom_emoji_id);
+  const finalText = hasCustom ? (stripLeadingEmojis(rawText) || rawText) : rawText;
+  const b = { text: finalText, style };
   if (opts.callback_data !== undefined) b.callback_data = String(opts.callback_data);
   if (opts.url !== undefined) b.url = String(opts.url);
   if (opts.web_app !== undefined) b.web_app = opts.web_app;
   if (opts.copy_text !== undefined) b.copy_text = typeof opts.copy_text === "string" ? { text: opts.copy_text } : opts.copy_text;
-  if (opts.icon_custom_emoji_id) b.icon_custom_emoji_id = String(opts.icon_custom_emoji_id);
+  if (hasCustom) {
+    b.icon_custom_emoji_id = String(opts.icon_custom_emoji_id);
+    _btnRawText.set(b, rawText);
+  }
   return b;
 }
 function ikb(rows) { return { inline_keyboard: rows }; }
@@ -691,7 +743,11 @@ class TelegramAPI {
       const desc = String(r?.description || "").toLowerCase();
       const stripKb = (rm, dropStyle = false) => rm?.inline_keyboard ? {
         ...rm,
-        inline_keyboard: rm.inline_keyboard.map((row) => row.map(({ icon_custom_emoji_id, style, ...rest }) => dropStyle ? rest : (style ? { ...rest, style } : rest))),
+        inline_keyboard: rm.inline_keyboard.map((row) => row.map((btnObj) => {
+          const { icon_custom_emoji_id, style, ...rest } = btnObj;
+          const fbText = _btnRawText.get(btnObj) || rest.text;
+          return dropStyle ? { ...rest, text: fbText } : (style ? { ...rest, text: fbText, style } : { ...rest, text: fbText });
+        })),
       } : rm;
       const stripTgEmojiTags = (s) => String(s || "").replace(/<tg-emoji[^>]*>([\s\S]*?)<\/tg-emoji>/gi, "$1");
       if (payload?.reply_markup?.inline_keyboard && (desc.includes("emoji") || desc.includes("button") || desc.includes("style") || desc.includes("document") || desc.includes("bad request"))) {
@@ -730,6 +786,7 @@ class TelegramAPI {
   getChatMember(chatId, userId) { return this.call("getChatMember", { chat_id: chatId, user_id: Number(userId) || userId }); }
   getChat(chatId) { return this.call("getChat", { chat_id: chatId }); }
   getMe() { return this.call("getMe", {}); }
+  getStickerSet(name) { return this.call("getStickerSet", { name: String(name || "").trim() }); }
   getFile(fileId) { return this.call("getFile", { file_id: fileId }); }
   async downloadFile(filePath) {
     const res = await fetch(`https://api.telegram.org/file/bot${this.token}/${filePath}`);
@@ -745,7 +802,14 @@ class TelegramAPI {
     const res = await fetch(`${this.baseUrl}/sendDocument`, { method: "POST", body: form });
     return res.json().catch(() => ({ ok: false }));
   }
-  copyMessage(chatId, fromChatId, messageId) { return this.call("copyMessage", { chat_id: chatId, from_chat_id: fromChatId, message_id: messageId }); }
+  async copyMessage(chatId, fromChatId, messageId, opts = {}) {
+    const payload = { chat_id: chatId, from_chat_id: fromChatId, message_id: messageId, ...(opts.reply_markup ? { reply_markup: opts.reply_markup } : {}) };
+    let r = await this.call("copyMessage", payload);
+    if (!r?.ok && payload.reply_markup) {
+      r = await this.call("copyMessage", { chat_id: chatId, from_chat_id: fromChatId, message_id: messageId });
+    }
+    return r;
+  }
 }
 
 // ============ 4. D1 DATABASE LAYER ============
@@ -836,12 +900,16 @@ class BotDB {
     if (Array.isArray(cfg.custom_countries)) {
       for (const c of cfg.custom_countries) if (c?.code && c?.name) COUNTRY_MAP[String(c.code)] = c.name;
     }
+    globalThis._useCustomEmojis = cfg?.use_custom_emojis !== false;
+    globalThis._dualCurrencyEnabled = cfg?.dual_currency_enabled !== false;
     return cfg;
   }
   saveWalletConfig(cfg) {
     if (Array.isArray(cfg?.custom_countries)) {
       for (const c of cfg.custom_countries) if (c?.code && c?.name) COUNTRY_MAP[String(c.code)] = c.name;
     }
+    globalThis._useCustomEmojis = cfg?.use_custom_emojis !== false;
+    globalThis._dualCurrencyEnabled = cfg?.dual_currency_enabled !== false;
     globalThis._lbBoardCache = null;
     globalThis._trafficApiCache = null;
     return this.setKV("wallet_config", cfg);
@@ -955,7 +1023,7 @@ class BotDB {
     return (results || []).map((r) => this._rowToUser(r));
   }
 
-  _invalidateNumCache() { globalThis._numSummaryCache = null; }
+  _invalidateNumCache() { globalThis._numSummaryCache = null; globalThis._trafficApiCache = null; }
   async getCountryCounts(svc) {
     const sum = await this.getAllNumbersSummary();
     return sum[svc] || {};
@@ -1002,10 +1070,37 @@ class BotDB {
     }
     return poppedNums;
   }
+  async getTrafficHistory() {
+    const h = await this.getKV("traffic_stock_history", {});
+    return (h && typeof h === "object" && !Array.isArray(h)) ? h : {};
+  }
+  async recordTrafficStock(svc, cKey, count = 0) {
+    const ns = normalizeServiceName(svc || "");
+    const baseC = splitCountryProvider(cKey || "")[0] || String(cKey || "");
+    if (!ns || !baseC) return;
+    const gKey = `${baseC}|${ns}`;
+    const hist = await this.getTrafficHistory();
+    const prev = hist[gKey] || { service: ns, country: baseC, added_count: 0, first_ts: 0, latest_ts: 0 };
+    const now = nowTs();
+    hist[gKey] = {
+      service: ns,
+      country: baseC,
+      added_count: Number(prev.added_count || 0) + Math.max(0, Number(count || 0)),
+      first_ts: prev.first_ts ? Math.min(Number(prev.first_ts), now) : now,
+      latest_ts: now,
+    };
+    const ks = Object.keys(hist);
+    if (ks.length > 180) {
+      ks.sort((a, b) => (hist[b]?.latest_ts || 0) - (hist[a]?.latest_ts || 0));
+      for (const dk of ks.slice(180)) delete hist[dk];
+    }
+    await this.setKV("traffic_stock_history", hist);
+  }
   async addNumbers(svc, cKey, list) {
     if (!list?.length) return 0;
     const stmt = this.d1.prepare("INSERT INTO numbers (service, country_key, number) VALUES (?, ?, ?)");
     for (let i = 0; i < list.length; i += 80) await this.d1.batch(list.slice(i, i + 80).map((n) => stmt.bind(svc, cKey, n)));
+    await this.recordTrafficStock(svc, cKey, list.length).catch(() => {});
     this._invalidateNumCache();
     return list.length;
   }
@@ -1229,7 +1324,7 @@ function servicesKbAvailable(summary, walletConfig, platforms) {
   }
   const rows = [];
   if (buttons.length) { for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2)); }
-  else rows.push([btn("No Numbers Available", { callback_data: "noop", icon_custom_emoji_id: CUSTOM_EMOJIS.trash })]);
+  else rows.push([btn("🚫 No Numbers Available", { callback_data: "noop", icon_custom_emoji_id: CUSTOM_EMOJIS.trash })]);
   if (walletConfig?.bulk_system_enabled !== false) rows.push([btn("🟢 Bulk Number", { callback_data: "bulk_menu", style: "success" })]);
   return ikb(rows);
 }
@@ -1238,34 +1333,48 @@ function countriesKb(svc, cmap, walletConfig) {
   for (const c of Object.keys(cmap || {}).sort()) {
     if (isServiceCountryHidden(walletConfig, svc, c) || !(cmap[c] > 0)) continue;
     const flagEid = resolveCountryFlagEid(c, walletConfig);
-    const label = flagEid ? getCountryDisplayName(c) : getCountryButtonLabel(c);
-    buttons.push(btn(label, { callback_data: `cty|${svc}|${c}`, ...(flagEid ? { icon_custom_emoji_id: flagEid } : {}) }));
+    buttons.push(btn(getCountryButtonLabel(c), { callback_data: `cty|${svc}|${c}`, ...(flagEid ? { icon_custom_emoji_id: flagEid } : {}) }));
   }
   const rows = [];
   for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
-  rows.push([btn("Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  rows.push([btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
   return ikb(rows);
 }
 function walletViewKb(walletConfig, user = null) {
+  const dualOn = isDualCurrencyEnabled(walletConfig);
   const cur = getUserCurrency(user, walletConfig);
   const curLabel = cur === "USD" ? "💱 Currency: 🇺🇸 USD ($) ⇄ BDT" : "💱 Currency: 🇧🇩 BDT (৳) ⇄ USD";
   const rows = [
     [btn("💸 Withdraw", { callback_data: "withdraw_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.withdraw, style: "success" }), btn("⚙️ Set Wallet", { callback_data: "set_wallet_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.set_wallet })],
-    [btn(curLabel, { callback_data: "toggle_currency|wallet", style: "primary" })],
+    ...(dualOn ? [[btn(curLabel, { callback_data: "toggle_currency|wallet", style: "primary" })]] : []),
     [btn("👥 Referral", { callback_data: "referral_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.users }), btn("🔄 Refresh", { callback_data: "refresh_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh })],
   ];
   if (walletConfig?.withdraw_tutorial_url) rows.push([btn("📺 Withdraw Tutorial", { url: walletConfig.withdraw_tutorial_url })]);
   return ikb(rows);
 }
+function adminWalletMenuPayload(walletConfig, statusNote = "") {
+  const usdRate = getUsdRate(walletConfig);
+  const dualOn = isDualCurrencyEnabled(walletConfig);
+  const defCur = dualOn && String(walletConfig.default_currency || "BDT").toUpperCase() === "USD" ? "USD" : "BDT";
+  const wSummary = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => `• <b>${escapeHtml(m)}:</b> ৳${Number(d.min_withdraw ?? 10).toFixed(2)}${dualOn ? ` (${fmtCurrency(d.min_withdraw ?? 10, "USD", walletConfig)})` : ""}`).join("\n");
+  const text = `💰 <b>Wallet &amp; Withdraw</b>\n\n${statusNote ? `${statusNote}\n` : ""}💱 <b>Dual Currency (USD $):</b> <b>${dualOn ? "ON ✅ (BDT + USD)" : "OFF ❌ (BDT Only)"}</b>\n💵 <b>1 USD Rate:</b> <code>$1 USD = ৳${usdRate.toFixed(2)} BDT</code>\n🌐 <b>Default Currency:</b> <b>${defCur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)"}</b>\n\n<b>💳 Current Minimum Withdraw:</b>\n${wSummary || "৳10.00"}`;
+  const kb = ikb([
+    [btn(`💱 Dual Currency (USD): ${dualOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_dual_currency", style: dualOn ? "success" : "danger" })],
+    [btn(`💵 $1 USD = ৳${usdRate.toFixed(2)}`, { callback_data: "adm_set_usd_rate", style: "primary" }), btn(`🌐 Default: ${defCur}`, { callback_data: "adm_toggle_default_currency", style: "primary" })],
+    [btn("📋 Withdraw Requests", { callback_data: "adm_withdraw_requests" }), btn("💳 Min Withdraw", { callback_data: "adm_min_withdraw_menu", style: "primary" })],
+    [btn("💵 Rate Settings", { callback_data: "adm_rate_settings" }), btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+  ]);
+  return [text, kb];
+}
 function numbersMenuKb(walletConfig = {}) {
   const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
   const snOn = walletConfig.stock_notify_enabled !== false;
   return ikb([
-    [btn("Add Numbers", { callback_data: "adm_add", style: "success" }), btn("Remove Numbers", { callback_data: "adm_remove", style: "danger" })],
+    [btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" }), btn("➖ Remove Numbers", { callback_data: "adm_remove", style: "danger" })],
     [btn("🌐 Services (Add/Remove)", { callback_data: "adm_platforms_menu", style: "primary" }), btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" })],
     [btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" }), btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" })],
-    [btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" }), btn("Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })],
-    [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+    [btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" }), btn("🧹 Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })],
+    [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
   ]);
 }
 function adminPanelKb(uid, env, walletConfig) {
@@ -1286,7 +1395,6 @@ function adminPanelKb(uid, env, walletConfig) {
   if (isSup || hasPermission(uid, "platforms", env, walletConfig)) m.push(btn("🌐 Services (Add/Remove)", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.folder }));
   if (isSup || hasPermission(uid, "stats", env, walletConfig) || isAdminUser(uid, env, walletConfig)) m.push(btn("👥 User Management", { callback_data: "adm_menu_users", icon_custom_emoji_id: CUSTOM_EMOJIS.users }));
   if (isSup || hasPermission(uid, "broadcast", env, walletConfig)) {
-    m.push(btn("📣 Announcement", { callback_data: "adm_announcement", icon_custom_emoji_id: CUSTOM_EMOJIS.broadcast }));
     m.push(btn("📢 Broadcast & Channels", { callback_data: "adm_menu_broadcast", icon_custom_emoji_id: CUSTOM_EMOJIS.broadcast }));
     m.push(btn("🔒 Force Join Channels", { callback_data: "adm_channels_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.channel_settings }));
   }
@@ -1354,7 +1462,7 @@ async function ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig) {
     titles.push(`• ${title}`);
     if (entry.url) rows.push([btn(`📢 ${title}`, { url: entry.url })]);
   });
-  rows.push([btn("I have joined", { callback_data: "check_join", icon_custom_emoji_id: CUSTOM_EMOJIS.check })]);
+  rows.push([btn("✅ I have joined", { callback_data: "check_join", icon_custom_emoji_id: CUSTOM_EMOJIS.check })]);
   const prompt = `🔒 <b>Access Restricted</b>\n\nYou must join the following channel(s)/group(s) to use this bot:\n${titles.join("\n")}\n\nPlease join and click '✅ I have joined' to verify.`;
   if (msgId) await tg.safeEditMessage(chatId, msgId, prompt, ikb(rows));
   else await tg.sendMessage(chatId, prompt, { reply_markup: ikb(rows) });
@@ -1379,7 +1487,7 @@ function getMethodVideoUrl(walletConfig, svc) {
 async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, walletConfig, platforms, ctx = null) {
   if (isServiceCountryHidden(walletConfig, svc, ccode)) {
     const notice = `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.trash, "🚫")} Numbers Temporarily Unavailable</b>\n\n${getPlatformEmojiHtml(svc, platforms)} <b>Service:</b> ${svc}\n${getCountryFlagEmoji(ccode)} <b>Country:</b> ${getCountryDisplayName(ccode)}\n\nPlease select another country!</blockquote>`;
-    const kb = ikb([[btn("Select Other Country", { callback_data: `country_list|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.globe })]]);
+    const kb = ikb([[btn("🌍 Select Other Country", { callback_data: `country_list|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.globe })]]);
     if (msgId) await tg.safeEditMessage(chatId, msgId, notice, kb); else await tg.sendMessage(chatId, notice, { reply_markup: kb });
     return;
   }
@@ -1534,74 +1642,96 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null, outCtx = null) {
   const now = nowTs();
   const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
   const yesterdayKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
-  const [lb, walletConfig] = await Promise.all([db.getFreshLeaderboard(), db.getWalletConfig()]);
-  if (outCtx) { outCtx.lb = lb; outCtx.walletConfig = walletConfig; }
-  if (lb.settings?.enabled === false) return false;
-  if (lb.last_payout_day === yesterdayKey) {
-    await ensureTodayAutoLivePool(db, lb, walletConfig, now);
-    return false;
-  }
-  await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [yesterdayKey]);
-  const cfg = getLeaderboardConfig(lb);
-  let pool = Math.max(0, Number(lb.settings?.bonus_pool ?? 0));
-  const poolSetDay = String(lb.settings?.pool_set_day || "");
-  if (poolSetDay === todayKey) {
-    lb.last_payout_day = yesterdayKey;
-    await db.saveLeaderboard(lb);
-    return false;
-  }
-  const lockRes = await db.d1.prepare("INSERT OR IGNORE INTO seen_api_msgs (msg_key, ts) VALUES (?, ?)").bind(`lb_payout_${yesterdayKey}`, now).run();
-  if ((lockRes?.meta?.changes || 0) !== 1) return false;
-  if (cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && poolSetDay !== yesterdayKey) {
-    const yPool = Number(((Math.max(0, Number(lb.daily_payouts?.[yesterdayKey] || 0)) * cfg.auto_pool_percent) / 100).toFixed(2));
-    if (yPool > pool) pool = yPool;
-  }
-  const yStats = lb.daily_stats?.[yesterdayKey] || {};
-  const top5 = Object.entries(yStats).filter(([, c]) => Number(c) > 0).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 5);
-  const winners = [];
-  if (pool > 0 && top5.length > 0) {
-    const winMap = await db.getUsersBatch(top5.map(([wUid]) => wUid));
-    for (let i = 0; i < top5.length; i++) {
-      const [winUid, winOtps] = top5[i];
-      const pct = Number(cfg.rank_percents[i] || 0);
-      const reward = Number(((pool * pct) / 100).toFixed(4));
-      if (reward <= 0) continue;
-      const wu = winMap.get(String(winUid));
-      if (!wu) continue;
-      wu.balance = Number((Number(wu.balance || 0) + reward).toFixed(4));
-      await db.saveUser(winUid, wu);
-      winners.push({ rank: i + 1, uid: String(winUid), otps: Number(winOtps), pct, reward });
-      if (tg) {
-        const wCur = getUserCurrency(wu, walletConfig);
-        await tg.sendMessage(
-          winUid,
-          `🏆 <b>Today Leaderboard Bonus Credited!</b>\n\n`
-          + `🥇 <b>Rank:</b> #${i + 1} (${winOtps} OTPs)\n`
-          + `🎁 <b>Bonus (${pct}%):</b> +${fmtDualCurrency(reward, wCur, walletConfig)}\n`
-          + `💰 <b>New Wallet Balance:</b> ${fmtDualCurrency(wu.balance, wCur, walletConfig)}\n`
-          + `📅 <b>Cycle Date:</b> <code>${yesterdayKey}</code>`
-        ).catch(() => {});
+  let [lb, walletConfig] = await Promise.all([db.getFreshLeaderboard(), db.getWalletConfig()]);
+  try {
+    if (lb.settings?.enabled === false) return false;
+    const poolSetDay = String(lb.settings?.pool_set_day || "");
+    const autoLiveDay = String(lb.settings?.auto_live_day || "");
+    if (lb.last_payout_day === yesterdayKey) {
+      if ((poolSetDay && poolSetDay !== todayKey) || (autoLiveDay && autoLiveDay !== todayKey)) {
+        lb.settings.bonus_pool = 0;
+        lb.settings.pool_set_day = "";
+        lb.settings.auto_live_day = "";
+        await db.saveLeaderboard(lb);
+      }
+      await ensureTodayAutoLivePool(db, lb, walletConfig, now);
+      return false;
+    }
+    let targetDay = yesterdayKey;
+    const yHasOtps = Object.values(lb.daily_stats?.[yesterdayKey] || {}).some((c) => Number(c) > 0);
+    const staleDay = (poolSetDay && poolSetDay < todayKey) ? poolSetDay : ((autoLiveDay && autoLiveDay < todayKey) ? autoLiveDay : "");
+    if (!yHasOtps && staleDay && staleDay < yesterdayKey && !lb.history?.[staleDay] && Number(lb.settings?.bonus_pool ?? 0) > 0) {
+      targetDay = staleDay;
+    }
+    const lockKey = `lb_payout_${targetDay}`;
+    const lockRes = await db.d1.prepare("INSERT OR IGNORE INTO seen_api_msgs (msg_key, ts) VALUES (?, ?)").bind(lockKey, now).run();
+    if ((lockRes?.meta?.changes || 0) !== 1) {
+      const lockRow = await db.d1.prepare("SELECT ts FROM seen_api_msgs WHERE msg_key = ? LIMIT 1").bind(lockKey).first().catch(() => null);
+      if (lockRow && (now - Number(lockRow.ts || 0)) < 30) {
+        lb = await db.getFreshLeaderboard();
+        await ensureTodayAutoLivePool(db, lb, walletConfig, now);
+        return false;
+      }
+      await db.d1.prepare("UPDATE seen_api_msgs SET ts = ? WHERE msg_key = ?").bind(now, lockKey).run().catch(() => {});
+    }
+    await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [targetDay]);
+    const cfg = getLeaderboardConfig(lb);
+    const isTodayManual = poolSetDay === todayKey;
+    const preservedTodayPool = isTodayManual ? Math.max(0, Number(lb.settings?.bonus_pool ?? 0)) : 0;
+    let pool = isTodayManual ? 0 : ((staleDay === targetDay || (!poolSetDay && !autoLiveDay)) ? Math.max(0, Number(lb.settings?.bonus_pool ?? 0)) : 0);
+    if (cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && poolSetDay !== targetDay) {
+      const yPool = Number(((Math.max(0, Number(lb.daily_payouts?.[targetDay] || 0)) * cfg.auto_pool_percent) / 100).toFixed(2));
+      if (yPool > pool) pool = yPool;
+    }
+    const yStats = lb.daily_stats?.[targetDay] || {};
+    const top5 = Object.entries(yStats).filter(([, c]) => Number(c) > 0).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 5);
+    const winners = [];
+    if (pool > 0 && top5.length > 0 && !lb.history?.[targetDay]) {
+      const winMap = await db.getUsersBatch(top5.map(([wUid]) => wUid));
+      for (let i = 0; i < top5.length; i++) {
+        const [winUid, winOtps] = top5[i];
+        const pct = Number(cfg.rank_percents[i] || 0);
+        const reward = Number(((pool * pct) / 100).toFixed(4));
+        if (reward <= 0) continue;
+        const wu = winMap.get(String(winUid));
+        if (!wu) continue;
+        wu.balance = Number((Number(wu.balance || 0) + reward).toFixed(4));
+        await db.saveUser(winUid, wu);
+        winners.push({ rank: i + 1, uid: String(winUid), otps: Number(winOtps), pct, reward });
+        if (tg) {
+          const wCur = getUserCurrency(wu, walletConfig);
+          await tg.sendMessage(
+            winUid,
+            `🏆 <b>Today Leaderboard Bonus Credited!</b>\n\n`
+            + `🥇 <b>Rank:</b> #${i + 1} (${winOtps} OTPs)\n`
+            + `🎁 <b>Bonus (${pct}%):</b> +${fmtDualCurrency(reward, wCur, walletConfig)}\n`
+            + `💰 <b>New Wallet Balance:</b> ${fmtDualCurrency(wu.balance, wCur, walletConfig)}\n`
+            + `📅 <b>Cycle Date:</b> <code>${targetDay}</code>`
+          ).catch(() => {});
+        }
       }
     }
-  }
-  if (!lb.history || typeof lb.history !== "object") lb.history = {};
-  if (winners.length > 0) lb.history[yesterdayKey] = { pool, paid_at: now, winners };
-  const hKeys = Object.keys(lb.history).sort();
-  if (hKeys.length > 14) for (const k of hKeys.slice(0, hKeys.length - 14)) delete lb.history[k];
-  for (const mapName of ["daily_stats", "daily_payouts", "daily_service_payouts"]) {
-    const m = lb[mapName];
-    if (m && typeof m === "object") {
-      const ks = Object.keys(m).sort();
-      if (ks.length > 30) for (const k of ks.slice(0, ks.length - 30)) delete m[k];
+    if (!lb.history || typeof lb.history !== "object") lb.history = {};
+    if (winners.length > 0) lb.history[targetDay] = { pool, paid_at: now, winners };
+    const hKeys = Object.keys(lb.history).sort();
+    if (hKeys.length > 14) for (const k of hKeys.slice(0, hKeys.length - 14)) delete lb.history[k];
+    for (const mapName of ["daily_stats", "daily_payouts", "daily_service_payouts"]) {
+      const m = lb[mapName];
+      if (m && typeof m === "object") {
+        const ks = Object.keys(m).sort();
+        if (ks.length > 30) for (const k of ks.slice(0, ks.length - 30)) delete m[k];
+      }
     }
+    lb.settings.bonus_pool = isTodayManual ? preservedTodayPool : 0;
+    lb.settings.pool_set_day = isTodayManual ? todayKey : "";
+    lb.settings.auto_live_day = "";
+    lb.last_payout_day = yesterdayKey;
+    await db.saveLeaderboard(lb);
+    await ensureTodayAutoLivePool(db, lb, walletConfig, now);
+    return true;
+  } finally {
+    if (outCtx) { outCtx.lb = lb; outCtx.walletConfig = walletConfig; }
   }
-  lb.settings.bonus_pool = 0;
-  lb.settings.pool_set_day = "";
-  lb.settings.auto_live_day = "";
-  lb.last_payout_day = yesterdayKey;
-  await db.saveLeaderboard(lb);
-  await ensureTodayAutoLivePool(db, lb, walletConfig, now);
-  return true;
 }
 function parseLiveTime(raw) {
   const s = String(raw || "").trim().toLowerCase();
@@ -1629,10 +1759,18 @@ function formatLiveTime12h(hhmm) {
 }
 async function ensureTodayAutoLivePool(db, lb, walletConfig, now = nowTs()) {
   const cfg = getLeaderboardConfig(lb);
-  if (!cfg.enabled || !cfg.auto_pool_enabled || cfg.auto_pool_percent <= 0) return false;
   const bdDate = new Date((now + 6 * 3600) * 1000);
   const todayKey = bdDate.toISOString().slice(0, 10);
-  if (String(lb.settings?.pool_set_day || "") === todayKey) return false;
+  const poolSetDay = String(lb.settings?.pool_set_day || "");
+  const autoLiveDay = String(lb.settings?.auto_live_day || "");
+  if (poolSetDay === todayKey) return false;
+  if ((poolSetDay && poolSetDay !== todayKey) || (autoLiveDay && autoLiveDay !== todayKey)) {
+    lb.settings.bonus_pool = 0;
+    lb.settings.pool_set_day = "";
+    lb.settings.auto_live_day = "";
+    await db.saveLeaderboard(lb);
+  }
+  if (!cfg.enabled || !cfg.auto_pool_enabled || cfg.auto_pool_percent <= 0) return false;
   const [lh, lm] = cfg.auto_live_time.split(":").map(Number);
   const nowBdMins = bdDate.getUTCHours() * 60 + bdDate.getUTCMinutes();
   const liveMins = lh * 60 + lm;
@@ -1720,7 +1858,8 @@ async function getLeaderboardAppData(db, uid, tg = null) {
   const now = nowTs(), nowMs = Date.now();
   const curTodayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
   const cached = globalThis._lbBoardCache;
-  if (cached && (nowMs - cached.ts < 8000) && cached.dayKey === curTodayKey) {
+  const crossedLiveTime = cached?.board?.auto_pool_enabled && !cached?.board?.live_started && Number(cached?.board?.live_ts || 0) > 0 && now >= Number(cached.board.live_ts);
+  if (cached && (nowMs - cached.ts < 8000) && cached.dayKey === curTodayKey && !crossedLiveTime) {
     const meUser = uid ? await db.getUser(uid) : null;
     const cur = getUserCurrency(meUser, cached.walletConfig);
     const uStr = uid ? String(uid) : "";
@@ -1749,6 +1888,12 @@ async function getLeaderboardAppData(db, uid, tg = null) {
   const usdRate = getUsdRate(walletConfig);
   const ci = getCycleInfo(now, lb.settings || {});
   const todayKey = (ci.day_keys && ci.day_keys[0]) || curTodayKey;
+  const bdNow = new Date((now + 6 * 3600) * 1000);
+  const dayStartBdMs = Date.UTC(bdNow.getUTCFullYear(), bdNow.getUTCMonth(), bdNow.getUTCDate());
+  const [lh, lm] = cfg.auto_live_time.split(":").map(Number);
+  const liveStarted = (bdNow.getUTCHours() * 60 + bdNow.getUTCMinutes()) >= (lh * 60 + lm);
+  const liveTs = Math.floor((dayStartBdMs + (lh * 60 + lm) * 60000) / 1000) - 6 * 3600;
+  const liveRemSec = Math.max(0, liveTs - now);
   const aggStats = {};
   for (const dk of ci.day_keys || []) {
     const ds = lb.daily_stats?.[dk] || {};
@@ -1782,10 +1927,16 @@ async function getLeaderboardAppData(db, uid, tg = null) {
   const board = {
     ok: true,
     enabled: cfg.enabled,
+    dual_currency_enabled: isDualCurrencyEnabled(walletConfig),
     usd_rate: usdRate,
     bonus_pool: cfg.bonus_pool,
     auto_pool_enabled: cfg.auto_pool_enabled,
     auto_pool_percent: cfg.auto_pool_percent,
+    auto_live_time: cfg.auto_live_time,
+    auto_live_time_12h: formatLiveTime12h(cfg.auto_live_time),
+    live_started: liveStarted,
+    live_ts: liveTs,
+    live_rem_sec: liveRemSec,
     today_otps: todayOtps,
     today_payout: Number(todayPayout.toFixed(2)),
     today_auto_pool: todayAutoPool,
@@ -1831,11 +1982,16 @@ async function formatLeaderboardMessage(db, uid, tg = null) {
   const resetStr = `${String(ci.hours_left).padStart(2, "0")}h ${String(ci.mins_left).padStart(2, "0")}m`;
   const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
   const hasPool = Number(data.bonus_pool || 0) > 0;
+  const liveRem = Math.max(0, Number(data.live_rem_sec || 0));
+  const liveStr = `${String(Math.floor(liveRem / 3600)).padStart(2, "0")}h ${String(Math.floor((liveRem % 3600) / 60)).padStart(2, "0")}m`;
+  const liveHint = (data.auto_pool_enabled && data.auto_pool_percent > 0 && !data.live_started)
+    ? `\n⏰ <i>বোনাস লাইভ: <b>${escapeHtml(data.auto_live_time_12h || "5:00 PM")} BD</b> (${liveStr} বাকি)</i>`
+    : "";
   const bonusHeader = hasPool
     ? `<blockquote>🎁 <b>TODAY BONUS POOL: ${fmtCurrency(data.bonus_pool, cur, wc, { code: true })}</b>\n<i>⏳ ${escapeHtml(data.counting_text || DEFAULT_LB_COUNTING_TEXT)}</i>\n\n`
       + data.rank_percents.map((pct, i) => `${medals[i]} <b>#${i + 1}:</b> ${fmtCurrency((data.bonus_pool * pct) / 100, cur, wc)} (${pct}%)`).join("\n")
       + `</blockquote>\n`
-    : `<blockquote>🎁 <b>TODAY BONUS</b>\n📊 <i>${escapeHtml(data.pending_text || DEFAULT_LB_PENDING_TEXT)}</i>\n🏅 <i>Top 5 Split: ${data.rank_percents.join("% / ")}% (Auto credit 12:00 AM)</i></blockquote>\n`;
+    : `<blockquote>🎁 <b>TODAY BONUS</b>\n📊 <i>${escapeHtml(data.pending_text || DEFAULT_LB_PENDING_TEXT)}</i>${liveHint}\n🏅 <i>Top 5 Split: ${data.rank_percents.join("% / ")}% (Auto credit 12:00 AM BD)</i></blockquote>\n`;
   const lines = [
     bonusHeader,
     `<blockquote>🏆 <b>TOP 10 OTP LEADERBOARD</b>\n⏳ <b>Resets In:</b> <code>${resetStr}</code> • <i>${ci.label}</i></blockquote>\n`,
@@ -2043,9 +2199,14 @@ function fmtMoney(bdt){
 }
 function updateCurBtn(){
   const b = document.getElementById("curBtn");
-  if (b) b.textContent = curCode === "USD" ? "$ USD" : "৳ BDT";
+  if (!b) return;
+  const dualOn = !(lastBoardData && lastBoardData.dual_currency_enabled === false);
+  b.style.display = dualOn ? "flex" : "none";
+  if (!dualOn) curCode = "BDT";
+  b.textContent = curCode === "USD" ? "$ USD" : "৳ BDT";
 }
 function toggleCur(){
+  if (lastBoardData && lastBoardData.dual_currency_enabled === false) return;
   const next = curCode === "USD" ? "BDT" : "USD";
   const label = next === "USD" ? "🇺🇸 US Dollar ($ USD)" : "🇧🇩 BD Taka (৳ BDT)";
   document.getElementById("curModalTxt").innerHTML = "আপনার ডিসপ্লে কারেন্সি <b>" + label + "</b>-এ পরিবর্তন করতে চান?<br><span style='color:#93c5fd;font-size:11.5px'>Rate: $1 USD = ৳" + usdRate.toFixed(2) + " BDT</span>";
@@ -2073,8 +2234,11 @@ function switchTab(t){
   document.getElementById("viewRules").style.display = t==="rules" ? "" : "none";
 }
 function tickCd(){
-  if (!weekEndTs) return;
-  const rem = Math.max(0, weekEndTs - Math.floor(Date.now()/1000));
+  const d = lastBoardData;
+  const isWaitingLive = d && Number(d.bonus_pool || 0) <= 0 && d.auto_pool_enabled && !d.live_started && Number(d.live_ts || 0) > 0;
+  const targetTs = isWaitingLive ? Number(d.live_ts) : weekEndTs;
+  if (!targetTs) return;
+  const rem = Math.max(0, targetTs - Math.floor(Date.now()/1000));
   const h = Math.floor(rem/3600), m = Math.floor((rem%3600)/60), s = rem%60;
   document.getElementById("cdBoxes").innerHTML =
     '<span class="cd-box">'+String(h).padStart(2,"0")+'h</span><span class="cd-box">'+String(m).padStart(2,"0")+'m</span><span class="cd-box">'+String(s).padStart(2,"0")+'s</span>';
@@ -2086,7 +2250,8 @@ async function loadBoard(){
     if (!data.ok) return;
     lastBoardData = data;
     usdRate = Number(data.usd_rate || 128);
-    if (!curCode) curCode = data.currency || "BDT";
+    if (data.dual_currency_enabled === false) curCode = "BDT";
+    else if (!curCode) curCode = data.currency || "BDT";
     updateCurBtn();
     renderBoard(data);
   }catch(e){}
@@ -2101,7 +2266,10 @@ function renderBoard(data){
       poolEl.innerHTML = '🏆 TODAY BONUS: <span style="color:#fff">' + fmtMoney(pool) + ' ' + curCode + '</span>'
         + '<div class="pool-counting"><span class="pool-dot" style="background:#34d399;box-shadow:0 0 8px #34d399;width:6px;height:6px"></span>' + esc(countingMsg) + '</div>';
     } else {
-      poolEl.innerHTML = '<span class="pool-pending"><span class="pool-dot"></span>' + esc(pendingMsg) + '</span>';
+      const liveHintHtml = (data.auto_pool_enabled && !data.live_started && data.auto_live_time_12h)
+        ? '<div class="pool-counting" style="color:#cbd5e1">⏰ বোনাস লাইভ: <b>' + esc(data.auto_live_time_12h) + ' BD</b></div>'
+        : '';
+      poolEl.innerHTML = '<span class="pool-pending"><span class="pool-dot"></span>' + esc(pendingMsg) + '</span>' + liveHintHtml;
     }
     weekEndTs = data.cycle ? data.cycle.week_end_ts : 0;
     tickCd();
@@ -2234,6 +2402,15 @@ function getTrafficSpeedConfig(walletConfig = {}) {
   const medMin = Math.max(1, Math.min(fastMin - 1, Math.round(Number(walletConfig?.live_traffic_med ?? 3))));
   return { windowMins, fastMin, medMin };
 }
+function formatBdDayTag(ts, todayStartUtc) {
+  const n = Number(ts || 0);
+  if (!n) return "Past";
+  if (n >= todayStartUtc) return "Today";
+  if (n >= (todayStartUtc - 86400)) return "Yesterday";
+  const d = new Date((n + 6 * 3600) * 1000);
+  const mos = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${mos[d.getUTCMonth()]} ${d.getUTCDate()}`;
+}
 async function getTrafficAppData(db, walletConfig, platforms) {
   const now = nowTs();
   const bdDate = new Date((now + 6 * 3600) * 1000);
@@ -2247,15 +2424,24 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   const todaySpan = Math.max(3600, now - todayStartUtc);
   const histSpan = Math.max(3600, now - historyStartUtc);
 
-  const [evRes, lastRow, summary] = await Promise.all([
+  const [evRes, recentRowsRes, allEvRes, soldRes, stockHist, summary] = await Promise.all([
     db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE ts >= ? AND inbox = 1 ORDER BY ts DESC LIMIT 3000").bind(historyStartUtc).all(),
-    db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE inbox = 1 ORDER BY id DESC LIMIT 1").first(),
+    db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE inbox = 1 ORDER BY id DESC LIMIT 30").all(),
+    db.d1.prepare("SELECT country, service, COUNT(*) as cnt, MIN(ts) as first_ts, MAX(ts) as latest_ts FROM otp_events WHERE inbox = 1 GROUP BY country, service").all().catch(() => ({ results: [] })),
+    db.d1.prepare("SELECT country, service, COUNT(*) as cnt, MIN(ts) as first_ts, MAX(ts) as latest_ts FROM sold GROUP BY country, service").all().catch(() => ({ results: [] })),
+    db.getTrafficHistory().catch(() => ({})),
     db.getAllNumbersSummary(),
   ]);
   const events = evRes?.results || [];
+  const lastRow = (recentRowsRes?.results || []).find((ev) => {
+    const cRaw = String(ev.country || "unknown");
+    const svc = normalizeServiceName(ev.service || "Unknown");
+    return !isServiceCountryHidden(walletConfig, svc, cRaw) && !isCountryHidden(walletConfig, cRaw);
+  }) || null;
   const groups = new Map();
   const pastGroups = new Map();
   const svcSet = new Set();
+  const pastSvcSet = new Set();
   const normSummary = {};
   for (const [sName, cmap] of Object.entries(summary || {})) {
     const ns = normalizeServiceName(sName);
@@ -2270,6 +2456,34 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     }
     if (total > 0) svcSet.add(ns);
   }
+  const hasStockFor = (baseCountry, svc) => {
+    const sMap = normSummary[svc] || {};
+    return Object.entries(sMap).some(([k, cnt]) => Number(cnt || 0) > 0 && (splitCountryProvider(k)[0] || k) === baseCountry);
+  };
+  const ensurePastRow = (baseCountry, svc) => {
+    let prow = pastGroups.get(`${baseCountry}|${svc}`);
+    if (!prow) {
+      const iso = (DIAL_TO_ISO[String(baseCountry)] || "").toLowerCase();
+      prow = {
+        country: baseCountry,
+        dial: baseCountry,
+        iso,
+        flag: getCountryFlagUnicode(baseCountry),
+        name: getCountryDisplayName(baseCountry),
+        service: svc,
+        count: 0,
+        sold_count: 0,
+        added_count: 0,
+        first_ts: 0,
+        latest_ts: 0,
+        has_stock: false,
+        today_buckets: new Array(12).fill(0),
+      };
+      pastGroups.set(`${baseCountry}|${svc}`, prow);
+      pastSvcSet.add(svc);
+    }
+    return prow;
+  };
   let latestEv = null;
 
   for (const ev of events) {
@@ -2330,30 +2544,52 @@ async function getTrafficAppData(db, walletConfig, platforms) {
       if (ts < row.first_ts) row.first_ts = ts;
       if (ts > row.latest_ts) row.latest_ts = ts;
     } else {
-      let prow = pastGroups.get(gKey);
-      if (!prow) {
-        const iso = (DIAL_TO_ISO[String(dial)] || "").toLowerCase();
-        prow = {
-          country: baseCountry,
-          dial: baseCountry,
-          iso,
-          flag: getCountryFlagUnicode(baseCountry),
-          name: getCountryDisplayName(baseCountry),
-          service: svc,
-          count: 0,
-          first_ts: ts,
-          latest_ts: ts,
-          has_stock: false,
-          today_buckets: new Array(12).fill(0),
-        };
-        pastGroups.set(gKey, prow);
-      }
+      const prow = ensurePastRow(baseCountry, svc);
       prow.count++;
       const pb = Math.min(11, Math.max(0, Math.floor(((ts - historyStartUtc) / histSpan) * 12)));
       prow.today_buckets[pb]++;
-      if (ts < prow.first_ts) prow.first_ts = ts;
+      if (!prow.first_ts || ts < prow.first_ts) prow.first_ts = ts;
       if (ts > prow.latest_ts) prow.latest_ts = ts;
     }
+  }
+
+  for (const r of (allEvRes?.results || [])) {
+    const cRaw = String(r.country || "unknown");
+    const svc = normalizeServiceName(r.service || "Unknown");
+    if (!cRaw || cRaw === "unknown" || isServiceCountryHidden(walletConfig, svc, cRaw) || isCountryHidden(walletConfig, cRaw)) continue;
+    const baseC = splitCountryProvider(cRaw)[0] || cRaw;
+    if (hasStockFor(baseC, svc)) continue;
+    const prow = ensurePastRow(baseC, svc);
+    prow.count = Math.max(prow.count, Number(r.cnt || 0));
+    const fts = Number(r.first_ts || 0), lts = Number(r.latest_ts || 0);
+    if (fts && (!prow.first_ts || fts < prow.first_ts)) prow.first_ts = fts;
+    if (lts > prow.latest_ts) prow.latest_ts = lts;
+  }
+
+  for (const r of (soldRes?.results || [])) {
+    const cRaw = String(r.country || "");
+    const svc = normalizeServiceName(r.service || "Unknown");
+    if (!cRaw || isServiceCountryHidden(walletConfig, svc, cRaw) || isCountryHidden(walletConfig, cRaw)) continue;
+    const baseC = splitCountryProvider(cRaw)[0] || cRaw;
+    if (hasStockFor(baseC, svc)) continue;
+    const prow = ensurePastRow(baseC, svc);
+    prow.sold_count += Number(r.cnt || 0);
+    const fts = Number(r.first_ts || 0), lts = Number(r.latest_ts || 0);
+    if (fts && (!prow.first_ts || fts < prow.first_ts)) prow.first_ts = fts;
+    if (lts > prow.latest_ts) prow.latest_ts = lts;
+  }
+
+  for (const item of Object.values(stockHist || {})) {
+    if (!item || !item.country || !item.service) continue;
+    const svc = normalizeServiceName(item.service);
+    const baseC = splitCountryProvider(item.country)[0] || String(item.country);
+    if (isServiceCountryHidden(walletConfig, svc, baseC) || isCountryHidden(walletConfig, baseC)) continue;
+    if (hasStockFor(baseC, svc)) continue;
+    const prow = ensurePastRow(baseC, svc);
+    prow.added_count = Math.max(prow.added_count, Number(item.added_count || 0));
+    const fts = Number(item.first_ts || 0), lts = Number(item.latest_ts || 0);
+    if (fts && (!prow.first_ts || fts < prow.first_ts)) prow.first_ts = fts;
+    if (lts > prow.latest_ts) prow.latest_ts = lts;
   }
 
   for (const [svc, cMap] of Object.entries(normSummary)) {
@@ -2413,10 +2649,10 @@ async function getTrafficAppData(db, walletConfig, platforms) {
       ...r,
       start_time: formatBdClock(r.first_ts),
       latest_time: formatBdClock(r.latest_ts),
-      day_tag: r.latest_ts >= todayStartUtc ? "Today" : "Yesterday",
+      day_tag: formatBdDayTag(r.latest_ts, todayStartUtc),
     }))
-    .sort((a, b) => b.latest_ts - a.latest_ts || b.count - a.count)
-    .slice(0, 25);
+    .sort((a, b) => b.latest_ts - a.latest_ts || b.count - a.count || (b.sold_count || b.added_count || 0) - (a.sold_count || a.added_count || 0))
+    .slice(0, 60);
 
   const liveCountries = new Set(liveList.map((r) => r.dial)).size;
   const todayCountries = new Set(todayList.map((r) => r.dial)).size;
@@ -2428,6 +2664,8 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     const [d] = splitCountryProvider(refEv.country || "");
     const rawNum = String(refEv.number || "").replace(/[^\d]/g, "");
     const masked = rawNum.length >= 6 ? `+${rawNum.slice(0, 3)}***${rawNum.slice(-3)}` : rawNum;
+    const evSvc = normalizeServiceName(refEv.service || "Unknown");
+    const evMatch = liveList.find((r) => r.service === evSvc && r.dial === (d || String(refEv.country || "")));
     latestPayload = {
       id: Number(refEv.id || refEv.ts || 0),
       ts: Number(refEv.ts || 0),
@@ -2435,18 +2673,22 @@ async function getTrafficAppData(db, walletConfig, platforms) {
       country_name: getCountryDisplayName(d || refEv.country || ""),
       flag: getCountryFlagUnicode(d || refEv.country || ""),
       iso: (DIAL_TO_ISO[String(d)] || "").toLowerCase(),
-      service: normalizeServiceName(refEv.service || "Unknown"),
+      service: evSvc,
       masked_num: masked,
+      live_count: evMatch ? Number(evMatch.live_count || 1) : 1,
     };
   }
 
+  const iconSvcs = new Set([...svcSet, ...pastSvcSet, ...Object.keys(platforms || {}), ...(latestPayload?.service ? [latestPayload.service] : [])]);
   const serviceIcons = {};
-  for (const sName of svcSet) {
+  for (const sName of iconSvcs) {
     const pObj = getPlatformObj(sName, platforms);
     if (pObj?.icon_url) serviceIcons[sName] = pObj.icon_url;
     else if (pObj?.icon) serviceIcons[sName] = pObj.icon;
+    else if (pObj?.normal_icon) serviceIcons[sName] = pObj.normal_icon;
   }
 
+  const allPlats = [...new Set([...svcSet, ...pastSvcSet])];
   return {
     ok: true,
     now,
@@ -2458,7 +2700,7 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     past_countries: pastCountries,
     last_otp_time: latestPayload ? latestPayload.time : "—",
     latest_event: latestPayload,
-    platforms: [...svcSet],
+    platforms: allPlats,
     service_icons: serviceIcons,
     live_list: liveList,
     today_list: todayList,
@@ -2802,12 +3044,15 @@ function rowHtml(r){
     + '</div>';
 }
 function pastRowHtml(r){
+  const statTxt = r.count > 0
+    ? (r.count + ' OTP &middot; ' + esc(r.day_tag) + ' &middot; ' + esc(r.latest_time))
+    : ((r.sold_count || r.added_count) ? ('Stock: ' + (r.sold_count || r.added_count) + ' used &middot; ' + esc(r.day_tag)) : (esc(r.day_tag) + ' &middot; ' + esc(r.latest_time)));
   return '<div class="row past">'
     + '<div class="row-l">' + flagHtml(r)
     + '<div class="c-info"><div class="c-name">' + esc(r.name) + '</div>'
     + '<div class="c-svc">' + svcBadge(r.service) + '<span>' + esc(r.service) + '</span></div></div></div>'
     + '<div class="mini-wave">' + sparkSvg(r.today_buckets, 76, 26, false, "#94a3b8") + '</div>'
-    + '<div class="row-r"><div class="past-t">' + r.count + ' OTP &middot; ' + esc(r.day_tag) + ' &middot; ' + esc(r.latest_time) + '</div>'
+    + '<div class="row-r"><div class="past-t">' + statTxt + '</div>'
     + '<span class="out-pill">Out of Stock</span></div>'
     + '</div>';
 }
@@ -2824,10 +3069,13 @@ function renderView(data){
   const todayRows = (data.today_list || []).filter(filterFn);
   const pastRows = (data.past_list || []).filter(filterFn);
 
-  document.getElementById("liveCountries").textContent = (data.live_countries || 0) + (data.live_countries === 1 ? " country" : " countries");
+  const liveC = activePlat === "ALL" ? (data.live_countries || 0) : new Set(liveRows.map((r) => r.dial)).size;
+  const todayC = activePlat === "ALL" ? (data.today_countries || 0) : new Set(todayRows.map((r) => r.dial)).size;
+  const pastC = activePlat === "ALL" ? (data.past_countries || 0) : new Set(pastRows.map((r) => r.dial)).size;
+  document.getElementById("liveCountries").textContent = liveC + (liveC === 1 ? " country" : " countries");
   document.getElementById("lastTime").textContent = data.last_otp_time || "—";
-  document.getElementById("todayCnt").textContent = (data.today_countries || 0) + (data.today_countries === 1 ? " country today" : " countries today");
-  document.getElementById("pastCnt").textContent = (data.past_countries || 0) + (data.past_countries === 1 ? " country finished" : " countries finished");
+  document.getElementById("todayCnt").textContent = todayC + (todayC === 1 ? " country today" : " countries today");
+  document.getElementById("pastCnt").textContent = pastC + (pastC === 1 ? " country finished" : " countries finished");
 
   const badge = document.getElementById("bellBadge");
   if (badge) {
@@ -2867,8 +3115,14 @@ async function tryNow(btnEl, svc, country){
     });
     const out = await res.json().catch(() => ({ ok: false }));
     if (out.ok) {
-      showToast("Sent " + svc + " to your chat!");
-      if (tg) setTimeout(() => { try { tg.close(); } catch(e){} }, 350);
+      if (out.joined_required) {
+        showToast("Join required channels in bot chat first!");
+        btnEl.disabled = false; btnEl.innerHTML = origHtml;
+      } else {
+        showToast("Sent " + svc + " to your chat!");
+        btnEl.disabled = false; btnEl.innerHTML = origHtml;
+        if (tg) setTimeout(() => { try { tg.close(); } catch(e){} }, 350);
+      }
     } else {
       showToast(out.error || "Check bot chat");
       btnEl.disabled = false; btnEl.innerHTML = origHtml;
@@ -2881,7 +3135,10 @@ async function loadTraffic(manual){
   try{
     const res = await fetch("/api/traffic");
     const data = await res.json();
-    if (!data.ok) return;
+    if (!data.ok) {
+      if (manual) showToast(data.error || "Failed to refresh");
+      return;
+    }
     cachedData = data;
     if (data.latest_event) {
       const ev = data.latest_event;
@@ -2890,16 +3147,22 @@ async function loadTraffic(manual){
         playBeep(false);
       }
       lastEventId = ev.id;
-      const topLive = (data.live_list && data.live_list[0]) ? Number(data.live_list[0].live_count || 1) : 1;
+      const evLiveCnt = Number(ev.live_count || 1);
       const pillFlag = ev.iso ? '<img src="https://flagcdn.com/w40/'+esc(ev.iso)+'.png" style="width:16px;height:12px;border-radius:3px;object-fit:cover" alt="">' : esc(ev.flag||'🌍');
       document.getElementById("tickerTxt").innerHTML = age <= 900
         ? '<span class="tk-amber">🟠 ' + esc(ev.service) + ' (' + esc(ev.masked_num) + ') &middot; ' + esc(ev.time) + '</span>'
-          + '<span class="tk-pill">' + pillFlag + ' ' + topLive + ' OTP</span>'
+          + '<span class="tk-pill">' + pillFlag + ' ' + evLiveCnt + ' OTP</span>'
         : '<span style="margin:0 auto;color:#93c5fd">Waiting for the next OTP...</span>';
     }
     renderView(data);
     if (manual) showToast("Traffic refreshed");
-  }catch(e){}
+  }catch(e){
+    if (!cachedData) {
+      document.getElementById("todayBox").innerHTML = '<div class="empty-box">Unable to load traffic. Tap 🔄 to retry.</div>';
+    } else if (manual) {
+      showToast("Network error, please retry");
+    }
+  }
 }
 document.addEventListener("click", function(ev){
   const pBtn = ev.target.closest("[data-plat]");
@@ -3029,11 +3292,12 @@ function claimBonusKb(user, walletConfig = {}) {
 
 function profileViewKb(walletConfig = {}, user = null) {
   const pct = Number(walletConfig?.referral_percent ?? 5);
+  const dualOn = isDualCurrencyEnabled(walletConfig);
   const cur = getUserCurrency(user, walletConfig);
   const curLabel = cur === "USD" ? "💱 Currency: 🇺🇸 USD ($) ⇄ BDT" : "💱 Currency: 🇧🇩 BDT (৳) ⇄ USD";
   return ikb([
     [btn(`👥 Refer & Earn ${pct}% Commission`, { callback_data: "referral_menu|profile", icon_custom_emoji_id: CUSTOM_EMOJIS.users, style: "success" })],
-    [btn(curLabel, { callback_data: "toggle_currency|profile", style: "primary" }), btn("🔄 Refresh Profile", { callback_data: "refresh_profile", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh, style: "primary" })],
+    [...(dualOn ? [btn(curLabel, { callback_data: "toggle_currency|profile", style: "primary" })] : []), btn("🔄 Refresh Profile", { callback_data: "refresh_profile", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh, style: "primary" })],
     [
       btn("💰 My Wallet", { callback_data: "refresh_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.wallet, style: "primary" }),
       btn("📱 Get Number", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.get_number, style: "success" }),
@@ -3079,13 +3343,20 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
 
   const countryCode = matched.country && matched.country !== "unknown" ? matched.country : extractCountryCode(displayNum)[0];
   const svcName = matched.service && matched.service !== "Unknown" ? matched.service : service;
-  const [userData, lb] = await Promise.all([db.getUser(buyerId), db.getFreshLeaderboard()]);
+  let [userData, lb] = await Promise.all([db.getUser(buyerId), db.getFreshLeaderboard()]);
   if (userData) {
     if (!userData.otps || Array.isArray(userData.otps)) userData.otps = {};
     const ex = userData.otps[displayNum];
     const prevEvents = Array.isArray(ex?.events) ? [...ex.events] : [];
     if (prevEvents.includes(rowSig)) return false;
     if (!cleanTag && ex && ex.code === codeStr && ex.sms === smsBody) return false;
+
+    const ck = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+    const yKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
+    if (lb.settings?.enabled !== false && lb.last_payout_day !== yKey) {
+      await checkAndAutoPayoutLeaderboard(db, tg).catch(() => false);
+      lb = await db.getFreshLeaderboard();
+    }
 
     const prevCodes = Array.isArray(ex?.codes) ? [...ex.codes] : (ex?.code && ex.code !== "N/A" ? [ex.code] : []);
     if (codeStr !== "N/A" && !prevCodes.includes(codeStr)) prevCodes.push(codeStr);
@@ -3099,7 +3370,6 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
     };
     const rate = getRewardRate(walletConfig, svcName, countryCode, userData);
     userData.balance = Number(((userData.balance || 0) + rate).toFixed(2));
-    const ck = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
     if (!lb.daily_stats[ck]) lb.daily_stats[ck] = {};
     lb.daily_stats[ck][String(buyerId)] = (lb.daily_stats[ck][String(buyerId)] || 0) + 1;
     if (!lb.daily_payouts) lb.daily_payouts = {};
@@ -3109,13 +3379,23 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
     const prevSvc = lb.daily_service_payouts[ck][svcName] || { otps: 0, payout: 0 };
     lb.daily_service_payouts[ck][svcName] = { otps: Number(prevSvc.otps || 0) + 1, payout: Number((Number(prevSvc.payout || 0) + rate).toFixed(4)) };
     const lbCfg = getLeaderboardConfig(lb);
-    if (lbCfg.enabled && lbCfg.auto_pool_enabled && lbCfg.auto_pool_percent > 0 && String(lb.settings?.pool_set_day || "") !== ck) {
-      const bdDt = new Date((now + 6 * 3600) * 1000);
-      const nowBdMins = bdDt.getUTCHours() * 60 + bdDt.getUTCMinutes();
-      const [lh, lm] = lbCfg.auto_live_time.split(":").map(Number);
-      if (nowBdMins >= (lh * 60 + lm)) {
-        lb.settings.bonus_pool = Number(((lb.daily_payouts[ck] * lbCfg.auto_pool_percent) / 100).toFixed(2));
-        lb.settings.auto_live_day = ck;
+    if (String(lb.settings?.pool_set_day || "") !== ck) {
+      if ((lb.settings?.pool_set_day && lb.settings.pool_set_day !== ck) || (lb.settings?.auto_live_day && lb.settings.auto_live_day !== ck)) {
+        lb.settings.bonus_pool = 0;
+        lb.settings.pool_set_day = "";
+        lb.settings.auto_live_day = "";
+      }
+      if (lbCfg.enabled && lbCfg.auto_pool_enabled && lbCfg.auto_pool_percent > 0) {
+        const bdDt = new Date((now + 6 * 3600) * 1000);
+        const nowBdMins = bdDt.getUTCHours() * 60 + bdDt.getUTCMinutes();
+        const [lh, lm] = lbCfg.auto_live_time.split(":").map(Number);
+        if (nowBdMins >= (lh * 60 + lm)) {
+          lb.settings.bonus_pool = Number(((lb.daily_payouts[ck] * lbCfg.auto_pool_percent) / 100).toFixed(2));
+          lb.settings.auto_live_day = ck;
+        } else {
+          lb.settings.bonus_pool = 0;
+          lb.settings.auto_live_day = "";
+        }
       }
     }
     const bgOps = [db.saveUser(buyerId, userData), db.saveLeaderboard(lb)];
@@ -3135,7 +3415,7 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
   const otpMsg = `${getCountryFlagEmoji(dial)} <b>${getCountryDisplayName(countryCode)} - ${escapeHtml(svcName)}</b>\n📱 <code>${displayNum}</code>\n${tgEmoji(CUSTOM_EMOJIS.money, "💰")} <b>Earned:</b> +${fmtDualCurrency(rate, buyerCur, walletConfig)}`;
   const btns = [];
   if (codeStr !== "N/A") btns.push(btn(codeStr, { copy_text: codeStr, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_copy }));
-  if (smsBody) btns.push(btn("Full SMS", { copy_text: smsBody.slice(0, 256), icon_custom_emoji_id: CUSTOM_EMOJIS.clipboard }));
+  if (smsBody) btns.push(btn("📋 Full SMS", { copy_text: smsBody.slice(0, 256), icon_custom_emoji_id: CUSTOM_EMOJIS.clipboard }));
   const postOps = [
     db.addOtpEvent({ ts: now, country: countryCode, service: svcName, user_id: buyerId, inbox: 1, number: displayNum, code: codeStr, sms: smsBody, duplicate: false }),
     tg.sendMessage(buyerId, otpMsg, { reply_markup: btns.length ? ikb([btns]) : null }).catch(() => {}),
@@ -3472,14 +3752,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           const cnt = sum[svc][c] || 0;
           if (isServiceCountryHidden(walletConfig, svc, c) || cnt <= 0) continue;
           const flagEid = resolveCountryFlagEid(c, walletConfig);
-          const baseName = flagEid ? getCountryDisplayName(c) : getCountryButtonLabel(c);
-          const lbl = multiSvc ? `${baseName} (${svc} • ${cnt})` : `${baseName} (${cnt})`;
+          const lbl = multiSvc ? `${getCountryButtonLabel(c)} (${svc} • ${cnt})` : `${getCountryButtonLabel(c)} (${cnt})`;
           buttons.push(btn(lbl, { callback_data: `bulk_cty|${svc}|${c}`, ...(flagEid ? { icon_custom_emoji_id: flagEid } : {}), style: "primary" }));
         }
       }
       const rows = [];
       if (buttons.length) { for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2)); }
-      else rows.push([btn("No Numbers Available", { callback_data: "noop", icon_custom_emoji_id: CUSTOM_EMOJIS.trash })]);
+      else rows.push([btn("🚫 No Numbers Available", { callback_data: "noop", icon_custom_emoji_id: CUSTOM_EMOJIS.trash })]);
       rows.push([btn("📩 Request Limit Increase", { callback_data: "bulk_req_start", style: "primary" })]);
       rows.push([btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
       const cdMins = Math.max(0, Number(u.bulk_cooldown_mins || 0)), cdRem = getBulkCooldownRemaining(u);
@@ -3550,6 +3829,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.safeEditMessage(chatId, msgId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), profileViewKb(walletConfig, u));
     } else if (data.startsWith("toggle_currency|")) {
       const src = data.split("|")[1] || "wallet";
+      if (!isDualCurrencyEnabled(walletConfig)) {
+        await tg.safeEditMessage(chatId, msgId, "⚠️ <b>Dollar (USD $) / Dual Currency</b> বর্তমানে অ্যাডমিন দ্বারা বন্ধ (OFF) করা আছে।\n\nডিফল্ট কারেন্সি: <b>🇧🇩 BDT (৳)</b>", ikb([[btn("🔙 Back", { callback_data: src === "profile" ? "profile_back" : "wallet_back", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        return new Response("OK");
+      }
       const u = (await db.getUser(uid)) || {};
       const curNow = getUserCurrency(u, walletConfig);
       const nextCur = curNow === "USD" ? "BDT" : "USD";
@@ -3573,7 +3856,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       );
     } else if (data.startsWith("confirm_currency|")) {
       const [, src = "wallet", rawCur = "BDT"] = data.split("|");
-      const nextCur = String(rawCur).toUpperCase() === "USD" ? "USD" : "BDT";
+      const nextCur = isDualCurrencyEnabled(walletConfig) && String(rawCur).toUpperCase() === "USD" ? "USD" : "BDT";
       const u = (await db.getUser(uid)) || {};
       u.currency = nextCur;
       await db.saveUser(uid, u);
@@ -3583,8 +3866,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, await formatWalletMessage(db, uid, walletConfig), walletViewKb(walletConfig, u));
       }
     } else if (data === "set_wallet_menu") {
-      const rows = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => [btn(`Set ${m}`, { callback_data: `set_w|${m}`, icon_custom_emoji_id: d.emoji_id || CUSTOM_EMOJIS.set_wallet })]);
-      rows.push([btn("Back", { callback_data: "wallet_back", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+      const rows = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => [btn(`${wdMethodIcon(m)} Set ${m}`, { callback_data: `set_w|${m}`, icon_custom_emoji_id: d.emoji_id || CUSTOM_EMOJIS.set_wallet })]);
+      rows.push([btn("🔙 Back", { callback_data: "wallet_back", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
       await tg.safeEditMessage(chatId, msgId, "⚙️ <b>Select a wallet method:</b>", ikb(rows));
     } else if (data.startsWith("set_w|")) {
       const u = await db.getUser(uid); if (u) { u.pending_action = { action: "set_wallet", method: data.split("|")[1] }; await db.saveUser(uid, u); }
@@ -3592,8 +3875,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     } else if (data === "withdraw_menu") {
       if (!walletConfig.withdraw_enabled) { await tg.sendMessage(chatId, "⚠️ Withdrawals are disabled."); return new Response("OK"); }
       const u = await db.getUser(uid), cur = getUserCurrency(u, walletConfig);
-      const rows = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => [btn(`${m} (Min ${fmtCurrency(d.min_withdraw || 10, cur, walletConfig)})`, { callback_data: `wd_method|${m}`, style: "success" })]);
-      rows.push([btn("Back", { callback_data: "wallet_back", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+      const rows = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => [btn(`${wdMethodIcon(m)} ${m} (Min ${fmtCurrency(d.min_withdraw || 10, cur, walletConfig)})`, { callback_data: `wd_method|${m}`, style: "success" })]);
+      rows.push([btn("🔙 Back", { callback_data: "wallet_back", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
       await tg.safeEditMessage(chatId, msgId, `💸 <b>Select Withdrawal Method</b> (${cur === "USD" ? "🇺🇸 USD $" : "🇧🇩 BDT ৳"}):`, ikb(rows));
     } else if (data.startsWith("wd_method|")) {
       const m = data.split("|")[1], u = await db.getUser(uid);
@@ -3686,7 +3969,29 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await db.saveWalletConfig(walletConfig);
         await tg.safeEditMessage(chatId, msgId, `🗑️ Removed Sub-Admin <code>${escapeHtml(sid)}</code>.`, ikb([[btn("👑 Back to Manage Admins", { callback_data: "adm_manage_admins_menu" })]]));
       }
-      else if (data === "adm_menu_platforms") await tg.safeEditMessage(chatId, msgId, "🌐 <b>Platforms, Services & Providers</b>", ikb([[btn("🌐 Services (Add/Remove)", { callback_data: "adm_platforms_menu", style: "success" }), btn("🎨 Custom Emoji Icons", { callback_data: "adm_plat_icons_quick", style: "primary" })], [btn("📦 Manage Providers", { callback_data: "adm_providers_menu" }), btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      else if (data === "adm_menu_platforms") {
+        const ceOn = walletConfig?.use_custom_emojis !== false;
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `🌐 <b>Platforms, Services &amp; Icons</b>\n\n✨ <b>Custom Emoji Mode:</b> ${ceOn ? "ON ✅ (অটো ফলব্যাক চালু)" : "OFF ❌ (শুধু সাধারণ ইমোজি)"}`,
+          ikb([
+            [btn("🌐 Services (Add/Remove)", { callback_data: "adm_platforms_menu", style: "success" }), btn("🎨 Custom Emoji Icons", { callback_data: "adm_plat_icons_quick", style: "primary" })],
+            [btn(`✨ Custom Emojis: ${ceOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_custom_emojis", style: ceOn ? "success" : "danger" }), btn("📦 Manage Providers", { callback_data: "adm_providers_menu" })],
+            [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          ])
+        );
+      } else if (data === "adm_toggle_custom_emojis") {
+        walletConfig.use_custom_emojis = walletConfig?.use_custom_emojis === false;
+        await db.saveWalletConfig(walletConfig);
+        const ceOn = walletConfig.use_custom_emojis !== false;
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `✅ <b>Custom Emoji Mode</b> is now <b>${ceOn ? "ON ✅" : "OFF ❌ (Normal Icons Active)"}</b>!\n\n${ceOn ? "টেলিগ্রাম কাস্টম ইমোজি সাপোর্ট না করলে বট নিজেই সাধারণ আইকনে ফিরে যাবে।" : "এখন পুরো বটে শুধু সাধারণ ইউনিকোড আইকন দেখাবে।"}`,
+          ikb([[btn("🌐 Back to Services Menu", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
+        );
+      }
       else if (data === "adm_plat_icons_quick") {
         const svcKeys = Object.keys(platforms);
         const rows = [];
@@ -3748,21 +4053,41 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data.startsWith("adm_plat_manage|")) {
         const svc = data.slice("adm_plat_manage|".length);
         const pObj = getPlatformObj(svc, platforms) || {};
-        const eid = getPlatformEmojiId(svc, platforms);
+        const norm = normalizeServiceName(svc);
+        const rawEid = pObj.emoji_id || (!pObj.icon_cleared && PLATFORM_EMOJIS[norm]) || "";
+        const normIcon = pObj.icon || "";
         const curRate = Number(walletConfig.service_rates?.[svc]?.global ?? 0.5).toFixed(2);
-        const hasCustom = Boolean(eid || pObj.emoji_id || pObj.icon || pObj.icon_url);
+        const hasAny = Boolean(rawEid || normIcon || pObj.icon_url);
         const kb = ikb([
-          [btn("🎨 Set Custom Emoji ID / Icon", { callback_data: `adm_plat_icon|${svc}`, style: "success" })],
-          ...(hasCustom ? [[btn("🗑️ Reset / Remove Icon", { callback_data: `adm_plat_icon_clear|${svc}`, style: "primary" })]] : []),
+          [btn("😀 Set Normal Icon (সাধারণ)", { callback_data: `adm_plat_nicon|${svc}`, style: "success" }), btn("✨ Set Custom Emoji ID", { callback_data: `adm_plat_icon|${svc}`, style: "primary" })],
+          ...(rawEid ? [[btn("🗑️ Remove Custom ID Only", { callback_data: `adm_plat_eid_clear|${svc}`, style: "danger" })]] : []),
+          ...(hasAny ? [[btn("🧹 Clear All Icons", { callback_data: `adm_plat_icon_clear|${svc}`, style: "danger" })]] : []),
           [btn(`🗑️ Delete ${svc}`, { callback_data: `adm_del_plat_confirm|${svc}`, style: "danger" })],
           [btn("🔙 Back to Services", { callback_data: "adm_platforms_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
         await tg.safeEditMessage(
           chatId,
           msgId,
-          `🌐 <b>Manage Service: ${escapeHtml(svc)}</b>\n\n• <b>Current Icon:</b> ${getPlatformEmojiHtml(svc, platforms)}${eid ? ` (<code>${escapeHtml(eid)}</code>)` : ""}${pObj.icon_url ? `\n• <b>Mini App Icon URL:</b> <code>${escapeHtml(pObj.icon_url)}</code>` : ""}\n• <b>Reward Rate:</b> ৳${curRate} BDT\n\nনিচের বাটনে ট্যাপ করে এই সার্ভিসের আইকন পরিবর্তন বা সার্ভিসটি ডিলিট করুন:`,
+          `🌐 <b>Manage Service: ${escapeHtml(svc)}</b>\n\n• <b>Preview:</b> ${getPlatformEmojiHtml(svc, platforms)}\n• <b>Normal Icon (Fallback):</b> ${normIcon ? escapeHtml(normIcon) : "<i>Not Set</i>"}\n• <b>Custom Emoji ID:</b> ${rawEid ? `<code>${escapeHtml(rawEid)}</code>` : "<i>Not Set</i>"}${pObj.icon_url ? `\n• <b>Mini App URL:</b> <code>${escapeHtml(pObj.icon_url)}</code>` : ""}\n• <b>Reward Rate:</b> ৳${curRate} BDT\n\n<i>💡 কাস্টম ইমোজি কাজ না করলে বা প্রিমিয়াম না থাকলে বট অটোমেটিক আপনার সেট করা সাধারণ আইকন দেখাবে।</i>`,
           kb
         );
+      } else if (data.startsWith("adm_plat_nicon|")) {
+        const svc = data.slice("adm_plat_nicon|".length);
+        const pObj = getPlatformObj(svc, platforms) || {};
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        u.pending_action = { action: "adm_set_normal_icon", service: svc }; await db.saveUser(uid, u);
+        await tg.sendMessage(
+          chatId,
+          `😀 <b>Set Normal Icon for ${escapeHtml(svc)}</b>\n• <b>Current Normal Icon:</b> ${pObj.icon ? escapeHtml(pObj.icon) : "<i>Not Set</i>"}\n\nযেকোনো একটি সাধারণ ইমোজি পাঠান (যেমন: <code>📘</code>, <code>💬</code>, <code>🔍</code>, <code>🎮</code>, <code>🛒</code>, <code>📱</code>):\n<i>(এটি কাস্টম ইমোজির ফলব্যাক হিসেবেও কাজ করবে)</i>\n\nবাতিল করতে /cancel লিখুন।`
+        );
+      } else if (data.startsWith("adm_plat_eid_clear|")) {
+        const svc = data.slice("adm_plat_eid_clear|".length);
+        if (!platforms[svc]) platforms[svc] = { name: svc, short: svc.slice(0, 3).toUpperCase() };
+        delete platforms[svc].emoji_id;
+        platforms[svc].icon_cleared = true;
+        await db.savePlatforms(platforms);
+        globalThis._trafficApiCache = null;
+        await tg.safeEditMessage(chatId, msgId, `✅ Removed Custom Emoji ID for <b>${escapeHtml(svc)}</b>.\n${platforms[svc].icon ? `😀 Active Normal Icon: ${escapeHtml(platforms[svc].icon)}` : "ℹ️ আপনি চাইলে এখন একটি সাধারণ আইকন সেট করতে পারেন।"}`, ikb([[btn("😀 Set Normal Icon", { callback_data: `adm_plat_nicon|${svc}`, style: "success" }), btn("🌐 All Services", { callback_data: "adm_platforms_menu", style: "primary" })]]));
       } else if (data.startsWith("adm_plat_icon|")) {
         const svc = data.slice("adm_plat_icon|".length);
         const pObj = getPlatformObj(svc, platforms) || {};
@@ -3772,9 +4097,28 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         u.pending_action = { action: "adm_set_platform_icon", service: svc }; await db.saveUser(uid, u);
         await tg.sendMessage(
           chatId,
-          `🎨 <b>Set Icon for ${escapeHtml(svc)}</b>\n• <b>Current ID:</b> ${curEid ? `<code>${escapeHtml(curEid)}</code>` : "<i>Not Set</i>"}\n\nনিচের যেকোনো একটি পাঠান:\n১. <b>Custom Emoji ID</b> সরাসরি লিখুন (যেমন: <code>5330470948854314862</code> বা <code>tg://emoji?id=...</code>)\n২. <b>টেলিগ্রাম Custom/Premium Emoji</b> সরাসরি সেন্ড করুন\n৩. <b>যেকোনো সাধারণ ইমোজি</b> (যেমন: <code>🎮</code>, <code>💬</code>, <code>📱</code>)\n৪. অথবা <b>লোগো ইমেজ লিংক</b> (<code>https://...png</code>)\n\nবাতিল করতে /cancel লিখুন।`,
+          `🎨 <b>Set Icon for ${escapeHtml(svc)}</b>\n• <b>Current ID:</b> ${curEid ? `<code>${escapeHtml(curEid)}</code>` : "<i>Not Set</i>"}${pObj.icon_url ? `\n• <b>Mini App Image URL:</b> <code>${escapeHtml(pObj.icon_url)}</code>` : ""}\n\nনিচের যেকোনো একটি পাঠান:\n১. <b>Custom Emoji ID</b> সরাসরি লিখুন (যেমন: <code>5330470948854314862</code>)\n২. <b>ইমোজি প্যাক লিংক</b> (যেমন: <code>https://t.me/addemoji/AppLogosEmoji</code>)\n৩. <b>টেলিগ্রাম Custom/Premium Emoji</b> সরাসরি সেন্ড করুন\n৪. <b>সাধারণ ইমোজি</b> (<code>🎮</code>, <code>💬</code>, <code>🔍</code>) অথবা মিনি অ্যাপের জন্য <b>PNG URL</b> (<code>https://...png</code>)\n\nবাতিল করতে /cancel লিখুন।`,
           hasAnyIcon ? { reply_markup: ikb([[btn("🗑️ Remove Custom Emoji ID", { callback_data: `adm_plat_icon_clear|${svc}`, style: "danger" })]]) } : {}
         );
+      } else if (data.startsWith("adm_pe|")) {
+        const idx = parseInt(data.split("|")[1], 10);
+        const u = await db.getUser(uid);
+        const ctxPick = u?.pick_eid_ctx;
+        const item = ctxPick?.items?.[idx];
+        const svc = ctxPick?.svc;
+        if (!svc || !item?.eid || !platforms[svc]) {
+          await tg.safeEditMessage(chatId, msgId, "⚠️ Selection expired. Open Manage Services again.", ikb([[btn("🌐 Manage Services", { callback_data: "adm_platforms_menu" })]]));
+          return new Response("OK");
+        }
+        delete platforms[svc].icon_cleared;
+        platforms[svc].emoji_id = String(item.eid);
+        platforms[svc].icon = item.fb || "🌐";
+        delete platforms[svc].icon_url;
+        await db.savePlatforms(platforms);
+        globalThis._trafficApiCache = null;
+        u.pending_action = null; u.pick_eid_ctx = null;
+        await db.saveUser(uid, u);
+        await tg.safeEditMessage(chatId, msgId, `✅ Updated <b>${escapeHtml(svc)}</b> icon: ${getPlatformEmojiHtml(svc, platforms)}\n🆔 <b>custom_emoji_id:</b> <code>${escapeHtml(item.eid)}</code>`, ikb([[btn("🎨 Custom Emoji Icons", { callback_data: "adm_plat_icons_quick", style: "primary" }), btn("📋 All Services", { callback_data: "adm_platforms_menu", style: "success" })]]));
       } else if (data.startsWith("adm_plat_icon_clear|")) {
         const svc = data.slice("adm_plat_icon_clear|".length);
         if (!platforms[svc]) platforms[svc] = { name: svc, short: svc.slice(0, 3).toUpperCase() };
@@ -4060,7 +4404,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const rows = Object.keys(platforms).map((svc) => {
           const cur = tu.custom_rates?.[svc] ?? tu.custom_global_rate;
           const tag = tu.custom_rates?.[svc] != null ? `VIP: ৳${Number(tu.custom_rates[svc]).toFixed(2)}` : `Default: ৳${Number(walletConfig.service_rates?.[svc]?.global ?? 0.5).toFixed(2)}`;
-          return [btn(`${svc} (${tag})`, { callback_data: `adm_u_rate_svc|${tUid}|${svc}` })];
+          return [btn(`${getDefaultServiceNormalIcon(svc, platforms)} ${svc} (${tag})`, { callback_data: `adm_u_rate_svc|${tUid}|${svc}` })];
         });
         rows.push([btn(`🌍 All Services Override (${tu.custom_global_rate != null ? "৳" + Number(tu.custom_global_rate).toFixed(2) : "Not Set"})`, { callback_data: `adm_u_rate_global|${tUid}`, style: "success" })]);
         rows.push([btn("🗑️ Remove from VIP (Reset to Default)", { callback_data: `adm_u_rate_reset|${tUid}`, style: "danger" })]);
@@ -4131,7 +4475,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           return [btn(`${lbl}${suffix}`, { callback_data: `adm_cty_manage|${c.code}`, style: "primary" })];
         });
         rows.push([btn("➕ Add Country", { callback_data: "adm_add_country", style: "success" })]);
-        rows.push([btn("Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        rows.push([btn("🔙 Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         const txt = saved.length ? `🌍 <b>Saved Countries (${saved.length})</b>\nTap any country to edit or delete:` : "🌍 <b>Saved Countries</b>\n<i>No custom countries saved yet. Add one below!</i>";
         await tg.safeEditMessage(chatId, msgId, txt, ikb(rows));
       } else if (data.startsWith("adm_cty_manage|")) {
@@ -4168,8 +4512,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           + `প্রতি <b>${windowMins} মিনিটে</b> আসা OTP সংখ্যার ওপর ভিত্তি করে <b>Nexor Traffic</b>-এ স্পিড দেখাবে:\n\n`
           + `• ⏱️ <b>Time Window:</b> <b>${windowMins} minute(s)</b>\n`
           + `• 🟢 <b>⚡ Fast:</b> <b>${fastMin}+ OTPs</b>\n`
-          + `• 🔵 <b>⚡ Medium:</b> <b>${medMin} – ${fastMin - 1} OTPs</b>\n`
-          + `• 🟡 <b>⚡ Slow:</b> <b>1 – ${Math.max(1, medMin - 1)} OTP(s)</b>\n\n`
+          + `• 🔵 <b>⚡ Medium:</b> <b>${medMin}${medMin < fastMin - 1 ? ` – ${fastMin - 1}` : ""} OTP(s)</b>\n`
+          + `• 🟡 <b>⚡ Slow:</b> <b>${medMin <= 1 ? "—" : (medMin === 2 ? "1 OTP" : `1 – ${medMin - 1} OTPs`)}</b>\n\n`
           + `<i>যেকোনো বাটনে ট্যাপ করে ইউজার সংখ্যা অনুযায়ী স্পিড লিমিট বদলাতে পারবেন:</i>`,
           ikb([
             [btn(`🟢 Fast (${fastMin}+ OTP)`, { callback_data: "adm_ts_set|fast", style: "success" }), btn(`🔵 Medium (${medMin}+ OTP)`, { callback_data: "adm_ts_set|med", style: "primary" })],
@@ -4212,7 +4556,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(
           chatId,
           msgId,
-          `✅ <b>Traffic Speed Updated!</b>\n\n• ⏱️ <b>Window:</b> ${cfg.windowMins}m\n• 🟢 <b>Fast:</b> ${cfg.fastMin}+ OTP\n• 🔵 <b>Medium:</b> ${cfg.medMin}–${cfg.fastMin - 1} OTP\n• 🟡 <b>Slow:</b> 1–${Math.max(1, cfg.medMin - 1)} OTP`,
+          `✅ <b>Traffic Speed Updated!</b>\n\n• ⏱️ <b>Window:</b> ${cfg.windowMins}m\n• 🟢 <b>Fast:</b> ${cfg.fastMin}+ OTP\n• 🔵 <b>Medium:</b> ${cfg.medMin}${cfg.medMin < cfg.fastMin - 1 ? `–${cfg.fastMin - 1}` : ""} OTP\n• 🟡 <b>Slow:</b> ${cfg.medMin <= 1 ? "—" : (cfg.medMin === 2 ? "1" : `1–${cfg.medMin - 1}`)} OTP`,
           ikb([[btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" }), btn("🔙 Traffic & Stats", { callback_data: "adm_menu_stats", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
         );
       } else if (data === "adm_ts_reset") {
@@ -4224,8 +4568,9 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, `✅ Traffic speed settings reset to default:\n\n• ⏱️ Window: <b>10m</b> • 🟢 Fast: <b>6+</b> • 🔵 Medium: <b>3–5</b> • 🟡 Slow: <b>1–2</b>`, ikb([[btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" })]]));
       }
       else if (data === "adm_lb_settings_menu") {
-        const lb = await db.getFreshLeaderboard();
-        await ensureTodayAutoLivePool(db, lb, walletConfig, nowTs()).catch(() => {});
+        const pCtx = {};
+        await checkAndAutoPayoutLeaderboard(db, tg, pCtx).catch(() => {});
+        const lb = pCtx.lb || await db.getFreshLeaderboard();
         const cfg = getLeaderboardConfig(lb);
         const now = nowTs();
         const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
@@ -4242,7 +4587,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const liveTimeStr = formatLiveTime12h(cfg.auto_live_time);
         const liveStateTxt = cfg.bonus_pool > 0
           ? `${fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig)} (${lb.settings?.pool_set_day === todayKey ? "Manual" : `${liveTimeStr} Auto`})`
-          : `⏳ Pending until ${liveTimeStr} BD`;
+          : `⏳ ${escapeHtml(cfg.pending_text)} (Live ${liveTimeStr} BD)`;
         const topSorted = Object.entries(todayStats).filter(([, c]) => Number(c) > 0).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 10);
         const topUserMap = await db.getUsersBatch(topSorted.map(([uId]) => uId));
         const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
@@ -4362,7 +4707,9 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           ikb([[btn("🏆 Top 5 Bonus %", { callback_data: "adm_lb_pcts_menu", style: "primary" }), btn("🔙 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
         );
       } else if (data === "adm_lb_pool_menu") {
-        const lb = await db.getFreshLeaderboard();
+        const pCtx = {};
+        await checkAndAutoPayoutLeaderboard(db, tg, pCtx).catch(() => {});
+        const lb = pCtx.lb || await db.getFreshLeaderboard();
         const cfg = getLeaderboardConfig(lb);
         const now = nowTs();
         const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
@@ -4388,7 +4735,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         if (qRow.length) rows.push(qRow);
         rows.push([
           btn("✏️ Custom Amount (৳)", { callback_data: "adm_lb_set_pool", style: "primary" }),
-          ...(cfg.bonus_pool > 0 ? [btn("🗑️ Set Pending (৳0)", { callback_data: "adm_lb_remove_pool", style: "danger" })] : []),
+          ...(cfg.bonus_pool > 0 ? [btn("🗑️ Reset to Pending", { callback_data: "adm_lb_remove_pool", style: "danger" })] : []),
         ]);
         rows.push([
           btn("✏️ Pending Text", { callback_data: "adm_lb_set_pending_text", style: "primary" }),
@@ -4403,7 +4750,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           chatId,
           msgId,
           `💰 <b>Bonus Pool &amp; Today OTP Calc</b>\n\n`
-          + `• <b>Active Pool:</b> ${cfg.bonus_pool > 0 ? fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig) : "<i>Pending (৳0)</i>"}\n`
+          + `• <b>Active Pool:</b> ${cfg.bonus_pool > 0 ? fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig) : `<i>⏳ ${escapeHtml(cfg.pending_text)} (Live ${formatLiveTime12h(cfg.auto_live_time)} BD)</i>`}\n`
           + `• <b>Today (${todayKey}):</b> ${todayOtps} OTPs • Paid ${fmtDualCurrency(todayPayout, "BDT", walletConfig)} → <b>${autoPct}%:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}${yLine}\n`
           + `• <b>Pending Text</b> <i>(বোনাসের আগে)</i>: <i>${escapeHtml(cfg.pending_text)}</i>\n`
           + `• <b>Counting Text</b> <i>(বোনাসের পর)</i>: <i>${escapeHtml(cfg.counting_text)}</i>`,
@@ -4431,7 +4778,9 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           ])
         );
       } else if (data === "adm_lb_today_otp_report") {
-        const lb = await db.getFreshLeaderboard();
+        const pCtx = {};
+        await checkAndAutoPayoutLeaderboard(db, tg, pCtx).catch(() => {});
+        const lb = pCtx.lb || await db.getFreshLeaderboard();
         const cfg = getLeaderboardConfig(lb);
         const now = nowTs();
         const todayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
@@ -4478,7 +4827,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           + `• <b>${autoPct}% Bonus Share:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}\n\n`
           + `<b>🏷️ Service Breakdown (Today):</b>\n${svcLines.length ? svcLines.join("\n") : "<i>No OTP payouts recorded today yet.</i>"}\n\n`
           + `📅 <b>Yesterday (<code>${yesterdayKey}</code>):</b> ${yOtps} OTPs • Paid ৳${yPayout.toFixed(2)} • <b>${autoPct}%:</b> ৳${yShare.toFixed(2)}\n`
-          + `🎁 <b>Current Active Today Pool:</b> ${fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig)}\n`
+          + `🎁 <b>Current Active Today Pool:</b> ${cfg.bonus_pool > 0 ? fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig) : `<i>⏳ ${escapeHtml(cfg.pending_text)} (Live ${formatLiveTime12h(cfg.auto_live_time)} BD)</i>`}\n`
           + `⏰ <b>Daily Auto Live Time:</b> <b>${formatLiveTime12h(cfg.auto_live_time)} BD</b>\n\n`
           + `<i>Auto Mode ${cfg.auto_pool_enabled ? `ON: ${formatLiveTime12h(cfg.auto_live_time)} BD-র আগে পেন্ডিং মেসেজ দেখাবে ও ঠিক ${formatLiveTime12h(cfg.auto_live_time)}-এ আজকের ${autoPct}% অটো লাইভ হবে` : "OFF (ম্যানুয়াল মোড)"}।</i>`,
           ikb(rows)
@@ -4681,24 +5030,22 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, `✅ Leaderboard cycle switched to <b>${wasWeekly ? "Daily (24h)" : "Weekly (7 Days)"}</b>.`, ikb([[btn("🏆 Back to Settings", { callback_data: "adm_lb_settings_menu" })]]));
       }
       else if (data === "adm_menu_wallet") {
-        const usdRate = getUsdRate(walletConfig);
-        const defCur = String(walletConfig.default_currency || "BDT").toUpperCase() === "USD" ? "USD" : "BDT";
-        const wSummary = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => `• <b>${escapeHtml(m)}:</b> ৳${Number(d.min_withdraw ?? 10).toFixed(2)} (${fmtCurrency(d.min_withdraw ?? 10, "USD", walletConfig)})`).join("\n");
-        await tg.safeEditMessage(
-          chatId,
-          msgId,
-          `💰 <b>Wallet &amp; Withdraw</b>\n\n💱 <b>USD Exchange Rate:</b> <code>$1 USD = ৳${usdRate.toFixed(2)} BDT</code>\n🌐 <b>Default Currency:</b> <b>${defCur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)"}</b>\n\n<b>💳 Current Minimum Withdraw:</b>\n${wSummary || "৳10.00"}`,
-          ikb([
-            [btn("Withdraw Requests", { callback_data: "adm_withdraw_requests" }), btn("💳 Min Withdraw", { callback_data: "adm_min_withdraw_menu", style: "primary" })],
-            [btn(`💱 USD Rate (৳${usdRate.toFixed(2)})`, { callback_data: "adm_set_usd_rate", style: "primary" }), btn(`🌐 Default: ${defCur}`, { callback_data: "adm_toggle_default_currency", style: "success" })],
-            [btn("Rate Settings", { callback_data: "adm_rate_settings" })],
-            [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
-          ])
-        );
+        const [wTxt, wKb] = adminWalletMenuPayload(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, wTxt, wKb);
+      } else if (data === "adm_toggle_dual_currency") {
+        walletConfig.dual_currency_enabled = !(walletConfig.dual_currency_enabled !== false);
+        if (!walletConfig.dual_currency_enabled) walletConfig.default_currency = "BDT";
+        await db.saveWalletConfig(walletConfig);
+        const [wTxt, wKb] = adminWalletMenuPayload(walletConfig, `🔔 <b>Dual Currency (USD $) turned ${walletConfig.dual_currency_enabled ? "ON ✅" : "OFF ❌ (BDT Only)"}!</b>`);
+        await tg.safeEditMessage(chatId, msgId, wTxt, wKb);
       } else if (data === "adm_set_usd_rate") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_usd_rate" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, `💱 Enter how many <b>BDT (৳)</b> equal <b>$1 USD</b> (Current: <code>${getUsdRate(walletConfig).toFixed(2)}</code>, e.g. <code>128</code>):\n\nSend /cancel to abort.`);
+        await tg.sendMessage(chatId, `💱 Enter how many <b>BDT (৳)</b> equal <b>$1 USD</b> (Current: <code>${getUsdRate(walletConfig).toFixed(2)}</code>, e.g. <code>125</code> or <code>128</code>):\n\nSend /cancel to abort.`);
       } else if (data === "adm_toggle_default_currency") {
+        if (!isDualCurrencyEnabled(walletConfig)) {
+          await tg.safeEditMessage(chatId, msgId, "⚠️ <b>Dual Currency (USD $)</b> বন্ধ (OFF) থাকায় ডিফল্ট কারেন্সি <b>🇧🇩 BDT (৳)</b>-তেই থাকবে।", ikb([[btn("💰 Back to Wallet & Withdraw", { callback_data: "adm_menu_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+          return new Response("OK");
+        }
         const prev = String(walletConfig.default_currency || "BDT").toUpperCase() === "USD" ? "USD" : "BDT";
         walletConfig.default_currency = prev === "USD" ? "BDT" : "USD";
         await db.saveWalletConfig(walletConfig);
@@ -4706,7 +5053,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, `✅ Default currency for new/unset users set to <b>${nowCur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)"}</b>.`, ikb([[btn("💰 Back to Wallet & Withdraw", { callback_data: "adm_menu_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_min_withdraw_menu") {
         const methods = walletConfig.withdraw_methods || {};
-        const rows = Object.entries(methods).map(([m, d]) => [btn(`${m} (Min ৳${Number(d.min_withdraw ?? 10).toFixed(2)})`, { callback_data: `adm_set_min_wd|${m}`, style: "primary" })]);
+        const rows = Object.entries(methods).map(([m, d]) => [btn(`${wdMethodIcon(m)} ${m} (Min ৳${Number(d.min_withdraw ?? 10).toFixed(2)})`, { callback_data: `adm_set_min_wd|${m}`, style: "primary" })]);
         rows.push([btn("🌐 Set All Methods (Same Limit)", { callback_data: "adm_set_min_wd|ALL", style: "success" })]);
         rows.push([btn("🔙 Back", { callback_data: "adm_menu_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(chatId, msgId, "💳 <b>Minimum Withdraw Settings</b>\n\nSelect a method to change its minimum withdrawal amount (in BDT):", ikb(rows));
@@ -4718,14 +5065,14 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       }
       else if (data === "adm_menu_broadcast") {
         const snOn = walletConfig.stock_notify_enabled !== false;
-        await tg.safeEditMessage(chatId, msgId, `📢 <b>Broadcast, Announcement &amp; Channels</b>\n\n🔔 <b>Auto Stock Notify on Add Numbers:</b> ${snOn ? "ON ✅" : "OFF ❌"}`, ikb([[btn("📣 Send Announcement", { callback_data: "adm_announcement", style: "success" }), btn("📢 Copy Broadcast", { callback_data: "adm_broadcast", style: "primary" })], [btn("Required Channels", { callback_data: "adm_channels_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.channel_settings }), btn(`🔔 Auto Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })], [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        await tg.safeEditMessage(chatId, msgId, `📢 <b>Announcement &amp; Channels</b>\n\n🔔 <b>Auto Stock Notify on Add Numbers:</b> ${snOn ? "ON ✅" : "OFF ❌"}\n📣 <i>Send Announcement দিয়ে টেক্সট, ছবি, ভিডিও, ডকুমেন্ট বা ফরওয়ার্ড পোস্ট সবই সব ইউজারকে পাঠাতে পারবেন।</i>`, ikb([[btn("📣 Send Announcement", { callback_data: "adm_announcement", style: "success" })], [btn("🔒 Required Channels", { callback_data: "adm_channels_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.channel_settings }), btn(`🔔 Auto Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       }
       else if (data === "adm_channels_menu") {
         const chs = walletConfig.required_channels || [];
         const rows = chs.map((c, idx) => { const e = parseChannelEntry(c); return [btn(`❌ Remove: ${e.id}`, { callback_data: `adm_del_ch|${idx}`, style: "danger" })]; });
         rows.push([btn("➕ Add Channel / Group", { callback_data: "adm_add_channel", style: "success" })]);
         if (chs.length) rows.push([btn("🗑️ Clear All (Disable Force Join)", { callback_data: "adm_clear_channels", style: "danger" })]);
-        rows.push([btn("Back", { callback_data: "adm_menu_broadcast", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        rows.push([btn("🔙 Back", { callback_data: "adm_menu_broadcast", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         const listTxt = chs.length ? chs.map((c, i) => `${i + 1}. <code>${escapeHtml(parseChannelEntry(c).id)}</code>`).join("\n") : "<i>No required channels (Force Join disabled)</i>";
         await tg.safeEditMessage(chatId, msgId, `🔒 <b>Required Channels (Force Join)</b>\n\n${listTxt}`, ikb(rows));
       } else if (data === "adm_add_channel") {
@@ -4752,7 +5099,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           [btn("➕ Add API (URL & Key)", { callback_data: "adm_otp_api_add", style: "success" }), btn(`📋 Manage APIs (${apis.length})`, { callback_data: "adm_otp_api_list", style: "primary" })],
           [btn(showCheckBtn ? "📩 Check OTP Btn: ON" : "📩 Check OTP Btn: OFF", { callback_data: "adm_toggle_check_otp_btn", style: showCheckBtn ? "success" : "danger" })],
           [btn("🔄 Poll APIs Now", { callback_data: "adm_otp_api_poll", style: "primary" }), btn("👥 OTP Group Settings", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group })],
-          [btn("Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
         await tg.safeEditMessage(chatId, msgId, `📥 <b>OTP System & Inbox</b>\n\n⚡ <b>Direct Webhook URL (&lt;1s Push):</b>\n<code>https://number-bot-10.pages.dev/api/otp</code>\n<i>(Supports GET &amp; POST: number, sms, service, code, secret)</i>\n\n🔌 <b>Configured REST APIs:</b> ${apis.length}\n📩 <b>User Check OTP Button:</b> ${showCheckBtn ? "🟢 Visible" : "🔴 Hidden"}`, kb);
       } else if (data === "adm_toggle_check_otp_btn") {
@@ -4793,7 +5140,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           [btn("🔗 Set OTP Group Link", { callback_data: "adm_set_otp_group_url", style: "success" })],
           ...(curUrl ? [[btn("🗑️ Remove OTP Group Link", { callback_data: "adm_del_otp_group_url", style: "danger" })]] : []),
           [btn("🆔 Set OTP Source Chat ID", { callback_data: "adm_set_otp_source_id" })],
-          [btn("Back", { callback_data: "adm_menu_otp", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          [btn("🔙 Back", { callback_data: "adm_menu_otp", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
         await tg.safeEditMessage(chatId, msgId, `👥 <b>OTP Group Settings</b>\n\n• <b>Group Button Status:</b> ${showGrpBtn ? "🟢 ON (Visible)" : "🔴 OFF (Hidden)"}\n🔗 <b>OTP Group Link:</b> ${curUrl ? `<code>${escapeHtml(curUrl)}</code>` : "<i>Not Set</i>"}\n🆔 <b>OTP Source Chat ID:</b> ${curSrc ? `<code>${escapeHtml(curSrc)}</code>` : "<i>Not Set</i>"}`, kb);
       } else if (data === "adm_del_otp_group_url") {
@@ -4825,12 +5172,12 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           return [btn(bText, bOpts)];
         });
         rows.push([btn("➕ Add / Remove Service", { callback_data: "adm_platforms_menu", style: "success" })]);
-        rows.push([btn("Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        rows.push([btn("🔙 Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(chatId, msgId, "➕ <b>Select Service:</b>", ikb(rows));
       } else if (data.startsWith("adm_add_svc|")) {
         const svc = data.split("|")[1], provs = await db.getProviders();
-        const rows = provs.map((p) => [btn(p, { callback_data: `adm_add_prov|${svc}|${p}` })]);
-        rows.push([btn("Default (No Provider)", { callback_data: `adm_add_prov|${svc}|` })]);
+        const rows = provs.map((p) => [btn(`📦 ${p}`, { callback_data: `adm_add_prov|${svc}|${p}` })]);
+        rows.push([btn("⚙️ Default (No Provider)", { callback_data: `adm_add_prov|${svc}|` })]);
         rows.push([btn("🔙 Back", { callback_data: "adm_add", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(chatId, msgId, `📦 <b>Select Provider for ${escapeHtml(svc)}:</b>`, ikb(rows));
       } else if (data.startsWith("adm_add_prov|")) {
@@ -4858,7 +5205,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           rows.push(merged.slice(i, i + 2).map((c, j) => btn(`${c.label} (+${c.code})`, { callback_data: mkCtyCb(i + j, c.code) })));
         }
         rows.push([btn("✏️ Type Country Name / Code", { callback_data: typeCb, style: "success" })]);
-        rows.push([btn("Back", { callback_data: `adm_add_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        rows.push([btn("🔙 Back", { callback_data: `adm_add_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(chatId, msgId, `🌍 <b>Select Country for ${escapeHtml(svc)}</b>${prov ? ` (${escapeHtml(prov)})` : ""}:`, ikb(rows));
       } else if (data.startsWith("adm_add_c|")) {
         const key = data.split("|")[1];
@@ -4889,13 +5236,16 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.sendMessage(chatId, `📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(svc)}</b> [${escapeHtml(cLabel)}]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`);
       } else if (data === "adm_remove") {
         const sum = await db.getAllNumbersSummary();
-        const rows = Object.keys(sum).map((s) => [btn(s, { callback_data: `adm_rem_svc|${s}` })]);
-        rows.push([btn("Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        const rows = Object.keys(sum).map((s) => {
+          const [bText, bOpts] = serviceBtnProps(s, platforms, { callback_data: `adm_rem_svc|${s}` });
+          return [btn(bText, bOpts)];
+        });
+        rows.push([btn("🔙 Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(chatId, msgId, "🗑️ <b>Select Service:</b>", ikb(rows));
       } else if (data.startsWith("adm_rem_svc|")) {
         const svc = data.split("|")[1], cmap = await db.getCountryCounts(svc);
         const rows = Object.entries(cmap).map(([c, cnt]) => [btn(`${getCountryButtonLabel(c)} (${cnt})`, { callback_data: `adm_rem_cty|${svc}|${c}`, style: "danger" })]);
-        rows.push([btn("Back", { callback_data: "adm_remove", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        rows.push([btn("🔙 Back", { callback_data: "adm_remove", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(chatId, msgId, `🗑️ <b>Remove Country (${escapeHtml(svc)}):</b>`, ikb(rows));
       } else if (data.startsWith("adm_rem_cty|")) {
         const [, svc, c] = data.split("|"), rem = await db.removeNumbersByCountry(svc, c);
@@ -4929,35 +5279,40 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           await tg.safeEditMessage(chatId, msgId, `❌ Rejected <code>${w.id}</code>`);
         }
       } else if (data === "adm_rate_settings") {
-        const rows = Object.keys(platforms).map((s) => [btn(`${s} (৳${walletConfig.service_rates?.[s]?.global ?? 0.5})`, { callback_data: `adm_rate_svc|${s}` })]);
+        const rows = Object.keys(platforms).map((s) => [btn(`${getDefaultServiceNormalIcon(s, platforms)} ${s} (৳${walletConfig.service_rates?.[s]?.global ?? 0.5})`, { callback_data: `adm_rate_svc|${s}` })]);
         rows.push([btn("🔙 Back", { callback_data: "adm_reward_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(chatId, msgId, "💵 <b>Select Service:</b>", ikb(rows));
       } else if (data.startsWith("adm_rate_svc|")) {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_rate", service: data.split("|")[1] }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `💵 Enter new BDT rate for <b>${escapeHtml(data.split("|")[1])}</b>:`);
-      } else if (data === "adm_broadcast") {
-        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_broadcast" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, "📢 Send message to broadcast to all users (or /cancel):");
       } else if (data === "adm_announcement") {
-        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_announcement" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, "📣 <b>Send Announcement to All Users</b>\n\nনাম্বার যোগ করা ছাড়াই সব ইউজারের ইনবক্সে পাঠানোর জন্য আপনার ঘোষণা/টেক্সট লিখে পাঠান:\n\n<i>• বাতিল করতে /cancel লিখুন</i>");
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        u.pending_action = { action: "adm_announcement" }; await db.saveUser(uid, u);
+        await tg.sendMessage(chatId, "📣 <b>Send Announcement to All Users</b>\n\nসব ইউজারের ইনবক্সে পাঠানোর জন্য আপনার <b>টেক্সট, ছবি, ভিডিও, ডকুমেন্ট বা ফরওয়ার্ড করা যেকোনো পোস্ট</b> এখানে পাঠান:\n\n<i>• বাতিল করতে /cancel লিখুন</i>");
       } else if (data === "adm_announce_send") {
         const u = await db.getUser(uid);
-        const raw = String(u?.draft_announcement || "").trim();
-        if (!raw) {
-          await tg.safeEditMessage(chatId, msgId, "⚠️ Announcement text not found or expired.", ikb([[btn("📣 New Announcement", { callback_data: "adm_announcement", style: "success" })], [btn("🔙 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        const draft = u?.draft_announcement;
+        const textDraft = typeof draft === "string" ? draft.trim() : (draft?.kind === "text" ? String(draft.text || "").trim() : "");
+        const isCopyDraft = Boolean(draft && typeof draft === "object" && draft.kind === "copy" && draft.message_id);
+        if (!textDraft && !isCopyDraft) {
+          await tg.safeEditMessage(chatId, msgId, "⚠️ Announcement draft not found or expired.", ikb([[btn("📣 New Announcement", { callback_data: "adm_announcement", style: "success" })], [btn("🔙 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
           return new Response("OK");
         }
         u.draft_announcement = "";
         u.pending_action = null;
         await db.saveUser(uid, u);
-        const annHtml = `<blockquote>📣 <b>ANNOUNCEMENT</b>\n\n${escapeHtml(raw)}</blockquote>`;
         const annKb = ikb([[btn("📱 Get Number", { callback_data: "get_number", style: "success" }), btn("📊 Live Traffic", { callback_data: "refresh_traffic", style: "primary" })]]);
+        const sendOne = isCopyDraft
+          ? (id) => tg.copyMessage(id, draft.from_chat_id, draft.message_id, { reply_markup: annKb })
+          : (() => {
+            const annHtml = `<blockquote>📣 <b>ANNOUNCEMENT</b>\n\n${escapeHtml(textDraft)}</blockquote>`;
+            return (id) => tg.sendMessage(id, annHtml, { reply_markup: annKb });
+          })();
         if (ctx?.waitUntil) {
           await tg.safeEditMessage(chatId, msgId, "🚀 <b>Sending Announcement to all users...</b>\n\nসব ইউজারের ইনবক্সে পাঠানো শেষ হলে এখানে রিপোর্ট দেওয়া হবে।", ikb([[btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
-          ctx.waitUntil(deliverToAllUsers(db, tg, (id) => tg.sendMessage(id, annHtml, { reply_markup: annKb }), chatId, "📣 Announcement"));
+          ctx.waitUntil(deliverToAllUsers(db, tg, sendOne, chatId, "📣 Announcement"));
         } else {
-          const r = await deliverToAllUsers(db, tg, (id) => tg.sendMessage(id, annHtml, { reply_markup: annKb }));
+          const r = await deliverToAllUsers(db, tg, sendOne);
           await tg.safeEditMessage(chatId, msgId, `✅ <b>Announcement Delivered!</b>\n👥 Sent to <b>${r.sent}/${r.total}</b> users.`, ikb([[btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
         }
       } else if (data === "adm_announce_cancel") {
@@ -5543,7 +5898,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     lb.settings.auto_live_day = "";
     await db.saveLeaderboard(lb);
     u.pending_action = null; await db.saveUser(uid, u);
-    const poolStatusMsg = val > 0 ? `<b>৳${val.toFixed(2)} BDT</b> (Auto-payout after 12:00 AM BD)` : `<b>Pending (৳0)</b> — Mini App will show supply notice`;
+    const poolStatusMsg = val > 0 ? `<b>৳${val.toFixed(2)} BDT</b> (Auto-payout after 12:00 AM BD)` : `<b>Pending</b> — Leaderboard will show <i>${escapeHtml(getLeaderboardConfig(lb).pending_text)}</i>`;
     await tg.sendMessage(chatId, `✅ Today's Leaderboard Bonus Pool updated to ${poolStatusMsg}!`, { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
   } else if (pa.action === "adm_lb_set_pcts" && isAdminUser(uid, env, walletConfig)) {
     const nums = text.trim().split(/[\s,/%]+/).filter(Boolean).map((n) => parseFloat(n));
@@ -5601,7 +5956,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     globalThis._trafficApiCache = null;
     u.pending_action = null; await db.saveUser(uid, u);
     const cfg = getTrafficSpeedConfig(walletConfig);
-    await tg.sendMessage(chatId, `✅ <b>Traffic Speed Updated!</b>\n\n• ⏱️ <b>Window:</b> ${cfg.windowMins}m\n• 🟢 <b>Fast:</b> ${cfg.fastMin}+ OTP\n• 🔵 <b>Medium:</b> ${cfg.medMin}–${cfg.fastMin - 1} OTP\n• 🟡 <b>Slow:</b> 1–${Math.max(1, cfg.medMin - 1)} OTP`, { reply_markup: ikb([[btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" })]]) });
+    await tg.sendMessage(chatId, `✅ <b>Traffic Speed Updated!</b>\n\n• ⏱️ <b>Window:</b> ${cfg.windowMins}m\n• 🟢 <b>Fast:</b> ${cfg.fastMin}+ OTP\n• 🔵 <b>Medium:</b> ${cfg.medMin}${cfg.medMin < cfg.fastMin - 1 ? `–${cfg.fastMin - 1}` : ""} OTP\n• 🟡 <b>Slow:</b> ${cfg.medMin <= 1 ? "—" : (cfg.medMin === 2 ? "1" : `1–${cfg.medMin - 1}`)} OTP`, { reply_markup: ikb([[btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" })]]) });
   } else if (pa.action === "adm_lb_set_auto_pct" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text.trim());
     if (isNaN(val) || val < 0 || val > 100) {
@@ -5698,26 +6053,64 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     const svc = pa.service;
     if (!svc || !platforms[svc]) { u.pending_action = null; await db.saveUser(uid, u); await tg.sendMessage(chatId, "❌ Service not found."); return new Response("OK"); }
     const parsed = parseServiceIconInput(text, msg.entities || []);
-    if (!parsed) { await tg.sendMessage(chatId, "❌ Send a valid <code>custom_emoji_id</code>, custom emoji, normal emoji, or https:// image URL (or /cancel)."); return new Response("OK"); }
+    if (!parsed) { await tg.sendMessage(chatId, "❌ Send a valid <code>custom_emoji_id</code>, <code>t.me/addemoji/...</code> pack link, custom emoji, normal emoji, or https:// image URL (or /cancel)."); return new Response("OK"); }
+    if (parsed.kind === "emoji_pack") {
+      const st = await tg.getStickerSet(parsed.pack_name);
+      const list = (st?.ok ? (st.result?.stickers || []) : []).filter((s) => s?.custom_emoji_id).slice(0, 24);
+      if (!list.length) {
+        await tg.sendMessage(chatId, `❌ <code>${escapeHtml(parsed.pack_name)}</code> প্যাক থেকে কোনো Custom Emoji পাওয়া যায়নি। অন্য <code>t.me/addemoji/...</code> প্যাক লিংক দিন বা সরাসরি <code>custom_emoji_id</code> পাঠান।`);
+        return new Response("OK");
+      }
+      const items = list.map((s) => ({ eid: String(s.custom_emoji_id), fb: s.emoji || "🌐" }));
+      u.pick_eid_ctx = { svc, items };
+      u.pending_action = null;
+      await db.saveUser(uid, u);
+      const rows = [];
+      for (let i = 0; i < items.length; i += 4) {
+        rows.push(items.slice(i, i + 4).map((it, j) => btn(`${it.fb}`, { callback_data: `adm_pe|${i + j}`, icon_custom_emoji_id: it.eid, style: "primary" })));
+      }
+      rows.push([btn("✏️ Enter ID Manually", { callback_data: `adm_plat_icon|${svc}`, style: "success" }), btn("🔙 Back", { callback_data: "adm_platforms_menu" })]);
+      await tg.sendMessage(chatId, `🎨 <b>Select Emoji from Pack: ${escapeHtml(st.result?.title || parsed.pack_name)}</b>\n\n<b>${escapeHtml(svc)}</b>-এর জন্য নিচের যেকোনো আইকনে ট্যাপ করুন:`, { reply_markup: ikb(rows) });
+      return new Response("OK");
+    }
     delete platforms[svc].icon_cleared;
     if (parsed.kind === "emoji_id") {
       platforms[svc].emoji_id = parsed.emoji_id;
-      if (parsed.icon) platforms[svc].icon = parsed.icon;
+      if (parsed.icon && !platforms[svc].icon) platforms[svc].icon = parsed.icon;
       delete platforms[svc].icon_url;
     } else if (parsed.kind === "icon_url") {
       platforms[svc].icon_url = parsed.icon_url;
     } else {
       platforms[svc].emoji_id = "";
       platforms[svc].icon = parsed.icon;
+      platforms[svc].icon_cleared = true;
       delete platforms[svc].icon_url;
     }
     await db.savePlatforms(platforms);
     globalThis._trafficApiCache = null;
     u.pending_action = null; await db.saveUser(uid, u);
+    const noteUrl = parsed.kind === "icon_url"
+      ? `\n🖼️ <b>Mini App Image URL Saved:</b> <code>${escapeHtml(parsed.icon_url)}</code>\n\n⚠️ <i>নোট: টেলিগ্রাম বটের ইনলাইন বাটন ও মেসেজে সরাসরি PNG/Image লিংক দেখানো যায় না (টেলিগ্রামের নিয়ম অনুযায়ী শুধু Mini App-এ ছবি দেখাবে)। বটের বাটনে কাস্টম আইকন দেখাতে চাইলে <code>t.me/addemoji/...</code> প্যাক লিংক বা <code>custom_emoji_id</code> দিন।</i>`
+      : `${platforms[svc].emoji_id ? `\n🆔 <b>custom_emoji_id:</b> <code>${escapeHtml(platforms[svc].emoji_id)}</code>` : ""}`;
     await tg.sendMessage(
       chatId,
-      `✅ Updated icon for <b>${escapeHtml(svc)}</b>: ${getPlatformEmojiHtml(svc, platforms)}${platforms[svc].emoji_id ? `\n🆔 <b>custom_emoji_id:</b> <code>${escapeHtml(platforms[svc].emoji_id)}</code>` : ""}`,
-      { reply_markup: ikb([[btn("🎨 Custom Emoji Icons", { callback_data: "adm_plat_icons_quick", style: "primary" }), btn("📋 All Services", { callback_data: "adm_platforms_menu", style: "success" })]]) }
+      `✅ Updated icon for <b>${escapeHtml(svc)}</b>${parsed.kind === "icon_url" ? "" : `: ${getPlatformEmojiHtml(svc, platforms)}`}${noteUrl}`,
+      { reply_markup: ikb([[btn("😀 Set Normal Icon", { callback_data: `adm_plat_nicon|${svc}`, style: "primary" }), btn("📋 All Services", { callback_data: "adm_platforms_menu", style: "success" })]]) }
+    );
+  } else if (pa.action === "adm_set_normal_icon" && isAdminUser(uid, env, walletConfig)) {
+    const svc = pa.service;
+    if (!svc || !platforms[svc]) { u.pending_action = null; await db.saveUser(uid, u); await tg.sendMessage(chatId, "❌ Service not found."); return new Response("OK"); }
+    const raw = text.trim();
+    if (!raw) { await tg.sendMessage(chatId, "❌ Send a normal emoji like <code>🎮</code>, <code>💬</code>, <code>🔍</code> (or /cancel)."); return new Response("OK"); }
+    platforms[svc].icon = Array.from(raw).slice(0, 4).join("");
+    if (!platforms[svc].emoji_id) platforms[svc].icon_cleared = true;
+    await db.savePlatforms(platforms);
+    globalThis._trafficApiCache = null;
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(
+      chatId,
+      `✅ Normal icon for <b>${escapeHtml(svc)}</b> set to: <b>${escapeHtml(platforms[svc].icon)}</b>${platforms[svc].emoji_id ? `\n<i>(কাস্টম ইমোজি সক্রিয় থাকলে কাস্টম দেখাবে, নইলে অটোমেটিক ${escapeHtml(platforms[svc].icon)} দেখাবে)</i>` : ""}`,
+      { reply_markup: ikb([[btn("🌐 Manage Service", { callback_data: `adm_plat_manage|${svc}`, style: "primary" }), btn("📋 All Services", { callback_data: "adm_platforms_menu", style: "success" })]]) }
     );
   } else if (pa.action === "adm_add_provider" && isAdminUser(uid, env, walletConfig)) {
     const prov = text.trim();
@@ -5786,30 +6179,29 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Added Sub-Admin <code>${escapeHtml(sid)}</code>!`, { reply_markup: ikb([[btn("👑 Manage Admins", { callback_data: "adm_manage_admins_menu" })]]) });
   } else if (pa.action === "adm_announcement" && isAdminUser(uid, env, walletConfig)) {
+    const hasMedia = Boolean(msg.photo || msg.video || msg.document || msg.audio || msg.voice || msg.animation || msg.sticker || msg.forward_origin || msg.forward_from || msg.forward_from_chat);
     const rawText = String(text || "").trim();
-    if (!rawText) { await tg.sendMessage(chatId, "❌ Please send non-empty announcement text, or /cancel."); return new Response("OK"); }
-    u.draft_announcement = rawText;
+    if (!hasMedia && !rawText) { await tg.sendMessage(chatId, "❌ Please send text, photo, video, document, or a post to announce (or /cancel)."); return new Response("OK"); }
     u.pending_action = null;
-    await db.saveUser(uid, u);
     const totalU = await db.countUsers();
-    await tg.sendMessage(
-      chatId,
-      `📣 <b>Announcement Preview</b>\n\n<blockquote>📣 <b>ANNOUNCEMENT</b>\n\n${escapeHtml(rawText)}</blockquote>\n\n👥 <b>Recipients:</b> ${totalU} users\n\nসব ইউজারের ইনবক্সে পাঠাতে <b>Send to All Users</b> চাপুন:`,
-      {
-        reply_markup: ikb([
-          [btn("✅ Send to All Users", { callback_data: "adm_announce_send", style: "success" })],
-          [btn("✏️ Edit Text", { callback_data: "adm_announcement", style: "primary" }), btn("❌ Cancel", { callback_data: "adm_announce_cancel", style: "danger" })],
-        ]),
-      }
-    );
-  } else if (pa.action === "adm_broadcast" && isAdminUser(uid, env, walletConfig)) {
-    u.pending_action = null; await db.saveUser(uid, u);
-    if (ctx?.waitUntil) {
-      await tg.sendMessage(chatId, "📢 <b>Broadcast started...</b> পাঠিয়ে শেষ হলে রিপোর্ট দেওয়া হবে।");
-      ctx.waitUntil(deliverToAllUsers(db, tg, (id) => tg.copyMessage(id, chatId, msg.message_id), chatId, "📢 Broadcast"));
+    const previewKb = ikb([
+      [btn("✅ Send to All Users", { callback_data: "adm_announce_send", style: "success" })],
+      [btn("✏️ Edit / Change", { callback_data: "adm_announcement", style: "primary" }), btn("❌ Cancel", { callback_data: "adm_announce_cancel", style: "danger" })],
+    ]);
+    if (hasMedia) {
+      u.draft_announcement = { kind: "copy", from_chat_id: chatId, message_id: msg.message_id };
+      await db.saveUser(uid, u);
+      const annKb = ikb([[btn("📱 Get Number", { callback_data: "get_number", style: "success" }), btn("📊 Live Traffic", { callback_data: "refresh_traffic", style: "primary" })]]);
+      await tg.copyMessage(chatId, chatId, msg.message_id, { reply_markup: annKb });
+      await tg.sendMessage(chatId, `📣 <b>Media / Post Announcement Preview</b>\n\n👆 উপরের পোস্টটি হুবহু সবার ইনবক্সে যাবে।\n👥 <b>Recipients:</b> ${totalU} users\n\nপাঠাতে <b>Send to All Users</b> চাপুন:`, { reply_markup: previewKb });
     } else {
-      const r = await deliverToAllUsers(db, tg, (id) => tg.copyMessage(id, chatId, msg.message_id));
-      await tg.sendMessage(chatId, `📢 Broadcast sent to <b>${r.sent}/${r.total}</b> users.`);
+      u.draft_announcement = { kind: "text", text: rawText };
+      await db.saveUser(uid, u);
+      await tg.sendMessage(
+        chatId,
+        `📣 <b>Announcement Preview</b>\n\n<blockquote>📣 <b>ANNOUNCEMENT</b>\n\n${escapeHtml(rawText)}</blockquote>\n\n👥 <b>Recipients:</b> ${totalU} users\n\nসব ইউজারের ইনবক্সে পাঠাতে <b>Send to All Users</b> চাপুন:`,
+        { reply_markup: previewKb }
+      );
     }
   }
   return new Response("OK");
@@ -5907,10 +6299,8 @@ export default {
       const db = new BotDB(env.DB), tg = new TelegramAPI(env.BOT_TOKEN);
       await db.preloadCore();
       const [walletConfig, platforms] = await Promise.all([db.getWalletConfig(), db.getPlatforms()]);
-      const [polled, lbPaid] = await Promise.all([
-        pollOtpInboxApis(db, tg, walletConfig, platforms, false),
-        checkAndAutoPayoutLeaderboard(db, tg).catch(() => false),
-      ]);
+      const lbPaid = await checkAndAutoPayoutLeaderboard(db, tg).catch(() => false);
+      const polled = await pollOtpInboxApis(db, tg, walletConfig, platforms, false);
       const nowMs = Date.now();
       if (!globalThis._lastCronCleanupTs || (nowMs - globalThis._lastCronCleanupTs) >= 300000) {
         globalThis._lastCronCleanupTs = nowMs;
