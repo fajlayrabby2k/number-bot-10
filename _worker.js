@@ -301,7 +301,7 @@ const DEFAULT_WALLET_CONFIG = {
   oxapay: { api_key: "", currency: "POL", network: "POLYGON", callback_url: "" },
   manual_withdraw: { enabled: true, min_amount: 10.0, instructions: "Send Bkash number to receive manual payment." },
   auto_withdraw_limit_per_day: 3, withdraw_tutorial_url: "",
-  hidden_numbers: {}, stock_notify_enabled: true, use_custom_emojis: true, live_traffic_minutes: 60, live_traffic_window: 10, live_traffic_fast: 6, live_traffic_med: 3, live_traffic_mode: 1, live_traffic_show_time: true,
+  hidden_numbers: {}, stock_notify_enabled: true, use_custom_emojis: true, live_traffic_minutes: 60, live_traffic_window: 15, live_traffic_fast: 6, live_traffic_med: 3, live_traffic_mode: 1, live_traffic_show_time: true,
   external_traffic_api: { enabled: true, url: "", last_sync: 0, last_count: 0 },
   withdraw_methods: {
     Bkash: { min_withdraw: 10.0, emoji_id: "6237975191784266396" },
@@ -989,6 +989,7 @@ class BotDB {
     const cfg = await this.getKV("wallet_config", DEFAULT_WALLET_CONFIG);
     for (const [k, v] of Object.entries(DEFAULT_WALLET_CONFIG)) if (cfg[k] === undefined) cfg[k] = JSON.parse(JSON.stringify(v));
     if (!cfg.num_limit_explicit && Number(cfg.default_number_limit) === 3) cfg.default_number_limit = NUMBERS_PER_REQUEST;
+    if (!cfg.ts_window_explicit && Number(cfg.live_traffic_window) === 10) cfg.live_traffic_window = 15;
     if (Array.isArray(cfg.custom_countries)) {
       for (const c of cfg.custom_countries) if (c?.code && c?.name) COUNTRY_MAP[String(c.code)] = c.name;
     }
@@ -2495,7 +2496,7 @@ function trafficViewKb(appOrigin = "", plain = false, uid = "") {
 }
 
 function getTrafficSpeedConfig(walletConfig = {}) {
-  const windowMins = Math.max(1, Math.min(120, Math.round(Number(walletConfig?.live_traffic_window ?? 10))));
+  const windowMins = Math.max(1, Math.min(120, Math.round(Number(walletConfig?.live_traffic_window ?? 15))));
   const fastMin = Math.max(2, Math.round(Number(walletConfig?.live_traffic_fast ?? 6)));
   const medMin = Math.max(1, Math.min(fastMin - 1, Math.round(Number(walletConfig?.live_traffic_med ?? 3))));
   return { windowMins, fastMin, medMin };
@@ -2787,7 +2788,6 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     else if (pObj?.normal_icon) serviceIcons[sName] = pObj.normal_icon;
   }
 
-  const allPlats = [...new Set([...svcSet, ...pastSvcSet])];
   return {
     ok: true,
     now,
@@ -2799,7 +2799,7 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     past_countries: pastCountries,
     last_otp_time: latestPayload ? latestPayload.time : "—",
     latest_event: latestPayload,
-    platforms: allPlats,
+    platforms: [...svcSet],
     service_icons: serviceIcons,
     live_list: liveList,
     today_list: todayList,
@@ -4673,7 +4673,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data.startsWith("adm_ts_val|")) {
         const [, field, rawV] = data.split("|");
         const val = Math.max(1, Math.round(parseFloat(rawV) || 1));
-        if (field === "window") walletConfig.live_traffic_window = Math.min(120, val);
+        if (field === "window") { walletConfig.live_traffic_window = Math.min(120, val); walletConfig.ts_window_explicit = true; }
         else if (field === "fast") {
           walletConfig.live_traffic_fast = Math.max(2, val);
           if (Number(walletConfig.live_traffic_med ?? 3) >= walletConfig.live_traffic_fast) walletConfig.live_traffic_med = Math.max(1, walletConfig.live_traffic_fast - 1);
@@ -4692,12 +4692,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           ikb([[btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" }), btn("🔙 Traffic & Stats", { callback_data: "adm_menu_stats", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
         );
       } else if (data === "adm_ts_reset") {
-        walletConfig.live_traffic_window = 10;
+        walletConfig.live_traffic_window = 15;
+        walletConfig.ts_window_explicit = true;
         walletConfig.live_traffic_fast = 6;
         walletConfig.live_traffic_med = 3;
         await db.saveWalletConfig(walletConfig);
         globalThis._trafficApiCache = null;
-        await tg.safeEditMessage(chatId, msgId, `✅ Traffic speed settings reset to default:\n\n• ⏱️ Window: <b>10m</b> • 🟢 Fast: <b>6+</b> • 🔵 Medium: <b>3–5</b> • 🟡 Slow: <b>1–2</b>`, ikb([[btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" })]]));
+        await tg.safeEditMessage(chatId, msgId, `✅ Traffic speed settings reset to default:\n\n• ⏱️ Window: <b>15m</b> • 🟢 Fast: <b>6+</b> • 🔵 Medium: <b>3–5</b> • 🟡 Slow: <b>1–2</b>`, ikb([[btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" })]]));
       }
       else if (data === "adm_lb_settings_menu") {
         const pCtx = {};
@@ -6056,7 +6057,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.sendMessage(chatId, "❌ Invalid number. Enter a positive integer (e.g. <code>10</code> or <code>25</code>) or /cancel.");
       return new Response("OK");
     }
-    if (pa.field === "window") walletConfig.live_traffic_window = Math.min(120, val);
+    if (pa.field === "window") { walletConfig.live_traffic_window = Math.min(120, val); walletConfig.ts_window_explicit = true; }
     else if (pa.field === "fast") {
       walletConfig.live_traffic_fast = Math.max(2, val);
       if (Number(walletConfig.live_traffic_med ?? 3) >= walletConfig.live_traffic_fast) walletConfig.live_traffic_med = Math.max(1, walletConfig.live_traffic_fast - 1);
