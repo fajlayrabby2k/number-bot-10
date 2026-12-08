@@ -1389,7 +1389,7 @@ class BotDB {
 function mainMenuKb(isAdmin = false, showClaimBonus = true, appOrigin = "", uid = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}` : "";
+  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=2` : "?v=2";
   const row2 = [{ text: "💰 My Wallet", style: "success" }];
   if (showClaimBonus) row2.push({ text: "💎 Claim Bonus", style: "primary" });
   const rows = [
@@ -2106,7 +2106,7 @@ async function formatLeaderboardMessage(db, uid, tg = null) {
 function leaderboardViewKb(appOrigin = "", plain = false, uid = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}` : "";
+  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=2` : "?v=2";
   if (plain) {
     return ikb([
       [{ text: "🏆 Leaderboard", web_app: { url: `${origin}/leaderboard-app${uq}` } }],
@@ -2481,7 +2481,7 @@ function formatBdClock(ts) {
 function trafficViewKb(appOrigin = "", plain = false, uid = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}` : "";
+  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=2` : "?v=2";
   if (plain) {
     return ikb([
       [{ text: "📊 Live Traffic", web_app: { url: `${origin}/traffic-app${uq}` } }],
@@ -3232,7 +3232,7 @@ async function tryNow(btnEl, svc, country){
 }
 async function loadTraffic(manual){
   try{
-    const res = await fetch("/api/traffic", { cache: "no-store" });
+    const res = await fetch("/api/traffic?t=" + Date.now(), { cache: "no-store" });
     const data = await res.json();
     if (!data.ok) {
       if (!cachedData) document.getElementById("todayBox").innerHTML = '<div class="empty-box">' + esc(data.error || "Unable to load traffic. Tap 🔄 to retry.") + '</div>';
@@ -3258,9 +3258,9 @@ async function loadTraffic(manual){
     if (manual) showToast("Traffic refreshed");
   }catch(e){
     if (!cachedData) {
-      document.getElementById("todayBox").innerHTML = '<div class="empty-box">Unable to load traffic. Tap 🔄 to retry.</div>';
+      document.getElementById("todayBox").innerHTML = '<div class="empty-box">Error: ' + esc((e && e.message) ? e.message : "Unable to load traffic") + ' (Tap 🔄 to retry)</div>';
     } else if (manual) {
-      showToast("Network error, please retry");
+      showToast("Error: " + ((e && e.message) ? e.message : "Network error"));
     }
   }
 }
@@ -6350,7 +6350,7 @@ export default {
         const [walletConfig, platforms] = await Promise.all([db.getWalletConfig(), db.getPlatforms()]);
         const data = await getTrafficAppData(db, walletConfig, platforms);
         const json = JSON.stringify(data);
-        globalThis._trafficApiCache = { ts: nowMs, json };
+        if (data?.ok) globalThis._trafficApiCache = { ts: nowMs, json };
         return new Response(json, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
       } catch (e) {
         return new Response(JSON.stringify({ ok: false, error: e?.message || "Traffic load error" }), { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
