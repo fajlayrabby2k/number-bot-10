@@ -125,6 +125,14 @@ const COUNTRY_MAP = {
   "973": "🇧🇭 Bahrain", "974": "🇶🇦 Qatar", "975": "🇧🇹 Bhutan", "976": "🇲🇳 Mongolia", "977": "🇳🇵 Nepal",
   "992": "🇹🇯 Tajikistan", "993": "🇹🇲 Turkmenistan", "994": "🇦🇿 Azerbaijan", "995": "🇬🇪 Georgia",
   "996": "🇰🇬 Kyrgyzstan", "998": "🇺🇿 Uzbekistan",
+  "247": "🇦🇨 Ascension Island", "6723": "🇳🇫 Norfolk Island",
+  "1242": "🇧🇸 Bahamas", "1246": "🇧🇧 Barbados", "1264": "🇦🇮 Anguilla", "1268": "🇦🇬 Antigua & Barbuda",
+  "1284": "🇻🇬 British Virgin Islands", "1340": "🇻🇮 US Virgin Islands", "1345": "🇰🇾 Cayman Islands",
+  "1441": "🇧🇲 Bermuda", "1473": "🇬🇩 Grenada", "1649": "🇹🇨 Turks & Caicos", "1664": "🇲🇸 Montserrat",
+  "1670": "🇲🇵 Northern Mariana Islands", "1671": "🇬🇺 Guam", "1684": "🇦🇸 American Samoa",
+  "1721": "🇸🇽 Sint Maarten", "1758": "🇱🇨 Saint Lucia", "1767": "🇩🇲 Dominica",
+  "1784": "🇻🇨 Saint Vincent", "1787": "🇵🇷 Puerto Rico", "1809": "🇩🇴 Dominican Republic",
+  "1868": "🇹🇹 Trinidad & Tobago", "1869": "🇰🇳 Saint Kitts & Nevis", "1876": "🇯🇲 Jamaica",
 };
 
 const CUSTOM_EMOJIS = {
@@ -225,6 +233,11 @@ const DIAL_TO_ISO = {
   "886": "TW", "960": "MV", "961": "LB", "962": "JO", "963": "SY", "964": "IQ", "965": "KW", "966": "SA", "967": "YE", "968": "OM",
   "970": "PS", "971": "AE", "972": "IL", "973": "BH", "974": "QA", "975": "BT", "976": "MN", "977": "NP", "992": "TJ", "993": "TM",
   "994": "AZ", "995": "GE", "996": "KG", "998": "UZ",
+  "247": "AC", "6723": "NF",
+  "1242": "BS", "1246": "BB", "1264": "AI", "1268": "AG", "1284": "VG", "1340": "VI", "1345": "KY",
+  "1441": "BM", "1473": "GD", "1649": "TC", "1664": "MS", "1670": "MP", "1671": "GU", "1684": "AS",
+  "1721": "SX", "1758": "LC", "1767": "DM", "1784": "VC", "1787": "PR", "1809": "DO", "1868": "TT",
+  "1869": "KN", "1876": "JM",
 };
 
 const EMOJI_TO_CUSTOM_TAG = {
@@ -391,6 +404,51 @@ function getCountryFlagUnicode(key) {
 function getCountryButtonLabel(key) {
   return `${getCountryFlagUnicode(key)} ${getCountryDisplayName(key)}`;
 }
+function getAddCountryCandidates(walletConfig) {
+  const saved = walletConfig?.custom_countries || [];
+  const popular = ["880", "91", "92", "977", "1", "44", "62", "84", "7", "234", "254", "60", "63", "66", "90", "55", "33", "49", "39", "34", "86", "81", "82", "20", "27", "966", "971", "98", "380", "48"];
+  const merged = [];
+  const seen = new Set();
+  for (const c of saved) {
+    const code = String(c?.code || "");
+    if (!code || seen.has(code)) continue;
+    seen.add(code);
+    merged.push({ code, label: c.name && /[^\x00-\x7F]/.test(c.name) ? c.name : getCountryButtonLabel(code) });
+  }
+  for (const code of popular) {
+    if (!COUNTRY_MAP[code] || seen.has(code)) continue;
+    seen.add(code);
+    merged.push({ code, label: getCountryButtonLabel(code) });
+  }
+  const rest = Object.keys(COUNTRY_MAP)
+    .filter((code) => !seen.has(code))
+    .map((code) => ({ code, label: getCountryButtonLabel(code), sortKey: getCountryDisplayName(code).toLowerCase() }))
+    .sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+  for (const r of rest) merged.push({ code: r.code, label: r.label });
+  return merged;
+}
+function buildAddCountryKeyboard(svc, merged, page = 0) {
+  const perPage = 30;
+  const totalPages = Math.max(1, Math.ceil(merged.length / perPage));
+  const curPage = Math.max(0, Math.min(page, totalPages - 1));
+  const offset = curPage * perPage;
+  const slice = merged.slice(offset, offset + perPage);
+  const rows = [
+    [btn("🤖 Auto-Detect", { callback_data: "adm_add_c|AUTO", style: "primary" }), btn("✏️ Type Name / Code", { callback_data: "adm_add_c|TYPE", style: "success" })],
+  ];
+  for (let i = 0; i < slice.length; i += 2) {
+    rows.push(slice.slice(i, i + 2).map((c, j) => btn(`${c.label} (+${c.code})`, { callback_data: `adm_add_c|${offset + i + j}` })));
+  }
+  if (totalPages > 1) {
+    const nav = [];
+    if (curPage > 0) nav.push(btn("⬅️ Prev", { callback_data: `adm_add_p|${curPage - 1}`, style: "primary" }));
+    nav.push(btn(`📄 ${curPage + 1}/${totalPages} (${merged.length})`, { callback_data: "noop" }));
+    if (curPage < totalPages - 1) nav.push(btn("Next ➡️", { callback_data: `adm_add_p|${curPage + 1}`, style: "primary" }));
+    rows.push(nav);
+  }
+  rows.push([btn("🔙 Back", { callback_data: `adm_add_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  return { kb: ikb(rows), curPage, totalPages };
+}
 function resolveCountryFlagEid(countryCode, walletConfig = null) {
   const [dialCode] = splitCountryProvider(countryCode);
   const custom = (walletConfig?.custom_countries || []).find((c) => String(c.code) === String(countryCode) || String(c.code) === String(dialCode));
@@ -483,7 +541,7 @@ function parseServiceIconInput(rawInput, entities = []) {
 }
 function extractCountryCode(number) {
   const num = String(number || "").replace(/^\+/, "");
-  for (const len of [3, 2, 1]) {
+  for (const len of [4, 3, 2, 1]) {
     if (num.length >= len && COUNTRY_MAP[num.slice(0, len)]) return [num.slice(0, len), num.slice(len)];
   }
   return ["unknown", num];
@@ -1420,7 +1478,7 @@ class BotDB {
 function mainMenuKb(isAdmin = false, showClaimBonus = true, appOrigin = "", uid = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=3` : "?v=3";
+  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=4` : "?v=4";
   const row2 = [{ text: "💰 My Wallet", style: "success" }];
   if (showClaimBonus) row2.push({ text: "💎 Claim Bonus", style: "primary" });
   const rows = [
@@ -2537,7 +2595,7 @@ function formatBdClock(ts) {
 function trafficViewKb(appOrigin = "", plain = false, uid = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=3` : "?v=3";
+  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=4` : "?v=4";
   if (plain) {
     return ikb([
       [{ text: "📊 Live Traffic", web_app: { url: `${origin}/traffic-app${uq}` } }],
@@ -3276,19 +3334,17 @@ function renderView(data){
 }
 async function tryNow(btnEl, svc, country){
   const origHtml = btnEl.innerHTML;
-  const isGetNum = btnEl.classList.contains("get-num-btn");
-  const reqMode = isGetNum ? "select_service" : "direct";
-  btnEl.disabled = true; btnEl.textContent = isGetNum ? "Opening..." : "Sending...";
+  btnEl.disabled = true; btnEl.textContent = "Opening...";
   try{
     if (!uid) {
-      showToast(isGetNum ? "Open inside Telegram bot to select a service" : "Open inside Telegram bot to get numbers");
+      showToast("Open inside Telegram bot to select a service");
       btnEl.disabled = false; btnEl.innerHTML = origHtml;
       return;
     }
     const res = await fetch("/api/traffic-try", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ uid, service: svc, country, mode: reqMode })
+      body: JSON.stringify({ uid, service: svc, country, mode: "select_service" })
     });
     const out = await res.json().catch(() => ({ ok: false }));
     if (out.ok) {
@@ -3296,7 +3352,7 @@ async function tryNow(btnEl, svc, country){
         showToast("Join required channels in bot chat first!");
         btnEl.disabled = false; btnEl.innerHTML = origHtml;
       } else {
-        showToast(out.mode === "select_service" ? "Select a Service opened in chat!" : ("Sent " + svc + " to your chat!"));
+        showToast("Select a Service opened in chat!");
         btnEl.disabled = false; btnEl.innerHTML = origHtml;
         if (tg) setTimeout(() => { try { tg.close(); } catch(e){} }, 350);
       }
@@ -5403,31 +5459,21 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, `📦 <b>Select Provider for ${escapeHtml(svc)}:</b>`, ikb(rows));
       } else if (data.startsWith("adm_add_prov|")) {
         const [, svc, prov] = data.split("|");
-        const saved = walletConfig.custom_countries || [];
-        const popular = ["880", "91", "92", "977", "1", "44", "62", "84", "7", "234", "254", "60", "63", "66", "90", "55"];
-        const merged = [];
-        const seen = new Set();
-        for (const c of saved) { if (!seen.has(String(c.code))) { seen.add(String(c.code)); merged.push({ code: String(c.code), label: c.name && /[^\x00-\x7F]/.test(c.name) ? c.name : getCountryButtonLabel(c.code) }); } }
-        for (const code of popular) { if (!seen.has(code)) { seen.add(code); merged.push({ code, label: getCountryButtonLabel(code) }); } }
-        const enc = new TextEncoder();
-        const mkCtyCb = (idx, cCode) => {
-          const rawCb = `adm_add_cty|${svc}|${prov || ""}|${cCode}`;
-          return enc.encode(rawCb).length <= 64 ? rawCb : `adm_add_c|${idx}`;
-        };
-        const autoCb = mkCtyCb("AUTO", "AUTO");
-        const typeCb = enc.encode(`adm_add_cty_type|${svc}|${prov || ""}`).length <= 64 ? `adm_add_cty_type|${svc}|${prov || ""}` : "adm_add_c|TYPE";
-        if (merged.some((c, idx) => mkCtyCb(idx, c.code).startsWith("adm_add_c|")) || autoCb.startsWith("adm_add_c|") || typeCb.startsWith("adm_add_c|")) {
-          const u = await ensureAdminUserRecord(db, uid, call.from);
-          u.add_num_ctx = { svc, prov: prov || "", codes: merged.map((c) => c.code) };
-          await db.saveUser(uid, u);
-        }
-        const rows = [[btn("🤖 Auto-Detect from Numbers", { callback_data: autoCb, style: "primary" })]];
-        for (let i = 0; i < merged.length; i += 2) {
-          rows.push(merged.slice(i, i + 2).map((c, j) => btn(`${c.label} (+${c.code})`, { callback_data: mkCtyCb(i + j, c.code) })));
-        }
-        rows.push([btn("✏️ Type Country Name / Code", { callback_data: typeCb, style: "success" })]);
-        rows.push([btn("🔙 Back", { callback_data: `adm_add_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-        await tg.safeEditMessage(chatId, msgId, `🌍 <b>Select Country for ${escapeHtml(svc)}</b>${prov ? ` (${escapeHtml(prov)})` : ""}:`, ikb(rows));
+        const merged = getAddCountryCandidates(walletConfig);
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        u.add_num_ctx = { svc, prov: prov || "", codes: merged.map((c) => c.code) };
+        await db.saveUser(uid, u);
+        const { kb, curPage, totalPages } = buildAddCountryKeyboard(svc, merged, 0);
+        await tg.safeEditMessage(chatId, msgId, `🌍 <b>Select Country for ${escapeHtml(svc)}</b>${prov ? ` (${escapeHtml(prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries Available</i>`, kb);
+      } else if (data.startsWith("adm_add_p|")) {
+        const reqPage = parseInt(data.split("|")[1], 10) || 0;
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        if (!ac.svc) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+        const merged = getAddCountryCandidates(walletConfig);
+        u.add_num_ctx = { svc: ac.svc, prov: ac.prov || "", codes: merged.map((c) => c.code) };
+        const { kb, curPage, totalPages } = buildAddCountryKeyboard(ac.svc, merged, reqPage);
+        await tg.safeEditMessage(chatId, msgId, `🌍 <b>Select Country for ${escapeHtml(ac.svc)}</b>${ac.prov ? ` (${escapeHtml(ac.prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries Available</i>`, kb);
       } else if (data.startsWith("adm_add_c|")) {
         const key = data.split("|")[1];
         const u = await ensureAdminUserRecord(db, uid, call.from);
@@ -6512,9 +6558,6 @@ export default {
       try {
         const body = await request.json().catch(() => ({}));
         const sUid = String(body.uid || "").trim();
-        const svc = normalizeServiceName(body.service || "Facebook");
-        const ccode = String(body.country || "").trim();
-        const reqMode = String(body.mode || "direct").trim();
         if (!sUid) return new Response(JSON.stringify({ ok: false, error: "Missing user ID" }), { status: 400, headers: { "Content-Type": "application/json" } });
         const db = new BotDB(env.DB), tg = new TelegramAPI(env.BOT_TOKEN);
         await db.preloadCore(sUid);
@@ -6523,25 +6566,8 @@ export default {
           return new Response(JSON.stringify({ ok: true, joined_required: true }), { headers: { "Content-Type": "application/json" } });
         }
         const summary = await db.getAllNumbersSummary();
-        if (reqMode === "select_service") {
-          await tg.sendMessage(sUid, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, { reply_markup: servicesKbAvailable(summary, walletConfig, platforms) });
-          return new Response(JSON.stringify({ ok: true, mode: "select_service" }), { headers: { "Content-Type": "application/json" } });
-        }
-        const svcMap = summary?.[svc] || {};
-        const [dial] = splitCountryProvider(ccode);
-        let targetCountry = Number(svcMap[ccode] || 0) > 0 ? ccode : "";
-        if (!targetCountry && dial) {
-          const match = Object.entries(svcMap).find(([k, cnt]) => cnt > 0 && splitCountryProvider(k)[0] === dial);
-          if (match) targetCountry = match[0];
-        }
-        if (targetCountry) {
-          await deliverNumbersToUser(db, tg, sUid, null, sUid, svc, targetCountry, walletConfig, platforms, ctx);
-        } else if (Object.keys(svcMap).some((k) => svcMap[k] > 0 && !isServiceCountryHidden(walletConfig, svc, k))) {
-          await tg.sendMessage(sUid, `⚠️ <b>${escapeHtml(svc)}</b> numbers for <b>${escapeHtml(getCountryDisplayName(ccode))}</b> are out of stock right now.\n\nSelect another available country:`, { reply_markup: countriesKb(svc, svcMap, walletConfig) });
-        } else {
-          await tg.sendMessage(sUid, `⚠️ <b>${escapeHtml(svc)}</b> is currently out of stock. Select an available service:`, { reply_markup: servicesKbAvailable(summary, walletConfig, platforms) });
-        }
-        return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+        await tg.sendMessage(sUid, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, { reply_markup: servicesKbAvailable(summary, walletConfig, platforms) });
+        return new Response(JSON.stringify({ ok: true, mode: "select_service" }), { headers: { "Content-Type": "application/json" } });
       } catch (e) {
         return new Response(JSON.stringify({ ok: false, error: e?.message || "Failed" }), { status: 500, headers: { "Content-Type": "application/json" } });
       }
