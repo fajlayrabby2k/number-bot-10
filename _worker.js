@@ -323,7 +323,7 @@ const DEFAULT_WALLET_CONFIG = {
   },
   channel_logs: {
     withdraw: { enabled: false, chat_id: "", bot_token: "" },
-    otp_group: { enabled: false, chat_id: "", bot_token: "", channel_url: "" },
+    otp_group: { enabled: true, chat_id: "", bot_token: "", channel_url: "" },
     otp_logs: { enabled: false, chat_id: "", bot_token: "" },
     otp: { enabled: false, chat_id: "", bot_token: "", channel_url: "" },
   },
@@ -405,39 +405,93 @@ function getCountryButtonLabel(key) {
   return `${getCountryFlagUnicode(key)} ${getCountryDisplayName(key)}`;
 }
 function getAddCountryCandidates(walletConfig) {
+  const favList = Array.isArray(walletConfig?.favorite_countries) ? walletConfig.favorite_countries.map((c) => String(c || "").trim()).filter(Boolean) : [];
   const saved = walletConfig?.custom_countries || [];
+  const customMap = new Map();
+  for (const c of saved) {
+    const code = String(c?.code || "").trim();
+    if (code) customMap.set(code, c);
+  }
+  const labelFor = (code) => {
+    const c = customMap.get(code);
+    return (c?.name && /[^\x00-\x7F]/.test(c.name)) ? c.name : getCountryButtonLabel(code);
+  };
   const popular = ["880", "91", "92", "977", "1", "44", "62", "84", "7", "234", "254", "60", "63", "66", "90", "55", "33", "49", "39", "34", "86", "81", "82", "20", "27", "966", "971", "98", "380", "48"];
   const merged = [];
   const seen = new Set();
+  for (const code of favList) {
+    if ((!COUNTRY_MAP[code] && !customMap.has(code)) || seen.has(code)) continue;
+    seen.add(code);
+    merged.push({ code, label: labelFor(code), fav: true });
+  }
   for (const c of saved) {
-    const code = String(c?.code || "");
+    const code = String(c?.code || "").trim();
     if (!code || seen.has(code)) continue;
     seen.add(code);
-    merged.push({ code, label: c.name && /[^\x00-\x7F]/.test(c.name) ? c.name : getCountryButtonLabel(code) });
+    merged.push({ code, label: labelFor(code), fav: false });
   }
   for (const code of popular) {
     if (!COUNTRY_MAP[code] || seen.has(code)) continue;
     seen.add(code);
-    merged.push({ code, label: getCountryButtonLabel(code) });
+    merged.push({ code, label: getCountryButtonLabel(code), fav: false });
   }
   const rest = Object.keys(COUNTRY_MAP)
     .filter((code) => !seen.has(code))
-    .map((code) => ({ code, label: getCountryButtonLabel(code), sortKey: getCountryDisplayName(code).toLowerCase() }))
+    .map((code) => ({ code, label: getCountryButtonLabel(code), sortKey: getCountryDisplayName(code).toLowerCase(), fav: false }))
     .sort((a, b) => a.sortKey.localeCompare(b.sortKey));
-  for (const r of rest) merged.push({ code: r.code, label: r.label });
+  for (const r of rest) merged.push({ code: r.code, label: r.label, fav: false });
   return merged;
 }
-function buildAddCountryKeyboard(svc, merged, page = 0) {
-  const perPage = 30;
+function searchAddCountries(allCountries, rawQuery) {
+  const qRaw = String(rawQuery || "").trim();
+  const qDigits = qRaw.replace(/[^\d]/g, "");
+  const qLower = qRaw.toLowerCase();
+  const scored = [];
+  for (const c of allCountries) {
+    const code = String(c.code || "");
+    const lowLabel = String(c.label || "").toLowerCase();
+    const lowRaw = String(COUNTRY_MAP[code] || "").toLowerCase();
+    let score = 99;
+    if (qDigits && /^\+?\d+$/.test(qRaw)) {
+      if (code === qDigits) score = 0;
+      else if (code.startsWith(qDigits)) score = 1;
+      else if (code.includes(qDigits)) score = 3;
+    } else {
+      if (qDigits && code === qDigits) score = 0;
+      else if (qDigits && code.startsWith(qDigits)) score = 1;
+      else if (qLower && (lowLabel.includes(qLower) || lowRaw.includes(qLower))) score = 2;
+      else if (qDigits && code.includes(qDigits)) score = 3;
+    }
+    if (score < 99) scored.push({ ...c, score });
+  }
+  scored.sort((a, b) => (a.score - b.score) || ((b.fav ? 1 : 0) - (a.fav ? 1 : 0)) || (a.code.length - b.code.length) || a.label.localeCompare(b.label));
+  return scored.slice(0, 20);
+}
+function buildAddCountryKeyboard(svc, merged, page = 0, favMode = false, favCount = 0) {
+  const perPage = 28;
   const totalPages = Math.max(1, Math.ceil(merged.length / perPage));
   const curPage = Math.max(0, Math.min(page, totalPages - 1));
   const offset = curPage * perPage;
   const slice = merged.slice(offset, offset + perPage);
   const rows = [
-    [btn("🤖 Auto-Detect", { callback_data: "adm_add_c|AUTO", style: "primary" }), btn("✏️ Type Name / Code", { callback_data: "adm_add_c|TYPE", style: "success" })],
+    [
+      btn("🔍 Search (Code / Name)", { callback_data: "adm_add_search", style: "success" }),
+      btn(favMode ? "✅ Done Pinning" : `⭐ Favorites (${favCount})`, { callback_data: "adm_add_fav_mode", style: favMode ? "success" : "primary" }),
+    ],
+    [
+      btn("🤖 Auto-Detect", { callback_data: "adm_add_c|AUTO", style: "primary" }),
+      btn("✏️ Type Name / Code", { callback_data: "adm_add_c|TYPE" }),
+    ],
   ];
   for (let i = 0; i < slice.length; i += 2) {
-    rows.push(slice.slice(i, i + 2).map((c, j) => btn(`${c.label} (+${c.code})`, { callback_data: `adm_add_c|${offset + i + j}` })));
+    rows.push(slice.slice(i, i + 2).map((c, j) => {
+      const idx = offset + i + j;
+      const prefix = c.fav ? "⭐ " : (favMode ? "☆ " : "");
+      return btn(`${prefix}${c.label} (+${c.code})`, {
+        callback_data: favMode ? `adm_add_fav|${idx}` : `adm_add_c|${idx}`,
+        ...(c.fav ? { style: "success" } : {}),
+      });
+    }));
   }
   if (totalPages > 1) {
     const nav = [];
@@ -448,6 +502,18 @@ function buildAddCountryKeyboard(svc, merged, page = 0) {
   }
   rows.push([btn("🔙 Back", { callback_data: `adm_add_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
   return { kb: ikb(rows), curPage, totalPages };
+}
+function buildAddSearchResultKeyboard(svc, matches) {
+  const rows = matches.map((m, idx) => [
+    btn(`${m.fav ? "⭐ " : ""}${m.label} (+${m.code})`, { callback_data: `adm_add_c|${idx}`, ...(m.fav ? { style: "success" } : { style: "primary" }) }),
+    btn(m.fav ? "🌟 Unpin Fav" : "⭐ Favorite", { callback_data: `adm_add_fav|${idx}` }),
+  ]);
+  rows.push([
+    btn("🔍 Search Again", { callback_data: "adm_add_search", style: "primary" }),
+    btn("📋 All Countries", { callback_data: "adm_add_clear_search" }),
+  ]);
+  rows.push([btn("🔙 Back", { callback_data: `adm_add_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  return ikb(rows);
 }
 function resolveCountryFlagEid(countryCode, walletConfig = null) {
   const [dialCode] = splitCountryProvider(countryCode);
@@ -1562,8 +1628,8 @@ function numbersMenuKb(walletConfig = {}) {
     [btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" }), btn("➖ Remove Numbers", { callback_data: "adm_remove", style: "danger" })],
     [btn("🌐 Services (Add/Remove)", { callback_data: "adm_platforms_menu", style: "primary" }), btn("🌍 Manage Countries", { callback_data: "adm_countries_menu" })],
     [btn(`🔢 Numbers / Click: ${numLimit}`, { callback_data: "adm_num_limit_menu", style: "success" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })],
-    [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })],
-    [btn("🧹 Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })],
+    [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn("👥 OTP Group Link", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group, style: "primary" })],
+    [btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" }), btn("🧹 Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })],
     [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
   ]);
 }
@@ -1738,8 +1804,9 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
     const saveP = db.saveUser(uid, user);
     if (ctx?.waitUntil) ctx.waitUntil(saveP); else bgSaveOps.push(saveP);
   }
-  const [dial] = splitCountryProvider(ccode);
-  const msgHtml = `<blockquote><b>╭──────── ⋆⋅☆⋅⋆ ────────╮</b>\n<b>  ${getCountryFlagEmoji(dial)} ${getCountryDisplayName(ccode)} Fresh Number</b>\n<b>   ${getPlatformEmojiHtml(svc, platforms)} ${svc} • <tg-emoji emoji-id="5978841844673416652">⏳</tg-emoji> ${Math.round(holdSec / 60)}M</b>\n<b>   <tg-emoji emoji-id="6282702779341346176">🔄</tg-emoji> Refreshed: ${formatBdClock(now)}</b>\n<b>╰──────── ⋆⋅☆⋅⋆ ────────╯</b></blockquote>`;
+  const [rawDial] = splitCountryProvider(ccode);
+  const dial = /^\d+$/.test(rawDial) ? rawDial : (() => { const [d] = extractCountryCode(fullNums[0] || ""); return d !== "unknown" ? d : ""; })();
+  const msgHtml = `<blockquote><b>╭──────── ⋆⋅☆⋅⋆ ────────╮</b>\n<b>  ${getCountryFlagEmoji(dial || rawDial)} ${getCountryDisplayName(ccode)} Fresh Number</b>\n<b>   ${getPlatformEmojiHtml(svc, platforms)} ${svc} • <tg-emoji emoji-id="5978841844673416652">⏳</tg-emoji> ${Math.round(holdSec / 60)}M</b>\n<b>   <tg-emoji emoji-id="6282702779341346176">🔄</tg-emoji> Refreshed: ${formatBdClock(now)}</b>\n<b>╰──────── ⋆⋅☆⋅⋆ ────────╯</b></blockquote>`;
   const rows = fullNums.map((n) => [btn(n, { copy_text: n, icon_custom_emoji_id: CUSTOM_EMOJIS.number_copy, style: "success" })]);
   const methodVideoUrl = getMethodVideoUrl(walletConfig, svc);
   if (methodVideoUrl) rows.push([btn(`📹 ${svc} Method video`, { url: methodVideoUrl, style: "primary" })]);
@@ -1751,11 +1818,19 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
   if (hasMore) rowB.push(btn("🔄 Change", { callback_data: `refresh|${svc}|${ccode}`, icon_custom_emoji_id: "6282702779341346176" }));
   rowB.push(btn("🌍 Country", { callback_data: `country_list|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.globe }));
   rows.push(rowB);
+  const otpGroupUrl = String(walletConfig?.channel_logs?.otp_group?.channel_url || "").trim();
+  const showOtpGroup = /^https?:\/\//i.test(otpGroupUrl) && walletConfig?.show_otp_group_btn !== false;
+  const rowMid = [];
+  if (showOtpGroup) {
+    rowMid.push(btn("📩 OTP Group", { url: otpGroupUrl, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group, style: "primary" }));
+  }
+  if (dial) {
+    rowMid.push(btn("❌ Remove Code", { callback_data: `cc_tog|off|${dial}`, icon_custom_emoji_id: CUSTOM_EMOJIS.cross, style: "danger" }));
+  }
+  if (rowMid.length) rows.push(rowMid);
   if (walletConfig?.show_check_otp_btn !== false && walletConfig?.otp_inbox_api?.enabled && (walletConfig.otp_inbox_api.apis || []).some((a) => a.enabled)) {
     rows.push([btn("📩 Check OTP", { callback_data: "user_check_otp", style: "primary" })]);
   }
-  const otpGroupUrl = walletConfig?.channel_logs?.otp_group?.channel_url || "";
-  if (walletConfig?.show_otp_group_btn === true && otpGroupUrl) rows.push([btn("👥 OTP Group", { url: otpGroupUrl, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group })]);
   const sendP = msgId ? tg.safeEditMessage(chatId, msgId, msgHtml, ikb(rows)) : tg.sendMessage(chatId, msgHtml, { reply_markup: ikb(rows) });
   await Promise.all([...bgSaveOps, sendP]);
 }
@@ -3550,6 +3625,99 @@ function fnvHash(str) {
   return (h >>> 0).toString(36);
 }
 
+function maskPhoneForGroup(numStr) {
+  const d = String(numStr || "").replace(/[^\d]/g, "");
+  if (!d) return "***";
+  if (d.length <= 5) return `+${d.slice(0, 2)}${"*".repeat(Math.max(2, d.length - 2))}`;
+  const head = d.slice(0, Math.min(5, Math.floor(d.length / 2)));
+  const tail = d.slice(-2);
+  return `+${head}${"*".repeat(Math.max(3, d.length - head.length - tail.length))}${tail}`;
+}
+function maskOtpForGroup(codeStr) {
+  const raw = String(codeStr || "").trim();
+  if (!raw || raw === "N/A") return "***";
+  const clean = raw.replace(/[\s-]+/g, "");
+  if (clean.length <= 3) return "*".repeat(clean.length || 3);
+  if (clean.length === 4) return `${clean[0]}***`;
+  return `${clean.slice(0, 2)}${"*".repeat(clean.length - 3)}${clean.slice(-1)}`;
+}
+function maskSmsForGroup(smsBody, codeStr, displayNum) {
+  let s = String(smsBody || "").trim();
+  if (!s) return "";
+  const maskedOtp = maskOtpForGroup(codeStr);
+  if (codeStr && codeStr !== "N/A") {
+    const cleanCode = String(codeStr).replace(/[^\da-zA-Z]/g, "");
+    const rawEsc = String(codeStr).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    s = s.replace(new RegExp(rawEsc, "gi"), maskedOtp);
+    if (cleanCode.length >= 4) {
+      const flexPat = cleanCode.split("").map((ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\s-]?");
+      s = s.replace(new RegExp(flexPat, "gi"), maskedOtp);
+    }
+  }
+  const numDigits = String(displayNum || "").replace(/[^\d]/g, "");
+  if (numDigits.length >= 6) {
+    s = s.replace(new RegExp(`\\+?${numDigits}`, "g"), maskPhoneForGroup(numDigits));
+    if (numDigits.length >= 9) {
+      s = s.replace(new RegExp(`0?${numDigits.slice(-8)}`, "g"), maskPhoneForGroup(numDigits));
+    }
+  }
+  s = s.replace(/https?:\/\/\S+/gi, "[hidden-link]");
+  s = s.replace(/\b\d{3}[-\s]\d{3,4}\b/g, (m) => maskOtpForGroup(m));
+  s = s.replace(/\b\d{4,8}\b/g, (m) => maskOtpForGroup(m));
+  return s.slice(0, 220);
+}
+function resolveOtpGroupPostChatId(walletConfig) {
+  const grp = walletConfig?.channel_logs?.otp_group || {};
+  const explicit = String(grp.chat_id || "").trim();
+  if (explicit) return explicit;
+  const u = String(grp.channel_url || "").trim();
+  if (!u) return "";
+  if (u.startsWith("@") && /^@[A-Za-z0-9_]{3,32}$/.test(u)) return u;
+  const m = /^https?:\/\/(?:t\.me|telegram\.me)\/([A-Za-z0-9_]{3,32})(?:[/?#].*)?$/i.exec(u);
+  if (m && !/^(joinchat|addlist|s)$/i.test(m[1])) return `@${m[1]}`;
+  const m2 = /^https?:\/\/(?:t\.me|telegram\.me)\/s\/([A-Za-z0-9_]{3,32})(?:[/?#].*)?$/i.exec(u);
+  if (m2) return `@${m2[1]}`;
+  return "";
+}
+function isOtpGroupFeedEnabled(walletConfig) {
+  const grp = walletConfig?.channel_logs?.otp_group;
+  if (!grp) return false;
+  if (grp.manually_disabled === true) return false;
+  return Boolean(resolveOtpGroupPostChatId(walletConfig));
+}
+function formatOtpGroupFeedMessage(platforms, countryCode, svcName, displayNum, codeStr, smsBody, ts) {
+  const [dial] = splitCountryProvider(countryCode);
+  const maskedNum = maskPhoneForGroup(displayNum);
+  const maskedCode = maskOtpForGroup(codeStr);
+  const maskedSms = maskSmsForGroup(smsBody, codeStr, displayNum);
+  const smsLine = maskedSms ? `\n💬 <b>SMS:</b> <i>${escapeHtml(maskedSms)}</i>` : "";
+  return (
+    `<blockquote>⚡ <b>NEW OTP RECEIVED</b></blockquote>\n\n` +
+    `🌍 <b>Country:</b> ${getCountryFlagEmoji(dial)} ${escapeHtml(getCountryDisplayName(countryCode))}\n` +
+    `${getPlatformEmojiHtml(svcName, platforms)} <b>Service:</b> ${escapeHtml(svcName)}\n` +
+    `📞 <b>Number:</b> <code>${escapeHtml(maskedNum)}</code>\n` +
+    `🔑 <b>OTP Code:</b> <code>${escapeHtml(maskedCode)}</code>` +
+    `${smsLine}\n` +
+    `🕒 <b>Time:</b> <code>${formatBdClock(ts || nowTs())}</code>`
+  );
+}
+async function sendOtpGroupFeed(tg, walletConfig, platforms, countryCode, svcName, displayNum, codeStr, smsBody, ts) {
+  if (!isOtpGroupFeedEnabled(walletConfig)) return null;
+  const grp = walletConfig?.channel_logs?.otp_group || {};
+  const targetChatId = resolveOtpGroupPostChatId(walletConfig);
+  if (!targetChatId) return null;
+  const grpTg = grp.bot_token ? new TelegramAPI(grp.bot_token) : tg;
+  const msg = formatOtpGroupFeedMessage(platforms, countryCode, svcName, displayNum, codeStr, smsBody, ts);
+  try {
+    const res = await grpTg.sendMessage(targetChatId, msg, { disable_web_page_preview: true });
+    globalThis._lastOtpGroupStatus = { ok: Boolean(res?.ok), target: targetChatId, err: res?.ok ? "" : String(res?.description || "Telegram rejected message"), ts: nowTs() };
+    return res;
+  } catch (e) {
+    globalThis._lastOtpGroupStatus = { ok: false, target: targetChatId, err: String(e?.message || e || "Send error"), ts: nowTs() };
+    return null;
+  }
+}
+
 async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, service, otpCode, smsBody = "", eventTag = "") {
   const rawInput = String(number || "").trim();
   const cleanNum = rawInput.replace(/[^\d]/g, "");
@@ -3590,7 +3758,7 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
     const ex = userData.otps[displayNum];
     const prevEvents = Array.isArray(ex?.events) ? [...ex.events] : [];
     if (prevEvents.includes(rowSig)) return false;
-    if (!cleanTag && ex && ex.code === codeStr && ex.sms === smsBody) return false;
+    if (ex && ex.code === codeStr && ex.sms === smsBody && (!cleanTag || (now - Number(ex.time || 0)) < 90)) return false;
 
     const ck = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
     const yKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
@@ -3660,6 +3828,7 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
   const postOps = [
     db.addOtpEvent({ ts: now, country: countryCode, service: svcName, user_id: buyerId, inbox: 1, number: displayNum, code: codeStr, sms: smsBody, duplicate: false }),
     tg.sendMessage(buyerId, otpMsg, { reply_markup: btns.length ? ikb([btns]) : null }).catch(() => {}),
+    sendOtpGroupFeed(tg, walletConfig, platforms, countryCode, svcName, displayNum, codeStr, smsBody, now),
   ];
   if (doFilter) {
     postOps.push(db.addFilteredNumber({ clean: cleanNum, number: cleanNum, ts: now, service, country: matched?.country || "", code: codeStr }));
@@ -3667,6 +3836,7 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
   }
   await Promise.all(postOps);
   globalThis._trafficApiCache = null;
+  globalThis._lbBoardCache = null;
   return true;
 }
 
@@ -3971,6 +4141,44 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     } else if (data.startsWith("cty|") || data.startsWith("refresh|")) {
       const [, svc, cc] = data.split("|");
       await deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, cc, walletConfig, platforms, ctx);
+    } else if (data.startsWith("cc_tog|")) {
+      const [, mode, dialRaw] = data.split("|");
+      const dial = String(dialRaw || "").replace(/[^\d]/g, "");
+      const origRows = call.message?.reply_markup?.inline_keyboard || [];
+      const newRows = origRows.map((row) => row.map((b) => {
+        if (b?.callback_data && b.callback_data.startsWith("cc_tog|")) {
+          return mode === "off"
+            ? btn("✅ Add Code", { callback_data: `cc_tog|on|${dial}`, icon_custom_emoji_id: CUSTOM_EMOJIS.check, style: "success" })
+            : btn("❌ Remove Code", { callback_data: `cc_tog|off|${dial}`, icon_custom_emoji_id: CUSTOM_EMOJIS.cross, style: "danger" });
+        }
+        const copyVal = String(b?.copy_text?.text || "").trim();
+        const isNumBtn = Boolean(copyVal) || (!b?.callback_data && !b?.url && !b?.web_app && /^\+?\d{6,}$/.test(String(b?.text || "").trim()));
+        if (isNumBtn) {
+          const curNum = copyVal || String(b?.text || "").trim();
+          let nextNum = curNum;
+          if (mode === "off") {
+            const s = curNum.replace(/^\+/, "");
+            if (dial && s.startsWith(dial) && s.length > dial.length + 3) {
+              nextNum = s.slice(dial.length);
+            } else {
+              const [d, rest] = extractCountryCode(s);
+              if (d !== "unknown" && rest.length >= 4) nextNum = rest;
+              else nextNum = s;
+            }
+          } else {
+            const s = curNum.replace(/^\+/, "");
+            if (curNum.startsWith("+")) nextNum = curNum;
+            else nextNum = dial ? `+${dial}${s}` : `+${s}`;
+          }
+          return btn(nextNum, { copy_text: nextNum, icon_custom_emoji_id: CUSTOM_EMOJIS.number_copy, style: "success" });
+        }
+        const cloned = { ...b };
+        if (cloned.callback_data === "user_check_otp" && !cloned.style) cloned.style = "primary";
+        if (cloned.url && String(cloned.text || "").includes("OTP Group") && !cloned.style) cloned.style = "primary";
+        if (cloned.url && String(cloned.text || "").includes("Method video") && !cloned.style) cloned.style = "primary";
+        return cloned;
+      }));
+      await tg.call("editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: ikb(newRows) });
     } else if (data === "bulk_menu") {
       if (walletConfig.bulk_system_enabled === false) {
         await tg.safeEditMessage(chatId, msgId, "🔴 <b>Bulk Number System</b> is currently disabled by Admin.", ikb([[btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
@@ -5409,30 +5617,62 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, "🗑️ API deleted.", ikb([[btn("📋 Back to APIs", { callback_data: "adm_otp_api_list" })]]));
       }
       else if (data === "adm_otp_group_menu") {
-        const curUrl = walletConfig?.channel_logs?.otp_group?.channel_url || "";
+        const grp = walletConfig?.channel_logs?.otp_group || {};
+        const curUrl = grp.channel_url || "";
+        const targetChat = resolveOtpGroupPostChatId(walletConfig);
         const curSrc = walletConfig.otp_source_chat_id || env.OTP_SOURCE_CHAT_ID || "";
-        const showGrpBtn = walletConfig.show_otp_group_btn === true;
+        const showGrpBtn = Boolean(curUrl) && walletConfig.show_otp_group_btn !== false;
+        const fwdOn = isOtpGroupFeedEnabled(walletConfig);
+        const lastSt = globalThis._lastOtpGroupStatus;
+        const stLine = lastSt ? `\n• <b>Last Group Post:</b> ${lastSt.ok ? `✅ OK (<code>${escapeHtml(lastSt.target)}</code>)` : `❌ Failed: <code>${escapeHtml(lastSt.err)}</code>`}` : "";
         const kb = ikb([
-          [btn(showGrpBtn ? "👥 OTP Group Btn: ON" : "👥 OTP Group Btn: OFF", { callback_data: "adm_toggle_otp_group_btn", style: showGrpBtn ? "success" : "danger" })],
-          [btn("🔗 Set OTP Group Link", { callback_data: "adm_set_otp_group_url", style: "success" })],
-          ...(curUrl ? [[btn("🗑️ Remove OTP Group Link", { callback_data: "adm_del_otp_group_url", style: "danger" })]] : []),
+          [btn(fwdOn ? "📨 Group OTP Feed: ON ✅" : "📨 Group OTP Feed: OFF ❌", { callback_data: "adm_toggle_otp_group_fwd", style: fwdOn ? "success" : "danger" }), btn(showGrpBtn ? "📩 User Btn: ON" : "📩 User Btn: OFF", { callback_data: "adm_toggle_otp_group_btn", style: showGrpBtn ? "success" : "primary" })],
+          [btn("🔗 Set Group Link (URL)", { callback_data: "adm_set_otp_group_url", style: "success" }), btn("💬 Set Group Chat ID", { callback_data: "adm_set_otp_group_chat_id", style: "primary" })],
+          ...(targetChat ? [[btn("🧪 Send Test Masked OTP", { callback_data: "adm_otp_group_test", style: "primary" })]] : []),
+          ...(curUrl ? [[btn("🗑️ Remove Group Link", { callback_data: "adm_del_otp_group_url", style: "danger" })]] : []),
           [btn("🆔 Set OTP Source Chat ID", { callback_data: "adm_set_otp_source_id" })],
           [btn("🔙 Back", { callback_data: "adm_menu_otp", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, `👥 <b>OTP Group Settings</b>\n\n• <b>Group Button Status:</b> ${showGrpBtn ? "🟢 ON (Visible)" : "🔴 OFF (Hidden)"}\n🔗 <b>OTP Group Link:</b> ${curUrl ? `<code>${escapeHtml(curUrl)}</code>` : "<i>Not Set</i>"}\n🆔 <b>OTP Source Chat ID:</b> ${curSrc ? `<code>${escapeHtml(curSrc)}</code>` : "<i>Not Set</i>"}`, kb);
+        await tg.safeEditMessage(chatId, msgId, `📩 <b>OTP Group Settings</b>\n\n• <b>Live Masked Feed to Group:</b> ${fwdOn ? "🟢 ON (All Users' OTPs forwarded)" : "🔴 OFF (Set Group ID or @link)"}\n• <b>Target Group Chat ID:</b> ${targetChat ? `<code>${escapeHtml(targetChat)}</code>` : "<i>Not Set</i>"}\n• <b>Group Join Link (Button):</b> ${curUrl ? `<code>${escapeHtml(curUrl)}</code>` : "<i>Not Set</i>"}\n• <b>User '📩 OTP Group' Button:</b> ${showGrpBtn ? "🟢 Visible" : "🔴 Hidden"}\n• <b>OTP Source Chat ID:</b> ${curSrc ? `<code>${escapeHtml(curSrc)}</code>` : "<i>Not Set</i>"}${stLine}\n\n💡 <i>টিপস: আপনার গ্রুপে বটকে Admin বানিয়ে গ্রুপে <code>/setotpgroup</code> লিখলেই অটো কানেক্ট হয়ে যাবে, অথবা নিচের <b>🧪 Send Test Masked OTP</b> চাপুন।</i>`, kb);
+      } else if (data === "adm_toggle_otp_group_fwd") {
+        if (!walletConfig.channel_logs) walletConfig.channel_logs = {};
+        if (!walletConfig.channel_logs.otp_group) walletConfig.channel_logs.otp_group = { enabled: true, chat_id: "", bot_token: "", channel_url: "" };
+        const turnOff = walletConfig.channel_logs.otp_group.manually_disabled !== true;
+        walletConfig.channel_logs.otp_group.manually_disabled = turnOff;
+        walletConfig.channel_logs.otp_group.enabled = !turnOff;
+        await db.saveWalletConfig(walletConfig);
+        const onNow = !turnOff;
+        await tg.safeEditMessage(chatId, msgId, `✅ Live Masked OTP forwarding to group is now <b>${onNow ? "🟢 ON" : "🔴 OFF"}</b>.`, ikb([[btn("🔙 Back to OTP Group Settings", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data === "adm_set_otp_group_chat_id") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_otp_group_chat_id" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, "💬 Send the <b>Target OTP Group Chat ID</b> or public <code>@GroupUsername</code> where all users' masked OTPs should be posted:\n\n• টিপস: আপনার গ্রুপে গিয়ে <code>/id</code> লিখলে Chat ID (যেমন <code>-1001234567890</code>) পাবেন\n• বটটিকে অবশ্যই ওই গ্রুপের <b>Admin</b> করতে হবে!\n\nSend /cancel to abort.");
+      } else if (data === "adm_otp_group_test") {
+        const targetChat = resolveOtpGroupPostChatId(walletConfig);
+        if (!targetChat) {
+          await tg.safeEditMessage(chatId, msgId, "⚠️ Group Chat ID or public @group link not set yet!", ikb([[btn("🔙 Back", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+          return new Response("OK");
+        }
+        const grp = walletConfig?.channel_logs?.otp_group || {};
+        const grpTg = grp.bot_token ? new TelegramAPI(grp.bot_token) : tg;
+        const sampleMsg = formatOtpGroupFeedMessage(platforms, "234", "Facebook", "2348012345678", "482915", "Your Facebook confirmation code is 482915", nowTs());
+        const res = await grpTg.sendMessage(targetChat, sampleMsg, { disable_web_page_preview: true });
+        const statusTxt = res?.ok
+          ? `✅ Test masked OTP sent successfully to <code>${escapeHtml(targetChat)}</code>!`
+          : `❌ Failed to send to <code>${escapeHtml(targetChat)}</code>: <code>${escapeHtml(res?.description || "Bot must be Admin in that group")}</code>`;
+        await tg.safeEditMessage(chatId, msgId, statusTxt, ikb([[btn("🔙 Back to OTP Group Settings", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_del_otp_group_url") {
         if (walletConfig?.channel_logs?.otp_group) walletConfig.channel_logs.otp_group.channel_url = "";
         walletConfig.show_otp_group_btn = false;
         await db.saveWalletConfig(walletConfig);
         await tg.safeEditMessage(chatId, msgId, "🗑️ OTP Group Link removed and button hidden.", ikb([[btn("🔙 Back to OTP Group Settings", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_toggle_otp_group_btn") {
-        walletConfig.show_otp_group_btn = walletConfig.show_otp_group_btn !== true;
+        walletConfig.show_otp_group_btn = walletConfig.show_otp_group_btn === false;
         await db.saveWalletConfig(walletConfig);
-        const onNow = walletConfig.show_otp_group_btn === true;
-        await tg.safeEditMessage(chatId, msgId, `✅ User <b>👥 OTP Group</b> button is now <b>${onNow ? "🟢 ON (Visible)" : "🔴 OFF (Hidden)"}</b>.`, ikb([[btn("🔙 Back to OTP Group Settings", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        const onNow = walletConfig.show_otp_group_btn !== false;
+        await tg.safeEditMessage(chatId, msgId, `✅ User <b>📩 OTP Group</b> button is now <b>${onNow ? "🟢 ON (Visible)" : "🔴 OFF (Hidden)"}</b>.`, ikb([[btn("🔙 Back to OTP Group Settings", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_set_otp_group_url") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_otp_group_url" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, "🔗 Send the new <b>OTP Group Invite Link</b> (e.g. <code>https://t.me/+...</code> or <code>https://t.me/groupname</code>):\nSend /cancel to abort.");
+        await tg.sendMessage(chatId, "🔗 Send your <b>OTP Group</b> username or invite link (e.g. <code>@YourOtpGroup</code> or <code>https://t.me/+...</code>):\nSend /cancel to abort.");
       } else if (data === "adm_set_otp_source_id") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_otp_source_id" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, "🆔 Send the <b>OTP Source Group/Channel Chat ID</b> (e.g. <code>-1003888145264</code>):\nSend /cancel to abort.");
@@ -5460,20 +5700,90 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data.startsWith("adm_add_prov|")) {
         const [, svc, prov] = data.split("|");
         const merged = getAddCountryCandidates(walletConfig);
+        const favCount = merged.filter((c) => c.fav).length;
         const u = await ensureAdminUserRecord(db, uid, call.from);
-        u.add_num_ctx = { svc, prov: prov || "", codes: merged.map((c) => c.code) };
+        u.add_num_ctx = { svc, prov: prov || "", codes: merged.map((c) => c.code), page: 0, favMode: false, searchQuery: "" };
         await db.saveUser(uid, u);
-        const { kb, curPage, totalPages } = buildAddCountryKeyboard(svc, merged, 0);
-        await tg.safeEditMessage(chatId, msgId, `🌍 <b>Select Country for ${escapeHtml(svc)}</b>${prov ? ` (${escapeHtml(prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries Available</i>`, kb);
+        const { kb, curPage, totalPages } = buildAddCountryKeyboard(svc, merged, 0, false, favCount);
+        await tg.safeEditMessage(chatId, msgId, `🌍 <b>Select Country for ${escapeHtml(svc)}</b>${prov ? ` (${escapeHtml(prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries • ⭐ ${favCount} Favorites</i>`, kb);
       } else if (data.startsWith("adm_add_p|")) {
         const reqPage = parseInt(data.split("|")[1], 10) || 0;
         const u = await ensureAdminUserRecord(db, uid, call.from);
         const ac = u.add_num_ctx || {};
         if (!ac.svc) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
         const merged = getAddCountryCandidates(walletConfig);
-        u.add_num_ctx = { svc: ac.svc, prov: ac.prov || "", codes: merged.map((c) => c.code) };
-        const { kb, curPage, totalPages } = buildAddCountryKeyboard(ac.svc, merged, reqPage);
-        await tg.safeEditMessage(chatId, msgId, `🌍 <b>Select Country for ${escapeHtml(ac.svc)}</b>${ac.prov ? ` (${escapeHtml(ac.prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries Available</i>`, kb);
+        const favMode = Boolean(ac.favMode), favCount = merged.filter((c) => c.fav).length;
+        u.add_num_ctx = { svc: ac.svc, prov: ac.prov || "", codes: merged.map((c) => c.code), page: reqPage, favMode, searchQuery: "" };
+        await db.saveUser(uid, u);
+        const { kb, curPage, totalPages } = buildAddCountryKeyboard(ac.svc, merged, reqPage, favMode, favCount);
+        const hdr = favMode
+          ? `⭐ <b>Pin / Favorite Countries (${escapeHtml(ac.svc)})</b>\n<i>Tap any country below to add/remove Favorite • Page ${curPage + 1}/${totalPages}</i>`
+          : `🌍 <b>Select Country for ${escapeHtml(ac.svc)}</b>${ac.prov ? ` (${escapeHtml(ac.prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries • ⭐ ${favCount} Favorites</i>`;
+        await tg.safeEditMessage(chatId, msgId, hdr, kb);
+      } else if (data === "adm_add_search") {
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        if (!ac.svc) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+        u.pending_action = { action: "adm_add_cty_search", service: ac.svc, provider: ac.prov || "" };
+        await db.saveUser(uid, u);
+        await tg.sendMessage(chatId, `🔍 <b>Search Country for ${escapeHtml(ac.svc)}</b>\n\nকান্ট্রি কোড বা দেশের নাম লিখে পাঠান:\n• <code>52</code> (Mexico)\n• <code>880</code> (Bangladesh)\n• <code>Mexico</code> বা <code>Nigeria</code>\n\nবাতিল করতে /cancel লিখুন।`);
+      } else if (data === "adm_add_clear_search") {
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        if (!ac.svc) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+        const merged = getAddCountryCandidates(walletConfig);
+        const favCount = merged.filter((c) => c.fav).length;
+        if (u.pending_action?.action === "adm_add_cty_search") u.pending_action = null;
+        u.add_num_ctx = { svc: ac.svc, prov: ac.prov || "", codes: merged.map((c) => c.code), page: 0, favMode: false, searchQuery: "" };
+        await db.saveUser(uid, u);
+        const { kb, curPage, totalPages } = buildAddCountryKeyboard(ac.svc, merged, 0, false, favCount);
+        await tg.safeEditMessage(chatId, msgId, `🌍 <b>Select Country for ${escapeHtml(ac.svc)}</b>${ac.prov ? ` (${escapeHtml(ac.prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries • ⭐ ${favCount} Favorites</i>`, kb);
+      } else if (data === "adm_add_fav_mode") {
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        if (!ac.svc) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+        const nextFavMode = !ac.favMode;
+        const merged = getAddCountryCandidates(walletConfig);
+        const favCount = merged.filter((c) => c.fav).length;
+        const nextPage = nextFavMode ? (ac.page || 0) : 0;
+        u.add_num_ctx = { svc: ac.svc, prov: ac.prov || "", codes: merged.map((c) => c.code), page: nextPage, favMode: nextFavMode, searchQuery: "" };
+        await db.saveUser(uid, u);
+        const { kb, curPage, totalPages } = buildAddCountryKeyboard(ac.svc, merged, nextPage, nextFavMode, favCount);
+        const hdr = nextFavMode
+          ? `⭐ <b>Pin / Favorite Countries (${escapeHtml(ac.svc)})</b>\n<i>যেকোনো দেশে ট্যাপ করে Favorite (⭐) করুন/সরান • Page ${curPage + 1}/${totalPages}</i>`
+          : `🌍 <b>Select Country for ${escapeHtml(ac.svc)}</b>${ac.prov ? ` (${escapeHtml(ac.prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries • ⭐ ${favCount} Favorites</i>`;
+        await tg.safeEditMessage(chatId, msgId, hdr, kb);
+      } else if (data.startsWith("adm_add_fav|")) {
+        const idx = parseInt(data.split("|")[1], 10);
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        const ccode = String(ac.codes?.[idx] || "").trim();
+        if (!ac.svc || !ccode) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+        if (!Array.isArray(walletConfig.favorite_countries)) walletConfig.favorite_countries = [];
+        const curFavs = walletConfig.favorite_countries.map(String);
+        const pos = curFavs.indexOf(ccode);
+        if (pos >= 0) curFavs.splice(pos, 1);
+        else curFavs.unshift(ccode);
+        walletConfig.favorite_countries = curFavs;
+        await db.saveWalletConfig(walletConfig);
+        const merged = getAddCountryCandidates(walletConfig);
+        if (ac.searchQuery) {
+          const matches = searchAddCountries(merged, ac.searchQuery);
+          u.add_num_ctx = { ...ac, codes: matches.map((m) => m.code) };
+          await db.saveUser(uid, u);
+          await tg.safeEditMessage(chatId, msgId, `🔍 <b>Search Results for "${escapeHtml(ac.searchQuery)}"</b> (${escapeHtml(ac.svc)})\n\nদেশটি সিলেক্ট করে নাম্বার যোগ করুন অথবা <b>⭐ Favorite</b> করে পিন করে রাখুন:`, buildAddSearchResultKeyboard(ac.svc, matches));
+        } else {
+          const favCount = merged.filter((c) => c.fav).length;
+          const favMode = Boolean(ac.favMode);
+          const reqPage = Number(ac.page || 0);
+          u.add_num_ctx = { svc: ac.svc, prov: ac.prov || "", codes: merged.map((c) => c.code), page: reqPage, favMode, searchQuery: "" };
+          await db.saveUser(uid, u);
+          const { kb, curPage, totalPages } = buildAddCountryKeyboard(ac.svc, merged, reqPage, favMode, favCount);
+          const hdr = favMode
+            ? `⭐ <b>Pin / Favorite Countries (${escapeHtml(ac.svc)})</b>\n<i>যেকোনো দেশে ট্যাপ করে Favorite (⭐) করুন/সরান • Page ${curPage + 1}/${totalPages}</i>`
+            : `🌍 <b>Select Country for ${escapeHtml(ac.svc)}</b>${ac.prov ? ` (${escapeHtml(ac.prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries • ⭐ ${favCount} Favorites</i>`;
+          await tg.safeEditMessage(chatId, msgId, hdr, kb);
+        }
       } else if (data.startsWith("adm_add_c|")) {
         const key = data.split("|")[1];
         const u = await ensureAdminUserRecord(db, uid, call.from);
@@ -5642,7 +5952,22 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   }
 
   if (msg.chat?.type !== "private") {
-    if (msg.text?.startsWith("/id")) await tg.sendMessage(msg.chat.id, `🆔 Chat: <code>${msg.chat.id}</code>`);
+    const gCmd = String(msg.text || "").trim().split(/\s+/)[0].split("@")[0].toLowerCase();
+    if (gCmd === "/id") {
+      await tg.sendMessage(msg.chat.id, `🆔 Chat: <code>${msg.chat.id}</code>`);
+    } else if (gCmd === "/setotpgroup" && msg.from && isAdminUser(String(msg.from.id), env, walletConfig)) {
+      if (!walletConfig.channel_logs) walletConfig.channel_logs = {};
+      if (!walletConfig.channel_logs.otp_group) walletConfig.channel_logs.otp_group = { enabled: true, chat_id: "", bot_token: "", channel_url: "" };
+      walletConfig.channel_logs.otp_group.chat_id = String(msg.chat.id);
+      walletConfig.channel_logs.otp_group.enabled = true;
+      walletConfig.channel_logs.otp_group.manually_disabled = false;
+      if (!walletConfig.channel_logs.otp_group.channel_url && msg.chat.username) {
+        walletConfig.channel_logs.otp_group.channel_url = `https://t.me/${msg.chat.username}`;
+      }
+      if (walletConfig.channel_logs.otp_group.channel_url) walletConfig.show_otp_group_btn = true;
+      await db.saveWalletConfig(walletConfig);
+      await tg.sendMessage(msg.chat.id, `✅ এই গ্রুপটি (<code>${msg.chat.id}</code>) এখন সব ইউজারের <b>Live Masked OTP Feed</b>-এর জন্য সেট হয়েছে!`);
+    }
     return new Response("OK");
   }
 
@@ -5886,6 +6211,19 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await db.saveUser(uid, u);
       await tg.sendMessage(chatId, `✅ Country set to <b>${escapeHtml(name)}</b>.\n\n📤 Now upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(pa.service)}</b>:`);
     }
+  } else if (pa.action === "adm_add_cty_search" && isAdminUser(uid, env, walletConfig)) {
+    const qRaw = text.trim();
+    if (!qRaw) { await tg.sendMessage(chatId, "❌ Send a country code (e.g. <code>52</code>) or name (e.g. <code>Mexico</code>), or /cancel."); return new Response("OK"); }
+    const all = getAddCountryCandidates(walletConfig);
+    const matches = searchAddCountries(all, qRaw);
+    if (!matches.length) {
+      await tg.sendMessage(chatId, `⚠️ No country matched "<b>${escapeHtml(qRaw)}</b>".\n\nআবার কোড বা নাম লিখুন অথবা <b>All Countries</b> চাপুন:`, { reply_markup: ikb([[btn("📋 All Countries", { callback_data: "adm_add_clear_search", style: "primary" }), btn("✏️ Type Custom", { callback_data: "adm_add_c|TYPE" })]]) });
+      return new Response("OK");
+    }
+    u.pending_action = null;
+    u.add_num_ctx = { svc: pa.service, prov: pa.provider || "", codes: matches.map((m) => m.code), page: 0, favMode: false, searchQuery: qRaw };
+    await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `🔍 <b>Search Results for "${escapeHtml(qRaw)}"</b> (${escapeHtml(pa.service)})\n\nকাঙ্ক্ষিত দেশটিতে ক্লিক করে নাম্বার যোগ করুন অথবা <b>⭐ Favorite</b> করে পিন করে রাখুন:`, { reply_markup: buildAddSearchResultKeyboard(pa.service, matches) });
   } else if (pa.action === "adm_edit_cty" && isAdminUser(uid, env, walletConfig)) {
     const newName = text.trim();
     if (!newName) { await tg.sendMessage(chatId, "❌ Send a valid name or /cancel."); return new Response("OK"); }
@@ -6460,14 +6798,46 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ <b>Live Support Username</b> updated to <code>@${escapeHtml(uname)}</code> (<code>https://t.me/${escapeHtml(uname)}</code>).\n\nইউজারের <b>💬 Support → 💬 Live Support Chat</b> চাপলে এখন সরাসরি আপনার আইডিতে নিয়ে যাবে।`, { reply_markup: ikb([[btn("👤 Support Username Setup", { callback_data: "adm_support_user_menu", style: "primary" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]]) });
   } else if (pa.action === "adm_set_otp_group_url" && isAdminUser(uid, env, walletConfig)) {
-    const link = text.trim();
-    if (!/^https?:\/\/t\.me\//i.test(link)) { await tg.sendMessage(chatId, "❌ Invalid Telegram link. Must start with <code>https://t.me/</code>. Try again or /cancel."); return new Response("OK"); }
+    const raw = text.trim();
+    const link = /^https?:\/\/(?:t\.me|telegram\.me)\//i.test(raw) ? raw : (raw.startsWith("@") ? `https://t.me/${raw.slice(1)}` : (/^[A-Za-z0-9_]{3,32}$/.test(raw) ? `https://t.me/${raw}` : ""));
+    if (!link) { await tg.sendMessage(chatId, "❌ Invalid Telegram link/username. Send <code>@YourOtpGroup</code> or <code>https://t.me/...</code>. Try again or /cancel."); return new Response("OK"); }
     if (!walletConfig.channel_logs) walletConfig.channel_logs = {};
-    if (!walletConfig.channel_logs.otp_group) walletConfig.channel_logs.otp_group = { enabled: false, chat_id: "", bot_token: "", channel_url: "" };
+    if (!walletConfig.channel_logs.otp_group) walletConfig.channel_logs.otp_group = { enabled: true, chat_id: "", bot_token: "", channel_url: "" };
     walletConfig.channel_logs.otp_group.channel_url = link;
+    walletConfig.channel_logs.otp_group.enabled = true;
+    walletConfig.channel_logs.otp_group.manually_disabled = false;
+    walletConfig.show_otp_group_btn = true;
+    const pubMatch = /^https?:\/\/(?:t\.me|telegram\.me)\/(?:s\/)?([A-Za-z0-9_]{3,32})(?:[/?#].*)?$/i.exec(link);
+    let checkNote = "";
+    if (pubMatch && !/^(joinchat|addlist)$/i.test(pubMatch[1])) {
+      const chatRes = await tg.getChat(`@${pubMatch[1]}`).catch(() => null);
+      if (chatRes?.ok && chatRes.result?.id) {
+        walletConfig.channel_logs.otp_group.chat_id = String(chatRes.result.id);
+        checkNote = `\n✅ <b>Auto-Connected Chat ID:</b> <code>${escapeHtml(String(chatRes.result.id))}</code>`;
+      } else {
+        checkNote = `\n⚠️ <b>Note:</b> বট এখনো <code>@${escapeHtml(pubMatch[1])}</code> গ্রুপে মেসেজ পাঠানোর এক্সেস পায়নি (${escapeHtml(chatRes?.description || "Bot must be added as Admin")})। বটটিকে গ্রুপে <b>Admin</b> করুন এবং <b>🧪 Send Test OTP</b> চাপুন।`;
+      }
+    }
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
-    await tg.sendMessage(chatId, `✅ OTP Group link updated to:\n<code>${escapeHtml(link)}</code>`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
+    const resolvedTarget = resolveOtpGroupPostChatId(walletConfig);
+    const note = resolvedTarget
+      ? `${checkNote}\n\n📨 সব ইউজারের হাইড করা লাইভ OTP এখন <code>${escapeHtml(resolvedTarget)}</code> গ্রুপে যাবে।`
+      : `\n\n⚠️ প্রাইভেট গ্রুপে (` + "`t.me/+...`" + `) লিংক থেকে সরাসরি পোস্ট করা যায় না। গ্রুপের ভিতরে বটকে <b>Admin</b> করে <code>/setotpgroup</code> লিখুন অথবা <code>/id</code> লিখে ID নিয়ে <b>💬 Set Group Chat ID</b>-তে দিন।`;
+    await tg.sendMessage(chatId, `✅ <b>OTP Group</b> link updated to:\n<code>${escapeHtml(link)}</code>${note}`, { reply_markup: ikb([[btn("🧪 Send Test Masked OTP", { callback_data: "adm_otp_group_test", style: "success" }), btn("💬 Set Group Chat ID", { callback_data: "adm_set_otp_group_chat_id", style: "primary" })], [btn("📩 OTP Group Settings", { callback_data: "adm_otp_group_menu" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]]) });
+  } else if (pa.action === "adm_set_otp_group_chat_id" && isAdminUser(uid, env, walletConfig)) {
+    const raw = text.trim();
+    const pubMatch = /^https?:\/\/(?:t\.me|telegram\.me)\/([A-Za-z0-9_]{3,32})(?:[/?#].*)?$/i.exec(raw);
+    const cid = /^-?\d+$/.test(raw) ? raw : (pubMatch && !/^(joinchat|addlist)$/i.test(pubMatch[1]) ? `@${pubMatch[1]}` : (raw.startsWith("@") && /^@[A-Za-z0-9_]{3,32}$/.test(raw) ? raw : ""));
+    if (!cid) { await tg.sendMessage(chatId, "❌ Invalid Chat ID / Username. Send numeric ID like <code>-1001234567890</code> or <code>@GroupUsername</code>. Try again or /cancel."); return new Response("OK"); }
+    if (!walletConfig.channel_logs) walletConfig.channel_logs = {};
+    if (!walletConfig.channel_logs.otp_group) walletConfig.channel_logs.otp_group = { enabled: true, chat_id: "", bot_token: "", channel_url: "" };
+    walletConfig.channel_logs.otp_group.chat_id = cid;
+    walletConfig.channel_logs.otp_group.enabled = true;
+    walletConfig.channel_logs.otp_group.manually_disabled = false;
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ <b>Target OTP Group Chat ID</b> set to <code>${escapeHtml(cid)}</code>!\n\nবটকে ওই গ্রুপের <b>Admin</b> করে নিচের <b>🧪 Send Test OTP</b> চেপে টেস্ট করতে পারেন:`, { reply_markup: ikb([[btn("🧪 Send Test Masked OTP", { callback_data: "adm_otp_group_test", style: "success" })], [btn("📩 OTP Group Settings", { callback_data: "adm_otp_group_menu", style: "primary" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]]) });
   } else if (pa.action === "adm_set_otp_source_id" && isAdminUser(uid, env, walletConfig)) {
     const cid = text.trim();
     if (!/^-?\d+$/.test(cid)) { await tg.sendMessage(chatId, "❌ Invalid Chat ID (e.g. <code>-1003888145264</code>). Try again or /cancel."); return new Response("OK"); }
