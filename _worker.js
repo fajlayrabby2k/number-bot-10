@@ -1553,7 +1553,7 @@ class BotDB {
 function mainMenuKb(isAdmin = false, showClaimBonus = true, appOrigin = "", uid = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=5` : "?v=5";
+  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=6` : "?v=6";
   const row2 = [{ text: "💰 My Wallet", style: "success" }];
   if (showClaimBonus) row2.push({ text: "💎 Claim Bonus", style: "primary" });
   const rows = [
@@ -1955,6 +1955,7 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null, outCtx = null) {
         lb.settings.bonus_pool = 0;
         lb.settings.pool_set_day = "";
         lb.settings.auto_live_day = "";
+        delete lb.settings.pool_source;
         await db.saveLeaderboard(lb);
       }
       await ensureTodayAutoLivePool(db, lb, walletConfig, now);
@@ -1979,10 +1980,10 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null, outCtx = null) {
     }
     await syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, [targetDay]);
     const cfg = getLeaderboardConfig(lb);
-    const isTodayManual = poolSetDay === todayKey && Number(lb.settings?.bonus_pool ?? 0) > 0;
+    const isTodayManual = poolSetDay === todayKey && Number(lb.settings?.bonus_pool ?? 0) > 0 && lb.settings?.pool_source === "manual";
     const preservedTodayPool = isTodayManual ? Math.max(0, Number(lb.settings?.bonus_pool ?? 0)) : 0;
     let pool = isTodayManual ? 0 : ((staleDay === targetDay || (!poolSetDay && !autoLiveDay)) ? Math.max(0, Number(lb.settings?.bonus_pool ?? 0)) : 0);
-    if (cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && !(poolSetDay === targetDay && Number(lb.settings?.bonus_pool ?? 0) > 0)) {
+    if (cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && !(poolSetDay === targetDay && lb.settings?.pool_source === "manual" && Number(lb.settings?.bonus_pool ?? 0) > 0)) {
       const yPool = calcAutoPoolShare(lb.daily_payouts?.[targetDay] || 0, cfg.auto_pool_percent);
       if (yPool > pool) pool = yPool;
     }
@@ -2028,6 +2029,7 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null, outCtx = null) {
     lb.settings.bonus_pool = isTodayManual ? preservedTodayPool : 0;
     lb.settings.pool_set_day = isTodayManual ? todayKey : "";
     lb.settings.auto_live_day = "";
+    if (!isTodayManual) delete lb.settings.pool_source;
     lb.last_payout_day = yesterdayKey;
     await db.saveLeaderboard(lb);
     await ensureTodayAutoLivePool(db, lb, walletConfig, now);
@@ -2071,13 +2073,13 @@ async function ensureTodayAutoLivePool(db, lb, walletConfig, now = nowTs()) {
   const todayKey = bdDate.toISOString().slice(0, 10);
   const poolSetDay = String(lb.settings?.pool_set_day || "");
   const autoLiveDay = String(lb.settings?.auto_live_day || "");
-  const isManualPoolToday = poolSetDay === todayKey && Number(lb.settings?.bonus_pool || 0) > 0 && lb.settings?.pool_source !== "yday";
+  const isManualPoolToday = poolSetDay === todayKey && Number(lb.settings?.bonus_pool || 0) > 0 && lb.settings?.pool_source === "manual";
   if (isManualPoolToday) return false;
-  if ((poolSetDay && poolSetDay !== todayKey) || (poolSetDay === todayKey && Number(lb.settings?.bonus_pool || 0) <= 0) || (autoLiveDay && autoLiveDay !== todayKey) || (lb.settings?.pool_source === "yday") || (!poolSetDay && !autoLiveDay && Number(lb.settings?.bonus_pool || 0) > 0 && (!cfg.enabled || !cfg.auto_pool_enabled || cfg.auto_pool_percent <= 0))) {
+  if ((poolSetDay && poolSetDay !== todayKey) || (poolSetDay === todayKey && lb.settings?.pool_source !== "manual") || (autoLiveDay && autoLiveDay !== todayKey) || (lb.settings?.pool_source === "yday") || (!poolSetDay && !autoLiveDay && Number(lb.settings?.bonus_pool || 0) > 0 && (!cfg.enabled || !cfg.auto_pool_enabled || cfg.auto_pool_percent <= 0))) {
     lb.settings.bonus_pool = 0;
     lb.settings.pool_set_day = "";
     lb.settings.auto_live_day = "";
-    delete lb.settings.pool_source;
+    if (lb.settings?.pool_source !== "auto") delete lb.settings.pool_source;
     await db.saveLeaderboard(lb);
   }
   if (!cfg.enabled || !cfg.auto_pool_enabled || cfg.auto_pool_percent <= 0) return false;
@@ -2130,64 +2132,57 @@ function getLeaderboardConfig(lb) {
 }
 async function syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, dayKeys = []) {
   if (!lb || !dayKeys.length) return lb;
+  const curTodayKey = new Date((nowTs() + 6 * 3600) * 1000).toISOString().slice(0, 10);
   let dirty = false;
   for (const dk of dayKeys) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dk || ""))) continue;
-    const statCount = Object.values(lb.daily_stats?.[dk] || {}).reduce((s, v) => s + Number(v || 0), 0);
+    const statMap = lb.daily_stats?.[dk] || {};
+    const statCount = Object.values(statMap).reduce((s, v) => s + Number(v || 0), 0);
     const curSvcMap = lb.daily_service_payouts?.[dk] || {};
     const recordedSvcCount = Object.values(curSvcMap).reduce((s, d) => s + Number(d?.otps || 0), 0);
     const recordedPayout = Math.max(0, Number(lb.daily_payouts?.[dk] || 0));
-    if (recordedSvcCount > 0 && recordedSvcCount >= statCount && recordedPayout > 0) continue;
+    if (dk < curTodayKey && recordedSvcCount > 0 && recordedSvcCount >= statCount && recordedPayout > 0) continue;
     const startSec = Math.floor(Date.parse(`${dk}T00:00:00Z`) / 1000) - 6 * 3600;
     const endSec = startSec + 86400;
     const res = await db.d1.prepare("SELECT country, service, user_id FROM otp_events WHERE inbox = 1 AND ts >= ? AND ts < ?").bind(startSec, endSec).all().catch(() => null);
     const rows = res?.results || [];
-    if (!rows.length || (rows.length <= recordedSvcCount && recordedPayout > 0)) continue;
+    if (!rows.length) continue;
     const uIds = [...new Set(rows.map((r) => String(r.user_id || "")).filter((id) => id && id !== "No User"))];
     const uMap = await db.getUsersBatch(uIds);
     let totalPayout = 0;
     const newSvcMap = {};
+    const d1UserCounts = {};
     for (const r of rows) {
       const svc = normalizeServiceName(r.service || "Unknown");
-      const uData = uMap.get(String(r.user_id || "")) || null;
+      const uidStr = String(r.user_id || "");
+      if (uidStr && uidStr !== "No User") d1UserCounts[uidStr] = (d1UserCounts[uidStr] || 0) + 1;
+      const uData = (uidStr && uidStr !== "No User") ? (uMap.get(uidStr) || null) : null;
       const rate = getRewardRate(walletConfig, svc, r.country || "", uData);
       totalPayout += rate;
       const prev = newSvcMap[svc] || { otps: 0, payout: 0 };
       newSvcMap[svc] = { otps: prev.otps + 1, payout: Number((prev.payout + rate).toFixed(4)) };
     }
-    if (!lb.daily_payouts) lb.daily_payouts = {};
-    if (!lb.daily_service_payouts) lb.daily_service_payouts = {};
-    lb.daily_payouts[dk] = Number(totalPayout.toFixed(4));
-    lb.daily_service_payouts[dk] = newSvcMap;
-    dirty = true;
+    const newPayout = Number(totalPayout.toFixed(4));
+    const missingUserStats = Object.entries(d1UserCounts).some(([uId, cnt]) => Number(statMap[uId] || 0) < cnt);
+    if (rows.length !== recordedSvcCount || Math.abs(newPayout - recordedPayout) > 0.0001 || rows.length > statCount || missingUserStats) {
+      if (!lb.daily_payouts) lb.daily_payouts = {};
+      if (!lb.daily_service_payouts) lb.daily_service_payouts = {};
+      if (!lb.daily_stats) lb.daily_stats = {};
+      if (!lb.daily_stats[dk]) lb.daily_stats[dk] = {};
+      lb.daily_payouts[dk] = newPayout;
+      lb.daily_service_payouts[dk] = newSvcMap;
+      for (const [uId, cnt] of Object.entries(d1UserCounts)) {
+        lb.daily_stats[dk][uId] = Math.max(Number(lb.daily_stats[dk][uId] || 0), cnt);
+      }
+      dirty = true;
+    }
   }
   if (dirty) await db.saveLeaderboard(lb);
   return lb;
 }
 async function getLeaderboardAppData(db, uid, tg = null) {
-  const now = nowTs(), nowMs = Date.now();
+  const now = nowTs();
   const curTodayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
-  const cached = globalThis._lbBoardCache;
-  const crossedLiveTime = cached?.board?.auto_pool_enabled && !cached?.board?.live_started && Number(cached?.board?.live_ts || 0) > 0 && now >= Number(cached.board.live_ts);
-  const missingStartedPool = cached?.board?.auto_pool_enabled && cached?.board?.live_started && Number(cached.board.today_otps || 0) > 0 && Number(cached.board.bonus_pool || 0) === 0;
-  if (cached && (nowMs - cached.ts < 8000) && cached.dayKey === curTodayKey && !crossedLiveTime && !missingStartedPool) {
-    const meUser = uid ? await db.getUser(uid) : null;
-    const cur = getUserCurrency(meUser, cached.walletConfig);
-    const uStr = uid ? String(uid) : "";
-    return {
-      ...cached.board,
-      currency: cur,
-      me: uid ? {
-        uid: uStr,
-        name: meUser?.name || "User",
-        balance: Number(meUser?.balance || 0),
-        currency: cur,
-        otps: cached.aggStats[uStr] || 0,
-        rank: cached.rankMap.get(uStr) ?? null,
-        tier: calculateUserLevel(cached.lb, uid, cached.board.cycle.cycle_key),
-      } : null,
-    };
-  }
   const payoutCtx = {};
   await checkAndAutoPayoutLeaderboard(db, tg, payoutCtx).catch(() => {});
   let lb = payoutCtx.lb, walletConfig = payoutCtx.walletConfig;
@@ -2216,7 +2211,7 @@ async function getLeaderboardAppData(db, uid, tg = null) {
   );
   const todayPayout = Math.max(0, Number(lb.daily_payouts?.[todayKey] || 0));
   const todayAutoPool = calcAutoPoolShare(todayPayout, cfg.auto_pool_percent);
-  const isManualPoolToday = (String(lb.settings?.pool_set_day || "") === todayKey) && Number(cfg.bonus_pool || 0) > 0 && lb.settings?.pool_source !== "yday";
+  const isManualPoolToday = (String(lb.settings?.pool_set_day || "") === todayKey) && Number(cfg.bonus_pool || 0) > 0 && lb.settings?.pool_source === "manual";
   const effectiveBonusPool = (liveStarted && cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && !isManualPoolToday)
     ? Math.max(cfg.bonus_pool, todayAutoPool)
     : cfg.bonus_pool;
@@ -2327,7 +2322,7 @@ async function formatLeaderboardMessage(db, uid, tg = null) {
 function leaderboardViewKb(appOrigin = "", plain = false, uid = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=5` : "?v=5";
+  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=6` : "?v=6";
   if (plain) {
     return ikb([
       [{ text: "🏆 Leaderboard", web_app: { url: `${origin}/leaderboard-app${uq}` } }],
@@ -2709,7 +2704,7 @@ function formatBdClock(ts) {
 function trafficViewKb(appOrigin = "", plain = false, uid = "") {
   const raw = (typeof appOrigin === "string" && /^https:\/\//i.test(appOrigin)) ? appOrigin : (globalThis._appOrigin || "https://number-bot-10.pages.dev");
   const origin = raw.replace(/\/+$/, "");
-  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=5` : "?v=5";
+  const uq = uid ? `?uid=${encodeURIComponent(String(uid))}&v=6` : "?v=6";
   if (plain) {
     return ikb([
       [{ text: "📊 Live Traffic", web_app: { url: `${origin}/traffic-app${uq}` } }],
@@ -3832,12 +3827,13 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
     const prevSvc = lb.daily_service_payouts[ck][svcName] || { otps: 0, payout: 0 };
     lb.daily_service_payouts[ck][svcName] = { otps: Number(prevSvc.otps || 0) + 1, payout: Number((Number(prevSvc.payout || 0) + rate).toFixed(4)) };
     const lbCfg = getLeaderboardConfig(lb);
-    const isManualPoolToday = String(lb.settings?.pool_set_day || "") === ck && Number(lb.settings?.bonus_pool || 0) > 0 && lb.settings?.pool_source !== "yday";
+    const isManualPoolToday = String(lb.settings?.pool_set_day || "") === ck && Number(lb.settings?.bonus_pool || 0) > 0 && lb.settings?.pool_source === "manual";
     if (!isManualPoolToday) {
-      if ((lb.settings?.pool_set_day && lb.settings.pool_set_day !== ck) || (lb.settings?.auto_live_day && lb.settings.auto_live_day !== ck)) {
+      if ((lb.settings?.pool_set_day && lb.settings.pool_set_day !== ck) || (lb.settings?.pool_set_day === ck && lb.settings?.pool_source !== "manual") || (lb.settings?.auto_live_day && lb.settings.auto_live_day !== ck)) {
         lb.settings.bonus_pool = 0;
         lb.settings.pool_set_day = "";
         lb.settings.auto_live_day = "";
+        delete lb.settings.pool_source;
       }
       if (lbCfg.enabled && lbCfg.auto_pool_enabled && lbCfg.auto_pool_percent > 0) {
         const bdDt = new Date((now + 6 * 3600) * 1000);
@@ -5111,7 +5107,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const todayShare = calcAutoPoolShare(todayPayout, autoPct);
         const liveTimeStr = formatLiveTime12h(cfg.auto_live_time);
         const liveStateTxt = cfg.bonus_pool > 0
-          ? `${fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig)} (${lb.settings?.pool_set_day === todayKey ? "Manual" : `${liveTimeStr} Auto`})`
+          ? `${fmtDualCurrency(cfg.bonus_pool, "BDT", walletConfig)} (${(lb.settings?.pool_set_day === todayKey && lb.settings?.pool_source === "manual") ? "Manual" : `${liveTimeStr} Auto`})`
           : `⏳ ${escapeHtml(cfg.pending_text)} (Live ${liveTimeStr} BD)`;
         const topSorted = Object.entries(todayStats).filter(([, c]) => Number(c) > 0).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 10);
         const topUserMap = await db.getUsersBatch(topSorted.map(([uId]) => uId));
@@ -5430,8 +5426,9 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const share = Number(((basePayout * cfg.auto_pool_percent) / 100).toFixed(2));
         if (mode === "add") lb.settings.bonus_pool = Number((cfg.bonus_pool + share).toFixed(2));
         else lb.settings.bonus_pool = share;
-        lb.settings.pool_set_day = lb.settings.bonus_pool > 0 ? todayKey : "";
-        delete lb.settings.pool_source;
+        lb.settings.pool_set_day = "";
+        lb.settings.auto_live_day = lb.settings.bonus_pool > 0 ? todayKey : "";
+        lb.settings.pool_source = "auto";
         await db.saveLeaderboard(lb);
         const au = await db.getUser(uid); if (au?.pending_action) { au.pending_action = null; await db.saveUser(uid, au); }
         await tg.safeEditMessage(
@@ -6599,7 +6596,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     const lb = await db.getFreshLeaderboard();
     const todayKey = new Date((nowTs() + 6 * 3600) * 1000).toISOString().slice(0, 10);
     lb.settings.bonus_pool = val;
-    lb.settings.pool_set_day = todayKey;
+    lb.settings.pool_set_day = val > 0 ? todayKey : "";
+    lb.settings.pool_source = val > 0 ? "manual" : "auto";
     lb.settings.auto_live_day = "";
     await db.saveLeaderboard(lb);
     u.pending_action = null; await db.saveUser(uid, u);
