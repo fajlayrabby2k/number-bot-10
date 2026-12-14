@@ -134,6 +134,7 @@ const COUNTRY_MAP = {
   "1784": "🇻🇨 Saint Vincent", "1787": "🇵🇷 Puerto Rico", "1809": "🇩🇴 Dominican Republic",
   "1868": "🇹🇹 Trinidad & Tobago", "1869": "🇰🇳 Saint Kitts & Nevis", "1876": "🇯🇲 Jamaica",
 };
+const BASE_WORLD_CODES = Object.freeze(new Set(Object.keys(COUNTRY_MAP)));
 
 const CUSTOM_EMOJIS = {
   home: "5465226866321268133", shield: "5352888345972187597", link: "6307644762530782800",
@@ -404,43 +405,68 @@ function getCountryFlagUnicode(key) {
 function getCountryButtonLabel(key) {
   return `${getCountryFlagUnicode(key)} ${getCountryDisplayName(key)}`;
 }
-function getAddCountryCandidates(walletConfig) {
-  const favList = Array.isArray(walletConfig?.favorite_countries) ? walletConfig.favorite_countries.map((c) => String(c || "").trim()).filter(Boolean) : [];
+function parseTypedCountryInput(rawText, entities = []) {
+  const txt = String(rawText || "").trim();
+  const hasPipe = txt.includes("|");
+  let code = "", name = "";
+  if (hasPipe) {
+    const [rawCode, rawName] = txt.split("|").map((s) => s.trim());
+    const digits = rawCode.replace(/[^\d]/g, "");
+    code = digits && /^\+?\d+$/.test(rawCode) ? digits : rawCode.replace(/[^a-zA-Z0-9#_-]/g, "_").replace(/^_+|_+$/g, "").slice(0, 32);
+    name = rawName || getCountryDisplayName(code);
+  } else if (/^\+?\d+$/.test(txt)) {
+    code = txt.replace(/[^\d]/g, "");
+    name = getCountryDisplayName(code);
+  } else {
+    name = txt;
+    code = name.replace(/[^a-zA-Z0-9#_-]/g, "_").replace(/^_+|_+$/g, "").slice(0, 32) || `cty_${nowTs()}`;
+  }
+  const iconId = (entities || []).find((e) => e.type === "custom_emoji")?.custom_emoji_id || "";
+  return { code, name, iconId };
+}
+function upsertCustomCountryConfig(walletConfig, code, name, iconId = "") {
+  if (!Array.isArray(walletConfig.custom_countries)) walletConfig.custom_countries = [];
+  const existingC = walletConfig.custom_countries.find((c) => String(c.code) === String(code));
+  if (existingC) { existingC.name = name; if (iconId) existingC.icon_id = iconId; }
+  else walletConfig.custom_countries.push({ code: String(code), name, ...(iconId ? { icon_id: iconId } : {}) });
+  COUNTRY_MAP[String(code)] = name;
+}
+function getCountryEntryLabel(code, walletConfig) {
   const saved = walletConfig?.custom_countries || [];
-  const customMap = new Map();
-  for (const c of saved) {
-    const code = String(c?.code || "").trim();
-    if (code) customMap.set(code, c);
-  }
-  const labelFor = (code) => {
-    const c = customMap.get(code);
-    return (c?.name && /[^\x00-\x7F]/.test(c.name)) ? c.name : getCountryButtonLabel(code);
-  };
-  const popular = ["880", "91", "92", "977", "1", "44", "62", "84", "7", "234", "254", "60", "63", "66", "90", "55", "33", "49", "39", "34", "86", "81", "82", "20", "27", "966", "971", "98", "380", "48"];
-  const merged = [];
+  const custom = saved.find((c) => String(c?.code || "") === String(code));
+  const rawLabel = (custom?.name && /[^\x00-\x7F]/.test(custom.name)) ? custom.name : getCountryButtonLabel(code);
+  const suffix = /^\d+$/.test(String(code)) ? ` (+${code})` : "";
+  return { code: String(code), label: rawLabel, display: `${rawLabel}${suffix}` };
+}
+function getSelectedAdminCountries(walletConfig) {
+  const selectedList = Array.isArray(walletConfig?.selected_add_countries)
+    ? walletConfig.selected_add_countries.map((c) => String(c || "").trim()).filter(Boolean)
+    : [];
+  const out = [];
   const seen = new Set();
-  for (const code of favList) {
-    if ((!COUNTRY_MAP[code] && !customMap.has(code)) || seen.has(code)) continue;
+  for (const code of selectedList) {
+    if (seen.has(code)) continue;
     seen.add(code);
-    merged.push({ code, label: labelFor(code), fav: true });
+    out.push(getCountryEntryLabel(code, walletConfig));
   }
-  for (const c of saved) {
-    const code = String(c?.code || "").trim();
-    if (!code || seen.has(code)) continue;
-    seen.add(code);
-    merged.push({ code, label: labelFor(code), fav: false });
-  }
+  return out;
+}
+function getWorldCountriesCatalog(walletConfig) {
+  const popular = ["880", "91", "92", "977", "1", "44", "62", "84", "7", "234", "254", "60", "63", "66", "90", "55", "33", "49", "39", "34", "86", "81", "82", "20", "27", "966", "971", "98", "380", "48"];
+  const selectedSet = new Set(getSelectedAdminCountries(walletConfig).map((c) => c.code));
+  const out = [];
+  const seen = new Set();
   for (const code of popular) {
-    if (!COUNTRY_MAP[code] || seen.has(code)) continue;
+    if (!BASE_WORLD_CODES.has(code) || seen.has(code)) continue;
     seen.add(code);
-    merged.push({ code, label: getCountryButtonLabel(code), fav: false });
+    out.push({ ...getCountryEntryLabel(code, walletConfig), selected: selectedSet.has(code) });
   }
-  const rest = Object.keys(COUNTRY_MAP)
+  const rest = [...BASE_WORLD_CODES]
     .filter((code) => !seen.has(code))
-    .map((code) => ({ code, label: getCountryButtonLabel(code), sortKey: getCountryDisplayName(code).toLowerCase(), fav: false }))
+    .map((code) => ({ ...getCountryEntryLabel(code, walletConfig), sortKey: getCountryDisplayName(code).toLowerCase(), selected: selectedSet.has(code) }))
     .sort((a, b) => a.sortKey.localeCompare(b.sortKey));
-  for (const r of rest) merged.push({ code: r.code, label: r.label, fav: false });
-  return merged;
+  for (const r of rest) out.push({ code: r.code, label: r.label, display: r.display, selected: r.selected });
+  return out;
 }
 function searchAddCountries(allCountries, rawQuery) {
   const qRaw = String(rawQuery || "").trim();
@@ -464,56 +490,117 @@ function searchAddCountries(allCountries, rawQuery) {
     }
     if (score < 99) scored.push({ ...c, score });
   }
-  scored.sort((a, b) => (a.score - b.score) || ((b.fav ? 1 : 0) - (a.fav ? 1 : 0)) || (a.code.length - b.code.length) || a.label.localeCompare(b.label));
+  scored.sort((a, b) => (a.score - b.score) || ((b.selected ? 1 : 0) - (a.selected ? 1 : 0)) || (a.code.length - b.code.length) || a.label.localeCompare(b.label));
   return scored.slice(0, 20);
 }
-function buildAddCountryKeyboard(svc, merged, page = 0, favMode = false, favCount = 0) {
+function buildAddCountryFirstScreen(svc, prov, walletConfig, removeMode = false) {
+  const selected = getSelectedAdminCountries(walletConfig);
+  const rmActive = Boolean(removeMode && selected.length > 0);
+  const rows = [];
+  for (let i = 0; i < selected.length; i += 2) {
+    rows.push(selected.slice(i, i + 2).map((c, j) => {
+      const idx = i + j;
+      return btn(rmActive ? `❌ ${c.display}` : c.display, {
+        callback_data: rmActive ? `adm_add_unpin|${idx}` : `adm_add_c|${idx}`,
+        style: rmActive ? "danger" : "success",
+      });
+    }));
+  }
+  rows.push([
+    btn("✏️ Type Name / Country", { callback_data: "adm_add_c|TYPE", style: "success" }),
+    btn("➕ কান্ট্রি যোগ (World)", { callback_data: "adm_add_world|0", style: "primary" }),
+  ]);
+  const ctrlRow = [btn("🤖 Auto-Detect", { callback_data: "adm_add_c|AUTO", style: "primary" })];
+  if (selected.length) ctrlRow.push(btn(rmActive ? "✅ Done Removing" : "🗑️ Remove Country", { callback_data: "adm_add_remove_mode", style: rmActive ? "success" : "danger" }));
+  rows.push(ctrlRow);
+  rows.push([btn("🔙 Back", { callback_data: `adm_add_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  const provTxt = prov ? ` (${escapeHtml(prov)})` : "";
+  const hdr = rmActive
+    ? `🗑️ <b>Remove Added Countries — ${escapeHtml(svc)}${provTxt}</b>\n<i>যেকোনো দেশে ক্লিক করলে সেটি প্রথম স্ক্রিন থেকে সরে যাবে:</i>`
+    : selected.length
+      ? `🌍 <b>Select Country for ${escapeHtml(svc)}${provTxt}</b>\n<i>উপরে আপনার সিলেক্ট করা ${selected.length}টি কান্ট্রি রয়েছে — ক্লিক করুন অথবা নতুন দেশ টাইপ/যোগ করুন:</i>`
+      : `🌍 <b>Select Country for ${escapeHtml(svc)}${provTxt}</b>\n<i>কোনো কান্ট্রি যোগ করা নেই। দেশ টাইপ করে আনুন অথবা "➕ কান্ট্রি যোগ (World)" থেকে বিশ্বের দেশ সিলেক্ট করে উপরে নিয়ে আসুন:</i>`;
+  return { text: hdr, kb: ikb(rows), codes: selected.map((c) => c.code) };
+}
+function buildWorldCountriesPickerView(mode, svc, prov, catalog, page = 0, walletConfig = {}, note = "", query = "") {
+  const selectedSet = new Set(getSelectedAdminCountries(walletConfig).map((c) => c.code));
   const perPage = 28;
-  const totalPages = Math.max(1, Math.ceil(merged.length / perPage));
+  const totalPages = Math.max(1, Math.ceil(catalog.length / perPage));
   const curPage = Math.max(0, Math.min(page, totalPages - 1));
   const offset = curPage * perPage;
-  const slice = merged.slice(offset, offset + perPage);
+  const slice = catalog.slice(offset, offset + perPage);
+  const doneCb = mode === "manage" ? "adm_countries_menu" : "adm_add_back_first";
   const rows = [
     [
-      btn("🔍 Search (Code / Name)", { callback_data: "adm_add_search", style: "success" }),
-      btn(favMode ? "✅ Done Pinning" : `⭐ Favorites (${favCount})`, { callback_data: "adm_add_fav_mode", style: favMode ? "success" : "primary" }),
-    ],
-    [
-      btn("🤖 Auto-Detect", { callback_data: "adm_add_c|AUTO", style: "primary" }),
-      btn("✏️ Type Name / Code", { callback_data: "adm_add_c|TYPE" }),
+      btn("🔍 Search Country", { callback_data: "adm_world_search", style: "primary" }),
+      btn(`✅ Done (${selectedSet.size} Added)`, { callback_data: doneCb, style: "success" }),
     ],
   ];
   for (let i = 0; i < slice.length; i += 2) {
     rows.push(slice.slice(i, i + 2).map((c, j) => {
-      const idx = offset + i + j;
-      const prefix = c.fav ? "⭐ " : (favMode ? "☆ " : "");
-      return btn(`${prefix}${c.label} (+${c.code})`, {
-        callback_data: favMode ? `adm_add_fav|${idx}` : `adm_add_c|${idx}`,
-        ...(c.fav ? { style: "success" } : {}),
+      const idx = i + j;
+      const isSel = selectedSet.has(String(c.code));
+      return btn(`${isSel ? "✅ " : ""}${c.display}`, {
+        callback_data: `adm_world_pick|${idx}`,
+        ...(isSel ? { style: "success" } : {}),
       });
     }));
   }
-  if (totalPages > 1) {
+  if (!query && totalPages > 1) {
     const nav = [];
-    if (curPage > 0) nav.push(btn("⬅️ Prev", { callback_data: `adm_add_p|${curPage - 1}`, style: "primary" }));
-    nav.push(btn(`📄 ${curPage + 1}/${totalPages} (${merged.length})`, { callback_data: "noop" }));
-    if (curPage < totalPages - 1) nav.push(btn("Next ➡️", { callback_data: `adm_add_p|${curPage + 1}`, style: "primary" }));
+    const navPrefix = mode === "manage" ? "adm_mgr_world" : "adm_add_world";
+    if (curPage > 0) nav.push(btn("⬅️ Prev", { callback_data: `${navPrefix}|${curPage - 1}`, style: "primary" }));
+    nav.push(btn(`📄 ${curPage + 1}/${totalPages} (${catalog.length})`, { callback_data: "noop" }));
+    if (curPage < totalPages - 1) nav.push(btn("Next ➡️", { callback_data: `${navPrefix}|${curPage + 1}`, style: "primary" }));
     rows.push(nav);
+  } else if (query) {
+    rows.push([btn("🌍 All World Countries", { callback_data: mode === "manage" ? "adm_mgr_world|0" : "adm_add_world|0", style: "primary" })]);
   }
-  rows.push([btn("🔙 Back", { callback_data: `adm_add_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-  return { kb: ikb(rows), curPage, totalPages };
+  rows.push([btn("🔙 Back", { callback_data: doneCb, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  const noteLine = note ? `\n${note}\n` : "\n";
+  const title = query
+    ? `🔍 <b>World Search: "${escapeHtml(query)}" (${catalog.length})</b>`
+    : `🌍 <b>বিশ্বের সব দেশ (Add Country)</b> — Page ${curPage + 1}/${totalPages}`;
+  const text = `${title}${noteLine}<i>যেকোনো দেশে ট্যাপ করলে সেটি প্রথম স্ক্রিনের উপরে যোগ হবে (সবুজ ✅ চিহ্ন দেখলে বুঝতে পারবেন যোগ হয়েছে):</i>`;
+  return { text, kb: ikb(rows), codes: slice.map((c) => c.code), curPage, totalPages };
 }
-function buildAddSearchResultKeyboard(svc, matches) {
-  const rows = matches.map((m, idx) => [
-    btn(`${m.fav ? "⭐ " : ""}${m.label} (+${m.code})`, { callback_data: `adm_add_c|${idx}`, ...(m.fav ? { style: "success" } : { style: "primary" }) }),
-    btn(m.fav ? "🌟 Unpin Fav" : "⭐ Favorite", { callback_data: `adm_add_fav|${idx}` }),
-  ]);
+function buildTypedCountryResultView(svc, rawQuery, items, walletConfig) {
+  const selectedSet = new Set(getSelectedAdminCountries(walletConfig).map((c) => c.code));
+  const rows = items.map((m, idx) => {
+    const isSel = selectedSet.has(String(m.code));
+    return [
+      btn(m.display, { callback_data: `adm_add_c|${idx}`, style: "primary" }),
+      btn(isSel ? "✅ Added Top" : "➕ Add to Top", { callback_data: `adm_add_pin_typed|${idx}`, style: isSel ? "success" : "primary" }),
+    ];
+  });
   rows.push([
-    btn("🔍 Search Again", { callback_data: "adm_add_search", style: "primary" }),
-    btn("📋 All Countries", { callback_data: "adm_add_clear_search" }),
+    btn("✏️ Type Another", { callback_data: "adm_add_c|TYPE", style: "success" }),
+    btn("➕ World List", { callback_data: "adm_add_world|0", style: "primary" }),
   ]);
-  rows.push([btn("🔙 Back", { callback_data: `adm_add_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-  return ikb(rows);
+  rows.push([btn("🔙 Back to First Screen", { callback_data: "adm_add_back_first", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  const text = `🌍 <b>Typed Country: "${escapeHtml(rawQuery)}"</b> (${escapeHtml(svc)})\n\nদেশটিতে ক্লিক করে নাম্বার যোগ করুন অথবা <b>➕ Add to Top</b> দিয়ে প্রথম স্ক্রিনের উপরে রেখে দিন:`;
+  return { text, kb: ikb(rows) };
+}
+function adminManageCountriesView(walletConfig) {
+  const selected = getSelectedAdminCountries(walletConfig);
+  const customOnly = (walletConfig.custom_countries || []).filter((c) => c?.code && !selected.some((s) => s.code === String(c.code)));
+  const allShown = [
+    ...selected.map((s) => ({ ...s, kind: "pinned" })),
+    ...customOnly.map((c) => ({ ...getCountryEntryLabel(c.code, walletConfig), kind: "custom" })),
+  ];
+  const rows = [];
+  for (let i = 0; i < allShown.length; i += 2) {
+    rows.push(allShown.slice(i, i + 2).map((c) => btn(c.display, { callback_data: `adm_cty_manage|${c.code}`, style: c.kind === "pinned" ? "success" : "primary" })));
+  }
+  rows.push([
+    btn("✏️ Type Custom Country", { callback_data: "adm_add_country", style: "success" }),
+    btn("➕ কান্ট্রি যোগ (World)", { callback_data: "adm_mgr_world|0", style: "primary" }),
+  ]);
+  rows.push([btn("🔙 Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  const text = allShown.length
+    ? `🌍 <b>Manage Countries (${allShown.length})</b>\n\nযেকোনো দেশে ক্লিক করে নাম/আইকন পরিবর্তন বা রিমুভ করুন, অথবা "কান্ট্রি যোগ" থেকে বিশ্বের দেশ যোগ করুন:`
+    : `🌍 <b>Manage Countries</b>\n<i>এখনো কোনো দেশ যোগ করা নেই। নিচে থেকে "কান্ট্রি যোগ (World)" বা "Type Custom Country" ব্যবহার করুন:</i>`;
+  return { text, kb: ikb(rows) };
 }
 function resolveCountryFlagEid(countryCode, walletConfig = null) {
   const [dialCode] = splitCountryProvider(countryCode);
@@ -1656,6 +1743,7 @@ function adminPanelKb(uid, env, walletConfig) {
   if (isSup || hasPermission(uid, "wallet", env, walletConfig) || hasPermission(uid, "withdraw", env, walletConfig)) {
     m.push(btn("💰 Wallet & Withdraw", { callback_data: "adm_menu_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.wallet, style: "success" }));
     m.push(btn("🎁 Reward Management", { callback_data: "adm_reward_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.dollar, style: "primary" }));
+    m.push(btn("💎 Claim Bonus", { callback_data: "adm_bonus_menu", style: "primary" }));
   }
   if (isSup || hasPermission(uid, "platforms", env, walletConfig)) m.push(btn("🌐 Services (Add/Remove)", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.folder, style: "primary" }));
   if (isSup || hasPermission(uid, "stats", env, walletConfig) || isAdminUser(uid, env, walletConfig)) m.push(btn("👥 User Management", { callback_data: "adm_menu_users", icon_custom_emoji_id: CUSTOM_EMOJIS.users, style: "primary" }));
@@ -3569,19 +3657,64 @@ async function formatProfileStatusMessage(db, uid, walletConfig, platforms) {
     `<b>💳 Saved Wallets:</b>\n${wList.length ? wList.join("\n") : "  <i>None configured</i>"}`
   );
 }
+const CLAIM_BONUS_SCHEMA_V = 3;
 const DEFAULT_BONUS_TIERS = [
-  { required_otps: 200, reward_bdt: 10 },
-  { required_otps: 400, reward_bdt: 20 },
-  { required_otps: 1000, reward_bdt: 80 },
+  { required_otps: 200, reward_bdt: 6 },
+  { required_otps: 600, reward_bdt: 12 },
+  { required_otps: 1200, reward_bdt: 18 },
+  { required_otps: 2000, reward_bdt: 24 },
+  { required_otps: 3000, reward_bdt: 30 },
 ];
+function getBonusTierIcon(idx) {
+  const icons = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
+  return icons[idx] || "🎯";
+}
 function getClaimBonusConfig(walletConfig) {
   const cfg = walletConfig?.claim_bonus || {};
-  const rawTiers = Array.isArray(cfg.tiers) && cfg.tiers.length === 3 ? cfg.tiers : DEFAULT_BONUS_TIERS;
-  const tiers = rawTiers.map((t, i) => ({
-    required_otps: Math.max(1, Math.floor(Number(t?.required_otps || DEFAULT_BONUS_TIERS[i].required_otps))),
-    reward_bdt: Math.max(0, Number(t?.reward_bdt ?? DEFAULT_BONUS_TIERS[i].reward_bdt)),
-  }));
-  return { enabled: cfg.enabled !== false, tiers };
+  const useSaved = Number(cfg.schema_v || 0) >= CLAIM_BONUS_SCHEMA_V && Array.isArray(cfg.tiers) && cfg.tiers.length >= 1;
+  const rawTiers = useSaved ? cfg.tiers.slice(0, 10) : DEFAULT_BONUS_TIERS;
+  const tiers = rawTiers.map((t, i) => {
+    const fb = DEFAULT_BONUS_TIERS[i] || DEFAULT_BONUS_TIERS[DEFAULT_BONUS_TIERS.length - 1];
+    return {
+      required_otps: Math.max(1, Math.floor(Number(t?.required_otps || fb.required_otps))),
+      reward_bdt: Math.max(0, Number(t?.reward_bdt ?? fb.reward_bdt)),
+    };
+  });
+  return { enabled: cfg.enabled !== false, schema_v: CLAIM_BONUS_SCHEMA_V, tiers };
+}
+async function saveClaimBonusConfig(db, walletConfig, cfg) {
+  walletConfig.claim_bonus = { ...cfg, schema_v: CLAIM_BONUS_SCHEMA_V };
+  await db.saveWalletConfig(walletConfig);
+  return walletConfig.claim_bonus;
+}
+function adminBonusSettingsView(walletConfig) {
+  const cfg = getClaimBonusConfig(walletConfig);
+  const rows = [
+    [btn(cfg.enabled ? "🟢 Claim Bonus: ON" : "🔴 Claim Bonus: OFF", { callback_data: "adm_bonus_toggle", style: cfg.enabled ? "success" : "danger" })],
+    ...cfg.tiers.map((t, i) => [btn(`${getBonusTierIcon(i)} Target ${i + 1}: ${t.required_otps} OTPs → ৳${t.reward_bdt.toFixed(2)}`, { callback_data: `adm_bonus_tier|${i}`, style: "primary" })]),
+  ];
+  const manageRow = [];
+  if (cfg.tiers.length < 10) manageRow.push(btn("➕ Add Period", { callback_data: "adm_bonus_add_tier", style: "success" }));
+  if (cfg.tiers.length > 1) manageRow.push(btn("🗑️ Remove Last", { callback_data: "adm_bonus_del_tier", style: "danger" }));
+  if (manageRow.length) rows.push(manageRow);
+  rows.push([btn("⚡ Quick Edit All", { callback_data: "adm_bonus_bulk_edit", style: "primary" }), btn("♻️ Reset Default (5)", { callback_data: "adm_bonus_reset_5" })]);
+  rows.push([btn("🔙 Back", { callback_data: "adm_reward_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  const tierTxt = cfg.tiers.map((t, i) => `• <b>${getBonusTierIcon(i)} Target ${i + 1}:</b> ${t.required_otps} OTPs → <b>৳${t.reward_bdt.toFixed(2)} BDT</b>`).join("\n");
+  const text = `💎 <b>Claim Bonus Settings (${cfg.tiers.length} Periods)</b>\n\n• <b>Status:</b> ${cfg.enabled ? "🟢 ON" : "🔴 OFF"}\n${tierTxt}\n\n<i>যেকোনো Target-এ ট্যাপ করে সহজভাবে OTP বা টাকা পরিবর্তন করুন, অথবা "⚡ Quick Edit All" দিয়ে একসাথে সব সেট করুন:</i>`;
+  return { text, kb: ikb(rows) };
+}
+function adminBonusTierDetailView(walletConfig, idx) {
+  const cfg = getClaimBonusConfig(walletConfig);
+  const safeIdx = Math.max(0, Math.min(cfg.tiers.length - 1, Number(idx || 0)));
+  const t = cfg.tiers[safeIdx];
+  const rows = [
+    [btn(`🎯 Change OTPs (${t.required_otps})`, { callback_data: `adm_bonus_edit_otp|${safeIdx}`, style: "primary" }), btn(`💰 Change Bonus (৳${t.reward_bdt.toFixed(2)})`, { callback_data: `adm_bonus_edit_bdt|${safeIdx}`, style: "success" })],
+    [btn("⚡ Change Both (OTPs + ৳)", { callback_data: `adm_bonus_edit_tier|${safeIdx}`, style: "primary" })],
+  ];
+  if (cfg.tiers.length > 1) rows.push([btn(`🗑️ Delete Target ${safeIdx + 1}`, { callback_data: `adm_bonus_del_idx|${safeIdx}`, style: "danger" })]);
+  rows.push([btn("🔙 Back to All Targets", { callback_data: "adm_bonus_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  const text = `💎 <b>Manage ${getBonusTierIcon(safeIdx)} Target ${safeIdx + 1}/${cfg.tiers.length}</b>\n\n🔑 <b>Required OTPs:</b> <b>${t.required_otps}</b>\n💰 <b>Bonus Reward:</b> <b>৳${t.reward_bdt.toFixed(2)} BDT</b>\n\n<i>নিচের বাটন থেকে যা পরিবর্তন করতে চান সেটিতে ট্যাপ করুন:</i>`;
+  return { text, kb: ikb(rows) };
 }
 function getUserBonusTier(user) {
   if (user?.bonus_tier !== undefined && user?.bonus_tier !== null) return Math.max(0, Math.floor(Number(user.bonus_tier)));
@@ -3597,9 +3730,10 @@ async function formatClaimBonusMessage(db, uid, walletConfig) {
     return "💎 <b>Claim Bonus</b>\n\n🔴 <i>Claim Bonus is currently disabled by Admin.</i>";
   }
   const [user, stats] = await Promise.all([db.getUser(uid), db.getUserProfileStats(uid)]);
+  const totalTiers = cfg.tiers.length;
   const tierIdx = getUserBonusTier(user);
-  if (tierIdx >= cfg.tiers.length) {
-    return "🏆 <b>All Bonus Milestones Completed!</b>\n\nআপনি ৩টি টার্গেটই সম্পন্ন করে সবগুলো বোনাস ক্লেইম করেছেন।";
+  if (tierIdx >= totalTiers) {
+    return `🏆 <b>All Bonus Milestones Completed!</b>\n\nআপনি সবগুলো (${totalTiers}টি) টার্গেট সম্পন্ন করে সব বোনাস ক্লেইম করেছেন।`;
   }
   const cur = cfg.tiers[tierIdx];
   const totalOtps = Math.max(0, Number(stats?.totalOtps || 0));
@@ -3616,7 +3750,7 @@ async function formatClaimBonusMessage(db, uid, walletConfig) {
     ? "✅ <i>Target completed! Press Confirm below to claim.</i>"
     : `<i>Receive <b>${rem}</b> more OTP, then press Confirm.</i>`;
   return (
-    `<blockquote>💎 <b>Claim Bonus — Target ${tierIdx + 1}/3</b></blockquote>\n` +
+    `<blockquote>💎 <b>Claim Bonus — Target ${tierIdx + 1}/${totalTiers}</b></blockquote>\n` +
     `────────────────────\n\n` +
     `🔑 <b>OTP Received:</b> <b>${totalOtps}</b>\n` +
     `🎯 <b>Required:</b> <b>${cur.required_otps}</b>\n` +
@@ -4417,9 +4551,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       }
       const [u, stats] = await Promise.all([db.getUser(uid), db.getUserProfileStats(uid)]);
       if (!u) return new Response("OK");
+      const totalTiers = cfg.tiers.length;
       const tierIdx = getUserBonusTier(u);
-      if (tierIdx >= cfg.tiers.length) {
-        await tg.safeEditMessage(chatId, msgId, "🏆 <b>All Bonus Milestones Completed!</b>\n\nআপনি ৩টি টার্গেটই সম্পন্ন করে সবগুলো বোনাস ক্লেইম করেছেন।");
+      if (tierIdx >= totalTiers) {
+        await tg.safeEditMessage(chatId, msgId, `🏆 <b>All Bonus Milestones Completed!</b>\n\nআপনি সবগুলো (${totalTiers}টি) টার্গেট সম্পন্ন করে সব বোনাস ক্লেইম করেছেন।`);
         await tg.sendMessage(chatId, "💎 Bonus feature completed for your account!", { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), false, globalThis._appOrigin, uid) });
         return new Response("OK");
       }
@@ -4434,11 +4569,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       u.balance = Number(((u.balance || 0) + cur.reward_bdt).toFixed(4));
       u.bonus_total_earned = Number(((u.bonus_total_earned || 0) + cur.reward_bdt).toFixed(2));
       await db.saveUser(uid, u);
-      if (u.bonus_tier >= cfg.tiers.length) {
-        await tg.safeEditMessage(chatId, msgId, `🎉 <b>Final Bonus Claimed (Target 3/3)!</b>\n\n💰 <b>Added:</b> +${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)}\n💵 <b>New Balance:</b> ${fmtDualCurrency(u.balance, uCur, walletConfig)}\n\n🏆 <i>All 3 targets completed!</i>`);
-        await tg.sendMessage(chatId, "🏆 অভিনন্দন! আপনি ৩টি টার্গেটই কমপ্লিট করেছেন!", { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), false, globalThis._appOrigin, uid) });
+      if (u.bonus_tier >= totalTiers) {
+        await tg.safeEditMessage(chatId, msgId, `🎉 <b>Final Bonus Claimed (Target ${tierIdx + 1}/${totalTiers})!</b>\n\n💰 <b>Added:</b> +${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)}\n💵 <b>New Balance:</b> ${fmtDualCurrency(u.balance, uCur, walletConfig)}\n\n🏆 <i>All ${totalTiers} targets completed!</i>`);
+        await tg.sendMessage(chatId, `🏆 অভিনন্দন! আপনি ${totalTiers}টি টার্গেটই কমপ্লিট করেছেন!`, { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), false, globalThis._appOrigin, uid) });
       } else {
-        await tg.safeEditMessage(chatId, msgId, `🎉 <b>Bonus Claimed (Target ${tierIdx + 1}/3)!</b>\n\n💰 <b>Added:</b> +${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)}\n💵 <b>New Balance:</b> ${fmtDualCurrency(u.balance, uCur, walletConfig)}`, ikb([[btn(`🎯 Next Target (${u.bonus_tier + 1}/3)`, { callback_data: "refresh_claim_bonus", style: "success" })]]));
+        await tg.safeEditMessage(chatId, msgId, `🎉 <b>Bonus Claimed (Target ${tierIdx + 1}/${totalTiers})!</b>\n\n💰 <b>Added:</b> +${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)}\n💵 <b>New Balance:</b> ${fmtDualCurrency(u.balance, uCur, walletConfig)}`, ikb([[btn(`🎯 Next Target (${u.bonus_tier + 1}/${totalTiers})`, { callback_data: "refresh_claim_bonus", style: "success" })]]));
       }
     } else if (data === "start_live_support") {
       const u = await db.getUser(uid); if (u) { u.pending_action = { action: "live_support" }; await db.saveUser(uid, u); }
@@ -4848,25 +4983,84 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         ]);
         await tg.safeEditMessage(chatId, msgId, "🎁 <b>Reward Management</b>\n\nSet global service rewards, VIP user rewards, Claim Bonus, or referral commission %:", kb);
       } else if (data === "adm_bonus_menu") {
-        const cfg = getClaimBonusConfig(walletConfig);
-        const icons = ["🥇 Target 1", "🥈 Target 2", "🥉 Target 3"];
-        const kb = ikb([
-          [btn(cfg.enabled ? "🟢 Claim Bonus: ON" : "🔴 Claim Bonus: OFF", { callback_data: "adm_bonus_toggle", style: cfg.enabled ? "success" : "danger" })],
-          ...cfg.tiers.map((t, i) => [btn(`${icons[i]}: ${t.required_otps} OTPs → ৳${t.reward_bdt.toFixed(2)}`, { callback_data: `adm_bonus_edit_tier|${i}`, style: "primary" })]),
-          [btn("🔙 Back", { callback_data: "adm_reward_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
-        ]);
-        const tierTxt = cfg.tiers.map((t, i) => `• <b>${icons[i]}:</b> ${t.required_otps} OTPs → <b>৳${t.reward_bdt.toFixed(2)} BDT</b>`).join("\n");
-        await tg.safeEditMessage(chatId, msgId, `💎 <b>Claim Bonus Settings (3 Targets)</b>\n\n• <b>Status:</b> ${cfg.enabled ? "🟢 ON" : "🔴 OFF"}\n${tierTxt}\n\n<i>Tap any target below to change its OTPs &amp; BDT reward:</i>`, kb);
+        const view = adminBonusSettingsView(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
       } else if (data === "adm_bonus_toggle") {
         const cfg = getClaimBonusConfig(walletConfig);
-        walletConfig.claim_bonus = { enabled: !cfg.enabled, tiers: cfg.tiers };
-        await db.saveWalletConfig(walletConfig);
-        await tg.safeEditMessage(chatId, msgId, `✅ Claim Bonus is now <b>${walletConfig.claim_bonus.enabled ? "ON" : "OFF"}</b>.`, ikb([[btn("💎 Bonus Settings", { callback_data: "adm_bonus_menu" })]]));
-      } else if (data.startsWith("adm_bonus_edit_tier|")) {
+        cfg.enabled = !cfg.enabled;
+        await saveClaimBonusConfig(db, walletConfig, cfg);
+        const view = adminBonusSettingsView(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data === "adm_bonus_add_tier") {
+        const cfg = getClaimBonusConfig(walletConfig);
+        if (cfg.tiers.length >= 10) {
+          await tg.sendMessage(chatId, "⚠️ Maximum 10 bonus periods allowed.");
+          return new Response("OK");
+        }
+        const u = await db.getUser(uid);
+        if (u) { u.pending_action = { action: "adm_bonus_add_tier" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `➕ Send <b>Required OTPs</b> and <b>Reward (BDT)</b> for new <b>Target ${cfg.tiers.length + 1}</b>:\n\nExample: <code>4000 40</code>\n\nSend /cancel to abort.`);
+      } else if (data === "adm_bonus_del_tier") {
+        const cfg = getClaimBonusConfig(walletConfig);
+        if (cfg.tiers.length <= 1) {
+          await tg.sendMessage(chatId, "⚠️ Minimum 1 bonus period is required.");
+          return new Response("OK");
+        }
+        cfg.tiers.pop();
+        await saveClaimBonusConfig(db, walletConfig, cfg);
+        const view = adminBonusSettingsView(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data === "adm_bonus_reset_5") {
+        const cfg = getClaimBonusConfig(walletConfig);
+        await saveClaimBonusConfig(db, walletConfig, { enabled: cfg.enabled, tiers: DEFAULT_BONUS_TIERS.map((t) => ({ ...t })) });
+        const view = adminBonusSettingsView(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data === "adm_bonus_bulk_edit") {
+        const cfg = getClaimBonusConfig(walletConfig);
+        const curExample = cfg.tiers.map((t) => `${t.required_otps} ${t.reward_bdt}`).join("\n");
+        const u = await db.getUser(uid);
+        if (u) { u.pending_action = { action: "adm_bonus_bulk_edit" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `⚡ <b>Quick Edit All Periods</b>\n\nপ্রতিটি লাইনে <code>OTPs Bonus</code> লিখে সেন্ড করুন (১ থেকে ১০টি লাইন):\n\n<pre>${curExample}</pre>\n\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_bonus_tier|")) {
         const idx = parseInt(data.split("|")[1], 10);
+        const view = adminBonusTierDetailView(walletConfig, isNaN(idx) ? 0 : idx);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_bonus_del_idx|")) {
+        const cfg = getClaimBonusConfig(walletConfig);
+        if (cfg.tiers.length <= 1) {
+          await tg.sendMessage(chatId, "⚠️ Minimum 1 bonus period is required.");
+          return new Response("OK");
+        }
+        const rawIdx = parseInt(data.split("|")[1], 10);
+        const idx = Math.max(0, Math.min(cfg.tiers.length - 1, isNaN(rawIdx) ? 0 : rawIdx));
+        cfg.tiers.splice(idx, 1);
+        await saveClaimBonusConfig(db, walletConfig, cfg);
+        const view = adminBonusSettingsView(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_bonus_edit_otp|")) {
+        const cfg = getClaimBonusConfig(walletConfig);
+        const rawIdx = parseInt(data.split("|")[1], 10);
+        const idx = Math.max(0, Math.min(cfg.tiers.length - 1, isNaN(rawIdx) ? 0 : rawIdx));
+        const curTier = cfg.tiers[idx];
+        const u = await db.getUser(uid);
+        if (u) { u.pending_action = { action: "adm_bonus_edit_otp", tier_idx: idx }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `🎯 Send new <b>Required OTPs</b> for <b>Target ${idx + 1}</b> (Current: <b>${curTier.required_otps}</b>):\n\nExample: <code>300</code>\n\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_bonus_edit_bdt|")) {
+        const cfg = getClaimBonusConfig(walletConfig);
+        const rawIdx = parseInt(data.split("|")[1], 10);
+        const idx = Math.max(0, Math.min(cfg.tiers.length - 1, isNaN(rawIdx) ? 0 : rawIdx));
+        const curTier = cfg.tiers[idx];
+        const u = await db.getUser(uid);
+        if (u) { u.pending_action = { action: "adm_bonus_edit_bdt", tier_idx: idx }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `💰 Send new <b>Bonus Amount (BDT)</b> for <b>Target ${idx + 1}</b> (Current: <b>৳${curTier.reward_bdt.toFixed(2)}</b>):\n\nExample: <code>15</code>\n\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_bonus_edit_tier|")) {
+        const cfg = getClaimBonusConfig(walletConfig);
+        const rawIdx = parseInt(data.split("|")[1], 10);
+        const idx = Math.max(0, Math.min(cfg.tiers.length - 1, isNaN(rawIdx) ? 0 : rawIdx));
+        const curTier = cfg.tiers[idx];
         const u = await db.getUser(uid);
         if (u) { u.pending_action = { action: "adm_bonus_edit_tier", tier_idx: idx }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, `🎯 Send <b>Required OTPs</b> and <b>Reward (BDT)</b> for <b>Target ${idx + 1}</b> (separated by space):\n\nExample: <code>200 10</code> or <code>400 20</code> or <code>1000 80</code>\n\nSend /cancel to abort.`);
+        await tg.sendMessage(chatId, `⚡ Edit <b>Target ${idx + 1}</b> (Current: <b>${curTier.required_otps} OTPs → ৳${curTier.reward_bdt.toFixed(2)}</b>)\n\nSend <b>OTPs Bonus</b> (e.g. <code>200 6</code>) or send only <b>OTPs</b> (e.g. <code>200</code>).\n\nSend /cancel to abort.`);
       } else if (data === "adm_set_ref_pct") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_ref_pct" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `👥 Enter new <b>Referral Commission %</b> (current: <b>${Number(walletConfig.referral_percent ?? 5)}%</b>, e.g. <code>5</code>):\n\nSend /cancel to abort.`);
@@ -4988,16 +5182,16 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.sendMessage(chatId, `⏳ Enter new <b>Number Hold Time</b> in minutes (current: <b>${Math.round(getHoldSeconds(walletConfig) / 60)}M</b>, e.g. <code>30</code> or <code>60</code>):\n\nSend /cancel to abort.`);
       }
       else if (data === "adm_countries_menu") {
-        const saved = walletConfig.custom_countries || [];
-        const rows = saved.map((c) => {
-          const lbl = c.name && /[^\x00-\x7F]/.test(c.name) ? c.name : getCountryButtonLabel(c.code);
-          const suffix = /^\d+$/.test(String(c.code)) ? ` (+${c.code})` : "";
-          return [btn(`${lbl}${suffix}`, { callback_data: `adm_cty_manage|${c.code}`, style: "primary" })];
-        });
-        rows.push([btn("➕ Add Country", { callback_data: "adm_add_country", style: "success" })]);
-        rows.push([btn("🔙 Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-        const txt = saved.length ? `🌍 <b>Saved Countries (${saved.length})</b>\nTap any country to edit or delete:` : "🌍 <b>Saved Countries</b>\n<i>No custom countries saved yet. Add one below!</i>";
-        await tg.safeEditMessage(chatId, msgId, txt, ikb(rows));
+        const view = adminManageCountriesView(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_mgr_world|")) {
+        const reqPage = parseInt(data.split("|")[1], 10) || 0;
+        const catalog = getWorldCountriesCatalog(walletConfig);
+        const view = buildWorldCountriesPickerView("manage", "", "", catalog, reqPage, walletConfig);
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        u.add_num_ctx = { mode: "manage", svc: "", prov: "", codes: view.codes, worldPage: view.curPage, searchQuery: "" };
+        await db.saveUser(uid, u);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
       } else if (data.startsWith("adm_cty_manage|")) {
         const code = data.slice("adm_cty_manage|".length);
         const cObj = (walletConfig.custom_countries || []).find((c) => String(c.code) === String(code));
@@ -5019,8 +5213,12 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data.startsWith("adm_del_country|")) {
         const code = data.slice("adm_del_country|".length);
         walletConfig.custom_countries = (walletConfig.custom_countries || []).filter((c) => String(c.code) !== String(code));
+        if (Array.isArray(walletConfig.selected_add_countries)) {
+          walletConfig.selected_add_countries = walletConfig.selected_add_countries.filter((c) => String(c) !== String(code));
+        }
         await db.saveWalletConfig(walletConfig);
-        await tg.safeEditMessage(chatId, msgId, `✅ Removed country <code>${escapeHtml(code)}</code>.`, ikb([[btn("🌍 Saved Countries", { callback_data: "adm_countries_menu" })]]));
+        const view = adminManageCountriesView(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, `✅ Removed country <code>${escapeHtml(code)}</code>.\n\n${view.text}`, view.kb);
       }
       else if (data === "adm_menu_stats") await tg.safeEditMessage(chatId, msgId, "📊 <b>Traffic & Stats</b>", ikb([[btn("📊 Stats", { callback_data: "adm_stats" }), btn("🔍 Search User", { callback_data: "adm_search_user" })], [btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" }), btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       else if (data === "adm_traffic_speed_menu") {
@@ -5778,91 +5976,104 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, `📦 <b>Select Provider for ${escapeHtml(svc)}:</b>`, ikb(rows));
       } else if (data.startsWith("adm_add_prov|")) {
         const [, svc, prov] = data.split("|");
-        const merged = getAddCountryCandidates(walletConfig);
-        const favCount = merged.filter((c) => c.fav).length;
+        const view = buildAddCountryFirstScreen(svc, prov || "", walletConfig, false);
         const u = await ensureAdminUserRecord(db, uid, call.from);
-        u.add_num_ctx = { svc, prov: prov || "", codes: merged.map((c) => c.code), page: 0, favMode: false, searchQuery: "" };
+        u.add_num_ctx = { mode: "add", svc, prov: prov || "", codes: view.codes, removeMode: false, worldPage: 0, searchQuery: "", typedItems: null };
         await db.saveUser(uid, u);
-        const { kb, curPage, totalPages } = buildAddCountryKeyboard(svc, merged, 0, false, favCount);
-        await tg.safeEditMessage(chatId, msgId, `🌍 <b>Select Country for ${escapeHtml(svc)}</b>${prov ? ` (${escapeHtml(prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries • ⭐ ${favCount} Favorites</i>`, kb);
-      } else if (data.startsWith("adm_add_p|")) {
-        const reqPage = parseInt(data.split("|")[1], 10) || 0;
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data === "adm_add_back_first") {
         const u = await ensureAdminUserRecord(db, uid, call.from);
         const ac = u.add_num_ctx || {};
         if (!ac.svc) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
-        const merged = getAddCountryCandidates(walletConfig);
-        const favMode = Boolean(ac.favMode), favCount = merged.filter((c) => c.fav).length;
-        u.add_num_ctx = { svc: ac.svc, prov: ac.prov || "", codes: merged.map((c) => c.code), page: reqPage, favMode, searchQuery: "" };
+        if (u.pending_action?.action === "adm_world_search" || u.pending_action?.action === "adm_add_cty_type") u.pending_action = null;
+        const view = buildAddCountryFirstScreen(ac.svc, ac.prov || "", walletConfig, false);
+        u.add_num_ctx = { mode: "add", svc: ac.svc, prov: ac.prov || "", codes: view.codes, removeMode: false, worldPage: 0, searchQuery: "", typedItems: null };
         await db.saveUser(uid, u);
-        const { kb, curPage, totalPages } = buildAddCountryKeyboard(ac.svc, merged, reqPage, favMode, favCount);
-        const hdr = favMode
-          ? `⭐ <b>Pin / Favorite Countries (${escapeHtml(ac.svc)})</b>\n<i>Tap any country below to add/remove Favorite • Page ${curPage + 1}/${totalPages}</i>`
-          : `🌍 <b>Select Country for ${escapeHtml(ac.svc)}</b>${ac.prov ? ` (${escapeHtml(ac.prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries • ⭐ ${favCount} Favorites</i>`;
-        await tg.safeEditMessage(chatId, msgId, hdr, kb);
-      } else if (data === "adm_add_search") {
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data === "adm_add_remove_mode") {
         const u = await ensureAdminUserRecord(db, uid, call.from);
         const ac = u.add_num_ctx || {};
         if (!ac.svc) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
-        u.pending_action = { action: "adm_add_cty_search", service: ac.svc, provider: ac.prov || "" };
+        const nextRm = !ac.removeMode;
+        const view = buildAddCountryFirstScreen(ac.svc, ac.prov || "", walletConfig, nextRm);
+        u.add_num_ctx = { ...ac, mode: "add", codes: view.codes, removeMode: nextRm };
         await db.saveUser(uid, u);
-        await tg.sendMessage(chatId, `🔍 <b>Search Country for ${escapeHtml(ac.svc)}</b>\n\nকান্ট্রি কোড বা দেশের নাম লিখে পাঠান:\n• <code>52</code> (Mexico)\n• <code>880</code> (Bangladesh)\n• <code>Mexico</code> বা <code>Nigeria</code>\n\nবাতিল করতে /cancel লিখুন।`);
-      } else if (data === "adm_add_clear_search") {
-        const u = await ensureAdminUserRecord(db, uid, call.from);
-        const ac = u.add_num_ctx || {};
-        if (!ac.svc) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
-        const merged = getAddCountryCandidates(walletConfig);
-        const favCount = merged.filter((c) => c.fav).length;
-        if (u.pending_action?.action === "adm_add_cty_search") u.pending_action = null;
-        u.add_num_ctx = { svc: ac.svc, prov: ac.prov || "", codes: merged.map((c) => c.code), page: 0, favMode: false, searchQuery: "" };
-        await db.saveUser(uid, u);
-        const { kb, curPage, totalPages } = buildAddCountryKeyboard(ac.svc, merged, 0, false, favCount);
-        await tg.safeEditMessage(chatId, msgId, `🌍 <b>Select Country for ${escapeHtml(ac.svc)}</b>${ac.prov ? ` (${escapeHtml(ac.prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries • ⭐ ${favCount} Favorites</i>`, kb);
-      } else if (data === "adm_add_fav_mode") {
-        const u = await ensureAdminUserRecord(db, uid, call.from);
-        const ac = u.add_num_ctx || {};
-        if (!ac.svc) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
-        const nextFavMode = !ac.favMode;
-        const merged = getAddCountryCandidates(walletConfig);
-        const favCount = merged.filter((c) => c.fav).length;
-        const nextPage = nextFavMode ? (ac.page || 0) : 0;
-        u.add_num_ctx = { svc: ac.svc, prov: ac.prov || "", codes: merged.map((c) => c.code), page: nextPage, favMode: nextFavMode, searchQuery: "" };
-        await db.saveUser(uid, u);
-        const { kb, curPage, totalPages } = buildAddCountryKeyboard(ac.svc, merged, nextPage, nextFavMode, favCount);
-        const hdr = nextFavMode
-          ? `⭐ <b>Pin / Favorite Countries (${escapeHtml(ac.svc)})</b>\n<i>যেকোনো দেশে ট্যাপ করে Favorite (⭐) করুন/সরান • Page ${curPage + 1}/${totalPages}</i>`
-          : `🌍 <b>Select Country for ${escapeHtml(ac.svc)}</b>${ac.prov ? ` (${escapeHtml(ac.prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries • ⭐ ${favCount} Favorites</i>`;
-        await tg.safeEditMessage(chatId, msgId, hdr, kb);
-      } else if (data.startsWith("adm_add_fav|")) {
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_add_unpin|")) {
         const idx = parseInt(data.split("|")[1], 10);
         const u = await ensureAdminUserRecord(db, uid, call.from);
         const ac = u.add_num_ctx || {};
         const ccode = String(ac.codes?.[idx] || "").trim();
         if (!ac.svc || !ccode) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
-        if (!Array.isArray(walletConfig.favorite_countries)) walletConfig.favorite_countries = [];
-        const curFavs = walletConfig.favorite_countries.map(String);
-        const pos = curFavs.indexOf(ccode);
-        if (pos >= 0) curFavs.splice(pos, 1);
-        else curFavs.unshift(ccode);
-        walletConfig.favorite_countries = curFavs;
+        walletConfig.selected_add_countries = (walletConfig.selected_add_countries || []).map(String).filter((c) => c !== ccode);
         await db.saveWalletConfig(walletConfig);
-        const merged = getAddCountryCandidates(walletConfig);
-        if (ac.searchQuery) {
-          const matches = searchAddCountries(merged, ac.searchQuery);
-          u.add_num_ctx = { ...ac, codes: matches.map((m) => m.code) };
-          await db.saveUser(uid, u);
-          await tg.safeEditMessage(chatId, msgId, `🔍 <b>Search Results for "${escapeHtml(ac.searchQuery)}"</b> (${escapeHtml(ac.svc)})\n\nদেশটি সিলেক্ট করে নাম্বার যোগ করুন অথবা <b>⭐ Favorite</b> করে পিন করে রাখুন:`, buildAddSearchResultKeyboard(ac.svc, matches));
+        const view = buildAddCountryFirstScreen(ac.svc, ac.prov || "", walletConfig, Boolean(ac.removeMode));
+        u.add_num_ctx = { ...ac, mode: "add", codes: view.codes, removeMode: view.codes.length ? Boolean(ac.removeMode) : false };
+        await db.saveUser(uid, u);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_add_world|")) {
+        const reqPage = parseInt(data.split("|")[1], 10) || 0;
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        if (!ac.svc) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+        const catalog = getWorldCountriesCatalog(walletConfig);
+        const view = buildWorldCountriesPickerView("add", ac.svc, ac.prov || "", catalog, reqPage, walletConfig);
+        u.add_num_ctx = { mode: "add", svc: ac.svc, prov: ac.prov || "", codes: view.codes, worldPage: view.curPage, searchQuery: "", typedItems: null };
+        await db.saveUser(uid, u);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data === "adm_world_search") {
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        if (ac.mode !== "manage" && !ac.svc) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please try again.", ikb([[btn("👑 Admin Panel", { callback_data: "adm_panel" })]])); return new Response("OK"); }
+        u.pending_action = { action: "adm_world_search", mode: ac.mode === "manage" ? "manage" : "add", service: ac.svc || "", provider: ac.prov || "" };
+        await db.saveUser(uid, u);
+        await tg.sendMessage(chatId, `🔍 <b>Search World Countries</b>\n\nযে দেশটি খুঁজে উপরে যোগ করতে চান তার নাম বা কোড লিখুন (যেমন <code>Italy</code>, <code>France</code>, <code>880</code>):\n\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_world_pick|")) {
+        const idx = parseInt(data.split("|")[1], 10);
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        const mode = ac.mode === "manage" ? "manage" : "add";
+        const ccode = String(ac.codes?.[idx] || "").trim();
+        if (!ccode || (mode === "add" && !ac.svc)) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please try again.", ikb([[btn("👑 Admin Panel", { callback_data: "adm_panel" })]])); return new Response("OK"); }
+        if (!Array.isArray(walletConfig.selected_add_countries)) walletConfig.selected_add_countries = [];
+        const curList = walletConfig.selected_add_countries.map(String);
+        const pos = curList.indexOf(ccode);
+        const entry = getCountryEntryLabel(ccode, walletConfig);
+        let note = "";
+        if (pos >= 0) {
+          curList.splice(pos, 1);
+          note = `🗑️ <b>${escapeHtml(entry.display)}</b> প্রথম স্ক্রিন থেকে সরানো হয়েছে।`;
         } else {
-          const favCount = merged.filter((c) => c.fav).length;
-          const favMode = Boolean(ac.favMode);
-          const reqPage = Number(ac.page || 0);
-          u.add_num_ctx = { svc: ac.svc, prov: ac.prov || "", codes: merged.map((c) => c.code), page: reqPage, favMode, searchQuery: "" };
-          await db.saveUser(uid, u);
-          const { kb, curPage, totalPages } = buildAddCountryKeyboard(ac.svc, merged, reqPage, favMode, favCount);
-          const hdr = favMode
-            ? `⭐ <b>Pin / Favorite Countries (${escapeHtml(ac.svc)})</b>\n<i>যেকোনো দেশে ট্যাপ করে Favorite (⭐) করুন/সরান • Page ${curPage + 1}/${totalPages}</i>`
-            : `🌍 <b>Select Country for ${escapeHtml(ac.svc)}</b>${ac.prov ? ` (${escapeHtml(ac.prov)})` : ""}\n<i>Page ${curPage + 1}/${totalPages} • ${merged.length} Countries • ⭐ ${favCount} Favorites</i>`;
-          await tg.safeEditMessage(chatId, msgId, hdr, kb);
+          curList.push(ccode);
+          note = `✅ <b>${escapeHtml(entry.display)}</b> প্রথম স্ক্রিনে যোগ করা হয়েছে!`;
         }
+        walletConfig.selected_add_countries = curList;
+        await db.saveWalletConfig(walletConfig);
+        const allWorld = getWorldCountriesCatalog(walletConfig);
+        const catalog = ac.searchQuery ? searchAddCountries(allWorld, ac.searchQuery) : allWorld;
+        const reqPage = ac.searchQuery ? 0 : Number(ac.worldPage || 0);
+        const view = buildWorldCountriesPickerView(mode, ac.svc || "", ac.prov || "", catalog, reqPage, walletConfig, note, ac.searchQuery || "");
+        u.add_num_ctx = { ...ac, mode, codes: view.codes, worldPage: view.curPage };
+        await db.saveUser(uid, u);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_add_pin_typed|")) {
+        const idx = parseInt(data.split("|")[1], 10);
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        const ccode = String(ac.codes?.[idx] || "").trim();
+        const item = Array.isArray(ac.typedItems) ? ac.typedItems[idx] : null;
+        if (!ac.svc || !ccode) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+        if (item?.isCustom) upsertCustomCountryConfig(walletConfig, ccode, item.customName || ccode, item.iconId || "");
+        if (!Array.isArray(walletConfig.selected_add_countries)) walletConfig.selected_add_countries = [];
+        const curList = walletConfig.selected_add_countries.map(String);
+        const pos = curList.indexOf(ccode);
+        if (pos >= 0) curList.splice(pos, 1);
+        else curList.push(ccode);
+        walletConfig.selected_add_countries = curList;
+        await db.saveWalletConfig(walletConfig);
+        const items = (ac.typedItems || []).map((t) => ({ ...t, ...getCountryEntryLabel(t.code, walletConfig) }));
+        const view = buildTypedCountryResultView(ac.svc, ac.searchQuery || ccode, items, walletConfig);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
       } else if (data.startsWith("adm_add_c|")) {
         const key = data.split("|")[1];
         const u = await ensureAdminUserRecord(db, uid, call.from);
@@ -5871,12 +6082,18 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         if (key === "TYPE") {
           u.pending_action = { action: "adm_add_cty_type", service: ac.svc, provider: ac.prov || "" };
           await db.saveUser(uid, u);
-          await tg.sendMessage(chatId, `✏️ Type a <b>Country Name</b> or <b>Code</b> for <b>${escapeHtml(ac.svc)}</b>:\n\n• <code>🇮🇹 Italy</code>\n• <code>Italy VIP</code>\n• <code>324 | 🇮🇹 Italy</code>\n• <code>880</code>\n\nSend /cancel to abort.`);
+          await tg.sendMessage(chatId, `✏️ <b>Type Country Name or Code</b> for <b>${escapeHtml(ac.svc)}</b>:\n\n• <code>Italy</code> বা <code>🇮🇹 Italy</code>\n• <code>Bangladesh</code> বা <code>880</code>\n• <code>Italy VIP</code>\n• <code>39 | 🇮🇹 Italy</code>\n\nSend /cancel to abort.`);
         } else {
-          const ccode = key === "AUTO" ? "AUTO" : (ac.codes?.[parseInt(key, 10)] || "AUTO");
+          const idx = parseInt(key, 10);
+          const item = Array.isArray(ac.typedItems) && !isNaN(idx) ? ac.typedItems[idx] : null;
+          const ccode = key === "AUTO" ? "AUTO" : (ac.codes?.[idx] || "AUTO");
+          if (item?.isCustom && ccode !== "AUTO") {
+            upsertCustomCountryConfig(walletConfig, ccode, item.customName || ccode, item.iconId || "");
+            await db.saveWalletConfig(walletConfig);
+          }
           u.pending_action = { action: "add_numbers_upload", service: ac.svc, provider: ac.prov || "", country: ccode };
           await db.saveUser(uid, u);
-          const cLabel = ccode && ccode !== "AUTO" ? `${getCountryDisplayName(ccode)} (+${ccode})` : "Auto-Detect";
+          const cLabel = ccode && ccode !== "AUTO" ? getCountryEntryLabel(ccode, walletConfig).display : "Auto-Detect";
           const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
           await tg.sendMessage(chatId, `📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(ac.svc)}</b> [${escapeHtml(cLabel)}]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`);
         }
@@ -6259,50 +6476,56 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     } catch (err) {
       await tg.sendMessage(chatId, `❌ <b>Add Numbers Failed:</b> <code>${escapeHtml(err?.message || String(err))}</code>`);
     }
-  } else if ((pa.action === "adm_add_country" || pa.action === "adm_add_cty_type") && isAdminUser(uid, env, walletConfig)) {
-    const hasPipe = text.includes("|");
-    let code = "", name = "";
-    if (hasPipe) {
-      const [rawCode, rawName] = text.split("|").map((s) => s.trim());
-      const digits = rawCode.replace(/[^\d]/g, "");
-      code = digits && /^\+?\d+$/.test(rawCode) ? digits : rawCode.replace(/[^a-zA-Z0-9#_-]/g, "_").replace(/^_+|_+$/g, "").slice(0, 32);
-      name = rawName || getCountryDisplayName(code);
-    } else if (/^\+?\d+$/.test(text.trim())) {
-      code = text.trim().replace(/[^\d]/g, "");
-      name = getCountryDisplayName(code);
-    } else {
-      name = text.trim();
-      code = name.replace(/[^a-zA-Z0-9#_-]/g, "_").replace(/^_+|_+$/g, "").slice(0, 32) || `cty_${nowTs()}`;
-    }
+  } else if (pa.action === "adm_add_country" && isAdminUser(uid, env, walletConfig)) {
+    const { code, name, iconId } = parseTypedCountryInput(text, msg.entities);
     if (!code) { await tg.sendMessage(chatId, "❌ Invalid country name or code. Try again or /cancel."); return new Response("OK"); }
-    const iconId = (msg.entities || []).find((e) => e.type === "custom_emoji")?.custom_emoji_id || "";
-    if (!Array.isArray(walletConfig.custom_countries)) walletConfig.custom_countries = [];
-    const existingC = walletConfig.custom_countries.find((c) => String(c.code) === code);
-    if (existingC) { existingC.name = name; if (iconId) existingC.icon_id = iconId; }
-    else walletConfig.custom_countries.push({ code, name, ...(iconId ? { icon_id: iconId } : {}) });
-    COUNTRY_MAP[code] = name;
+    upsertCustomCountryConfig(walletConfig, code, name, iconId);
+    if (!Array.isArray(walletConfig.selected_add_countries)) walletConfig.selected_add_countries = [];
+    if (!walletConfig.selected_add_countries.map(String).includes(String(code))) walletConfig.selected_add_countries.push(String(code));
     await db.saveWalletConfig(walletConfig);
-    if (pa.action === "adm_add_country") {
-      u.pending_action = null; await db.saveUser(uid, u);
-      await tg.sendMessage(chatId, `✅ Saved country: <b>${escapeHtml(name)}</b>`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
-    } else {
-      u.pending_action = { action: "add_numbers_upload", service: pa.service, provider: pa.provider || "", country: code };
-      await db.saveUser(uid, u);
-      await tg.sendMessage(chatId, `✅ Country set to <b>${escapeHtml(name)}</b>.\n\n📤 Now upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(pa.service)}</b>:`);
-    }
-  } else if (pa.action === "adm_add_cty_search" && isAdminUser(uid, env, walletConfig)) {
+    u.pending_action = null; await db.saveUser(uid, u);
+    const view = adminManageCountriesView(walletConfig);
+    await tg.sendMessage(chatId, `✅ Saved & added country: <b>${escapeHtml(name)}</b>\n\n${view.text}`, { reply_markup: view.kb });
+  } else if (pa.action === "adm_add_cty_type" && isAdminUser(uid, env, walletConfig)) {
     const qRaw = text.trim();
-    if (!qRaw) { await tg.sendMessage(chatId, "❌ Send a country code (e.g. <code>52</code>) or name (e.g. <code>Mexico</code>), or /cancel."); return new Response("OK"); }
-    const all = getAddCountryCandidates(walletConfig);
-    const matches = searchAddCountries(all, qRaw);
-    if (!matches.length) {
-      await tg.sendMessage(chatId, `⚠️ No country matched "<b>${escapeHtml(qRaw)}</b>".\n\nআবার কোড বা নাম লিখুন অথবা <b>All Countries</b> চাপুন:`, { reply_markup: ikb([[btn("📋 All Countries", { callback_data: "adm_add_clear_search", style: "primary" }), btn("✏️ Type Custom", { callback_data: "adm_add_c|TYPE" })]]) });
+    if (!qRaw) { await tg.sendMessage(chatId, "❌ Country name বা code লিখুন অথবা /cancel দিন।"); return new Response("OK"); }
+    const worldCatalog = getWorldCountriesCatalog(walletConfig);
+    const matches = qRaw.includes("|") ? [] : searchAddCountries(worldCatalog, qRaw);
+    const items = matches.map((m) => ({ code: m.code, display: m.display, isCustom: false }));
+    if (qRaw.includes("|") || !items.length) {
+      const parsed = parseTypedCountryInput(qRaw, msg.entities);
+      if (parsed.code) {
+        const suf = /^\d+$/.test(parsed.code) ? ` (+${parsed.code})` : "";
+        const disp = /[^\x00-\x7F]/.test(parsed.name) ? `${parsed.name}${suf}` : `🌍 ${parsed.name}${suf}`;
+        if (!items.some((x) => x.code === parsed.code)) {
+          items.unshift({ code: parsed.code, display: disp, isCustom: !BASE_WORLD_CODES.has(parsed.code), customName: parsed.name, iconId: parsed.iconId });
+        }
+      }
+    }
+    if (!items.length) {
+      await tg.sendMessage(chatId, "❌ Invalid country name or code. Try again or /cancel.");
       return new Response("OK");
     }
     u.pending_action = null;
-    u.add_num_ctx = { svc: pa.service, prov: pa.provider || "", codes: matches.map((m) => m.code), page: 0, favMode: false, searchQuery: qRaw };
+    u.add_num_ctx = { mode: "typed", svc: pa.service, prov: pa.provider || "", codes: items.map((x) => x.code), typedItems: items, searchQuery: qRaw };
     await db.saveUser(uid, u);
-    await tg.sendMessage(chatId, `🔍 <b>Search Results for "${escapeHtml(qRaw)}"</b> (${escapeHtml(pa.service)})\n\nকাঙ্ক্ষিত দেশটিতে ক্লিক করে নাম্বার যোগ করুন অথবা <b>⭐ Favorite</b> করে পিন করে রাখুন:`, { reply_markup: buildAddSearchResultKeyboard(pa.service, matches) });
+    const view = buildTypedCountryResultView(pa.service, qRaw, items, walletConfig);
+    await tg.sendMessage(chatId, view.text, { reply_markup: view.kb });
+  } else if (pa.action === "adm_world_search" && isAdminUser(uid, env, walletConfig)) {
+    const qRaw = text.trim();
+    if (!qRaw) { await tg.sendMessage(chatId, "❌ দেশ খুঁজতে নাম বা কোড লিখুন অথবা /cancel দিন।"); return new Response("OK"); }
+    const worldCatalog = getWorldCountriesCatalog(walletConfig);
+    const matches = searchAddCountries(worldCatalog, qRaw);
+    const mode = pa.mode === "manage" ? "manage" : "add";
+    if (!matches.length) {
+      await tg.sendMessage(chatId, `⚠️ "<b>${escapeHtml(qRaw)}</b>" নামে কোনো দেশ পাওয়া যায়নি। আবার লিখুন অথবা <b>World List</b> দেখুন:`, { reply_markup: ikb([[btn("🌍 All World Countries", { callback_data: mode === "manage" ? "adm_mgr_world|0" : "adm_add_world|0", style: "primary" })]]) });
+      return new Response("OK");
+    }
+    u.pending_action = null;
+    const view = buildWorldCountriesPickerView(mode, pa.service || "", pa.provider || "", matches, 0, walletConfig, "", qRaw);
+    u.add_num_ctx = { mode, svc: pa.service || "", prov: pa.provider || "", codes: view.codes, worldPage: 0, searchQuery: qRaw, typedItems: null };
+    await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, view.text, { reply_markup: view.kb });
   } else if (pa.action === "adm_edit_cty" && isAdminUser(uid, env, walletConfig)) {
     const newName = text.trim();
     if (!newName) { await tg.sendMessage(chatId, "❌ Send a valid name or /cancel."); return new Response("OK"); }
@@ -6356,21 +6579,88 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Referral Commission updated to <b>${val}%</b>!`, { reply_markup: ikb([[btn("🎁 Reward Management", { callback_data: "adm_reward_menu" })]]) });
+  } else if (pa.action === "adm_bonus_edit_otp" && isAdminUser(uid, env, walletConfig)) {
+    const cfg = getClaimBonusConfig(walletConfig);
+    const idx = Math.max(0, Math.min(cfg.tiers.length - 1, Number(pa.tier_idx || 0)));
+    const reqOtps = parseInt(text.trim(), 10);
+    if (isNaN(reqOtps) || reqOtps < 1) {
+      await tg.sendMessage(chatId, "❌ Invalid number. Enter OTP count (e.g. <code>200</code>) or /cancel.");
+      return new Response("OK");
+    }
+    cfg.tiers[idx].required_otps = reqOtps;
+    await saveClaimBonusConfig(db, walletConfig, cfg);
+    u.pending_action = null; await db.saveUser(uid, u);
+    const view = adminBonusTierDetailView(walletConfig, idx);
+    await tg.sendMessage(chatId, `✅ Target ${idx + 1} Required OTPs updated to <b>${reqOtps}</b>!\n\n${view.text}`, { reply_markup: view.kb });
+  } else if (pa.action === "adm_bonus_edit_bdt" && isAdminUser(uid, env, walletConfig)) {
+    const cfg = getClaimBonusConfig(walletConfig);
+    const idx = Math.max(0, Math.min(cfg.tiers.length - 1, Number(pa.tier_idx || 0)));
+    const rewardBdt = parseFloat(text.trim());
+    if (isNaN(rewardBdt) || rewardBdt < 0) {
+      await tg.sendMessage(chatId, "❌ Invalid amount. Enter BDT amount (e.g. <code>6</code>) or /cancel.");
+      return new Response("OK");
+    }
+    cfg.tiers[idx].reward_bdt = rewardBdt;
+    await saveClaimBonusConfig(db, walletConfig, cfg);
+    u.pending_action = null; await db.saveUser(uid, u);
+    const view = adminBonusTierDetailView(walletConfig, idx);
+    await tg.sendMessage(chatId, `✅ Target ${idx + 1} Bonus updated to <b>৳${rewardBdt.toFixed(2)} BDT</b>!\n\n${view.text}`, { reply_markup: view.kb });
   } else if (pa.action === "adm_bonus_edit_tier" && isAdminUser(uid, env, walletConfig)) {
+    const cfg = getClaimBonusConfig(walletConfig);
     const parts = text.trim().split(/[\s|,]+/).filter(Boolean);
     const reqOtps = parseInt(parts[0], 10);
-    const rewardBdt = parseFloat(parts[1]);
-    const idx = Math.max(0, Math.min(2, Number(pa.tier_idx || 0)));
+    const idx = Math.max(0, Math.min(cfg.tiers.length - 1, Number(pa.tier_idx || 0)));
+    const rewardBdt = parts.length >= 2 ? parseFloat(parts[1]) : Number(cfg.tiers[idx]?.reward_bdt ?? 0);
     if (isNaN(reqOtps) || reqOtps < 1 || isNaN(rewardBdt) || rewardBdt < 0) {
-      await tg.sendMessage(chatId, "❌ Invalid format. Send: <code>OTPs Reward</code> (e.g. <code>200 10</code>) or /cancel.");
+      await tg.sendMessage(chatId, "❌ Invalid format. Send <code>OTPs Bonus</code> (e.g. <code>200 6</code>) or only <code>OTPs</code> (e.g. <code>200</code>), or /cancel.");
+      return new Response("OK");
+    }
+    cfg.tiers[idx] = { required_otps: reqOtps, reward_bdt: rewardBdt };
+    await saveClaimBonusConfig(db, walletConfig, cfg);
+    u.pending_action = null; await db.saveUser(uid, u);
+    const view = adminBonusTierDetailView(walletConfig, idx);
+    await tg.sendMessage(chatId, `✅ Updated <b>Target ${idx + 1}</b>: <b>${reqOtps} OTPs → ৳${rewardBdt.toFixed(2)} BDT</b>!\n\n${view.text}`, { reply_markup: view.kb });
+  } else if (pa.action === "adm_bonus_bulk_edit" && isAdminUser(uid, env, walletConfig)) {
+    const lines = text.trim().split(/[\r\n,]+/).map((l) => l.trim()).filter(Boolean).slice(0, 10);
+    const parsed = [];
+    for (const line of lines) {
+      const p = line.split(/[\s|/:=-]+/).filter(Boolean);
+      const o = parseInt(p[0], 10), r = parseFloat(p[1]);
+      if (isNaN(o) || o < 1 || isNaN(r) || r < 0) {
+        await tg.sendMessage(chatId, `❌ Invalid line: <code>${escapeHtml(line)}</code>\n\nপ্রতিটি লাইনে <code>OTPs Bonus</code> দিন (যেমন <code>200 6</code>), বা /cancel দিন।`);
+        return new Response("OK");
+      }
+      parsed.push({ required_otps: o, reward_bdt: r });
+    }
+    if (!parsed.length) {
+      await tg.sendMessage(chatId, "❌ কমপক্ষে ১টি পিরিয়ড দিন (যেমন <code>200 6</code>) বা /cancel।");
       return new Response("OK");
     }
     const cfg = getClaimBonusConfig(walletConfig);
-    cfg.tiers[idx] = { required_otps: reqOtps, reward_bdt: rewardBdt };
-    walletConfig.claim_bonus = cfg;
-    await db.saveWalletConfig(walletConfig);
+    cfg.tiers = parsed;
+    await saveClaimBonusConfig(db, walletConfig, cfg);
     u.pending_action = null; await db.saveUser(uid, u);
-    await tg.sendMessage(chatId, `✅ Updated <b>Target ${idx + 1}</b>: <b>${reqOtps} OTPs → ৳${rewardBdt.toFixed(2)} BDT</b>!`, { reply_markup: ikb([[btn("💎 Bonus Settings", { callback_data: "adm_bonus_menu" })]]) });
+    const view = adminBonusSettingsView(walletConfig);
+    await tg.sendMessage(chatId, `✅ Saved <b>${parsed.length} Bonus Periods</b>!\n\n${view.text}`, { reply_markup: view.kb });
+  } else if (pa.action === "adm_bonus_add_tier" && isAdminUser(uid, env, walletConfig)) {
+    const cfg = getClaimBonusConfig(walletConfig);
+    if (cfg.tiers.length >= 10) {
+      u.pending_action = null; await db.saveUser(uid, u);
+      await tg.sendMessage(chatId, "⚠️ Maximum 10 bonus periods allowed.");
+      return new Response("OK");
+    }
+    const parts = text.trim().split(/[\s|,]+/).filter(Boolean);
+    const reqOtps = parseInt(parts[0], 10);
+    const rewardBdt = parts.length >= 2 ? parseFloat(parts[1]) : 0;
+    if (isNaN(reqOtps) || reqOtps < 1 || isNaN(rewardBdt) || rewardBdt < 0) {
+      await tg.sendMessage(chatId, "❌ Invalid format. Send: <code>OTPs Reward</code> (e.g. <code>4000 40</code>) or /cancel.");
+      return new Response("OK");
+    }
+    cfg.tiers.push({ required_otps: reqOtps, reward_bdt: rewardBdt });
+    await saveClaimBonusConfig(db, walletConfig, cfg);
+    u.pending_action = null; await db.saveUser(uid, u);
+    const view = adminBonusSettingsView(walletConfig);
+    await tg.sendMessage(chatId, `✅ Added <b>Target ${cfg.tiers.length}</b>: <b>${reqOtps} OTPs → ৳${rewardBdt.toFixed(2)} BDT</b>!\n\n${view.text}`, { reply_markup: view.kb });
   } else if (pa.action === "adm_set_hold_time" && isAdminUser(uid, env, walletConfig)) {
     const val = parseInt(text.trim(), 10);
     if (isNaN(val) || val < 1 || val > 1440) {
