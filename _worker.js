@@ -1548,13 +1548,20 @@ class BotDB {
     await this.d1.prepare("UPDATE withdrawals SET method=?, amount=?, account=?, status=?, ts=?, type=?, extra=? WHERE id=?").bind(method || "", Number(amount || 0), account || "", status || "", ts || 0, type || "", JSON.stringify(extra), String(id)).run();
     return u;
   }
-  async getWithdrawals(status = null, userId = null, limit = 50) {
+  async getWithdrawals(status = null, userId = null, limit = 50, offset = 0) {
     let sql = "SELECT * FROM withdrawals WHERE 1=1"; const b = [];
     if (status) { sql += " AND status = ?"; b.push(status); }
     if (userId) { sql += " AND user_id = ?"; b.push(String(userId)); }
-    sql += " ORDER BY ts DESC LIMIT ?"; b.push(limit);
+    sql += " ORDER BY ts DESC LIMIT ? OFFSET ?"; b.push(limit, Math.max(0, Number(offset || 0)));
     const { results } = await this.d1.prepare(sql).bind(...b).all();
     return (results || []).map((r) => ({ ...JSON.parse(r.extra || "{}"), id: r.id, user_id: r.user_id, method: r.method, amount: r.amount, account: r.account, status: r.status, ts: r.ts, type: r.type }));
+  }
+  async countWithdrawals(status = null, userId = null) {
+    let sql = "SELECT COUNT(*) as cnt FROM withdrawals WHERE 1=1"; const b = [];
+    if (status) { sql += " AND status = ?"; b.push(status); }
+    if (userId) { sql += " AND user_id = ?"; b.push(String(userId)); }
+    const r = await this.d1.prepare(sql).bind(...b).first();
+    return Number(r?.cnt || 0);
   }
 
   async isFilteredNumber(clean) { return !!(await this.d1.prepare("SELECT clean FROM filtered_numbers WHERE clean = ?").bind(clean).first()); }
@@ -1692,27 +1699,146 @@ function countriesKb(svc, cmap, walletConfig) {
 }
 function walletViewKb(walletConfig, user = null) {
   const dualOn = isDualCurrencyEnabled(walletConfig);
+  const wdOn = walletConfig?.withdraw_enabled !== false;
   const cur = getUserCurrency(user, walletConfig);
   const curLabel = cur === "USD" ? "💱 Currency: 🇺🇸 USD ($) ⇄ BDT" : "💱 Currency: 🇧🇩 BDT (৳) ⇄ USD";
   const rows = [
-    [btn("💸 Withdraw", { callback_data: "withdraw_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.withdraw, style: "success" }), btn("⚙️ Set Wallet", { callback_data: "set_wallet_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.set_wallet, style: "primary" })],
+    [btn(wdOn ? "💸 Withdraw" : "🔴 Withdraw (OFF)", { callback_data: "withdraw_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.withdraw, style: wdOn ? "success" : "danger" }), btn("⚙️ Set Wallet", { callback_data: "set_wallet_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.set_wallet, style: "primary" })],
     ...(dualOn ? [[btn(curLabel, { callback_data: "toggle_currency|wallet", style: "primary" })]] : []),
     [btn("👥 Referral", { callback_data: "referral_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.users, style: "primary" }), btn("🔄 Refresh", { callback_data: "refresh_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.refresh, style: "primary" })],
   ];
   if (walletConfig?.withdraw_tutorial_url) rows.push([btn("📺 Withdraw Tutorial", { url: walletConfig.withdraw_tutorial_url, style: "primary" })]);
   return ikb(rows);
 }
+function formatWdStatusBadge(status) {
+  if (status === "completed") return "✅ Approved";
+  if (status === "rejected") return "❌ Declined (Refunded)";
+  return "⏳ Pending";
+}
+function formatWdTimeBd(ts) {
+  const n = Number(ts || 0);
+  if (!n) return "N/A";
+  const d = new Date((n + 6 * 3600) * 1000);
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const hh = d.getUTCHours(), mm = String(d.getUTCMinutes()).padStart(2, "0");
+  const ap = hh >= 12 ? "PM" : "AM";
+  return `${d.getUTCDate()} ${months[d.getUTCMonth()]}, ${hh % 12 || 12}:${mm} ${ap} BD`;
+}
+function getWithdrawNotifyRecipients(env, walletConfig) {
+  const out = new Set();
+  if (env?.ADMIN_ID) out.add(String(env.ADMIN_ID).trim());
+  for (const [sid, info] of Object.entries(walletConfig?.sub_admins || {})) {
+    const perms = Array.isArray(info?.perms) ? info.perms : [];
+    if (perms.includes("withdraw") || perms.includes("wallet")) out.add(String(sid).trim());
+  }
+  return [...out].filter(Boolean);
+}
+function formatUserWalletsText(user, walletConfig) {
+  const entries = Object.entries(walletConfig?.withdraw_methods || {}).map(([m, d]) => {
+    const num = String(user?.wallets?.[m] || "").trim();
+    return `• <b>${escapeHtml(m)}:</b> ${num ? `<code>${escapeHtml(num)}</code> ✅` : "<i>Not Set</i>"}`;
+  });
+  for (const [m, val] of Object.entries(user?.wallets || {})) {
+    if (!walletConfig?.withdraw_methods?.[m] && String(val || "").trim()) {
+      entries.push(`• <b>${escapeHtml(m)}:</b> <code>${escapeHtml(String(val).trim())}</code> ✅`);
+    }
+  }
+  return entries.length ? entries.join("\n") : "<i>No wallets saved</i>";
+}
+function resolveWdAccount(w, user) {
+  const direct = String(w?.account || "").trim();
+  if (direct) return direct;
+  const fallback = String(user?.wallets?.[w?.method] || "").trim();
+  return fallback;
+}
+function formatAdminWithdrawCard(w, wu, walletConfig) {
+  const acc = resolveWdAccount(w, wu);
+  const uName = wu?.name ? escapeHtml(wu.name) : `User ${w.user_id}`;
+  const uTag = wu?.username ? ` (@${escapeHtml(wu.username)})` : "";
+  const stBadge = formatWdStatusBadge(w.status);
+  return (
+    `💳 <b>Withdraw Request</b> <code>${escapeHtml(w.id)}</code>\n` +
+    `📌 <b>Status:</b> ${stBadge}\n` +
+    `👤 <b>User:</b> ${uName}${uTag} • <code>${escapeHtml(w.user_id)}</code>\n` +
+    `🏦 <b>Method:</b> ${escapeHtml(w.method || "N/A")}\n` +
+    `📱 <b>Wallet Number:</b> ${acc ? `<code>${escapeHtml(acc)}</code>` : "<i>Not Found</i>"}\n` +
+    `💰 <b>Amount:</b> ${fmtDualCurrency(w.amount, w.currency || "BDT", walletConfig)}\n` +
+    `⏰ <b>Time:</b> ${formatWdTimeBd(w.ts)}`
+  );
+}
+function adminWithdrawCardKb(w, wu, isPending = false) {
+  const acc = resolveWdAccount(w, wu);
+  const rows = [];
+  if (acc) rows.push([btn(`📋 Copy Number: ${acc.slice(0, 24)}`, { copy_text: acc, style: "primary" })]);
+  if (isPending) {
+    rows.push([
+      btn("✅ Approve", { callback_data: `wd_approve|${w.id}`, style: "success" }),
+      btn("❌ Decline (Refund)", { callback_data: `wd_reject|${w.id}`, style: "danger" }),
+    ]);
+  }
+  rows.push([
+    btn("👤 View User", { callback_data: `adm_view_user|${w.user_id}` }),
+    btn("📜 Withdraw History", { callback_data: "adm_wd_history|all|0", style: "primary" }),
+  ]);
+  return ikb(rows);
+}
+async function buildAdminWithdrawHistoryView(db, walletConfig, filter = "all", page = 0, targetUid = null) {
+  const validFilter = ["all", "pending_manual", "completed", "rejected"].includes(filter) ? filter : "all";
+  const dbStatus = validFilter === "all" ? null : validFilter;
+  const perPage = 8;
+  const total = await db.countWithdrawals(dbStatus, targetUid);
+  const totalPages = Math.max(1, Math.ceil(total / perPage));
+  const curPage = Math.max(0, Math.min(page, totalPages - 1));
+  const list = await db.getWithdrawals(dbStatus, targetUid, perPage, curPage * perPage);
+  const uMap = await db.getUsersBatch([...new Set(list.map((w) => String(w.user_id || "")).filter(Boolean))]);
+  const lines = list.map((w) => {
+    const wu = uMap.get(String(w.user_id || "")) || null;
+    const acc = resolveWdAccount(w, wu) || "N/A";
+    const uLbl = wu?.name ? `${escapeHtml(wu.name)} (<code>${w.user_id}</code>)` : `<code>${w.user_id}</code>`;
+    return `• <code>${w.id}</code> | <b>${formatWdStatusBadge(w.status)}</b>\n  👤 ${uLbl}\n  🏦 ${escapeHtml(w.method)}: <code>${escapeHtml(acc)}</code> • 💰 ${fmtDualCurrency(w.amount, w.currency || "BDT", walletConfig)}\n  ⏰ <i>${formatWdTimeBd(w.ts)}</i>`;
+  });
+  const rows = [];
+  if (!targetUid) {
+    rows.push([
+      btn(validFilter === "all" ? "📜 All ✓" : "📜 All", { callback_data: "adm_wd_history|all|0", style: validFilter === "all" ? "success" : "primary" }),
+      btn(validFilter === "pending_manual" ? "⏳ Pending ✓" : "⏳ Pending", { callback_data: "adm_wd_history|pending_manual|0", style: validFilter === "pending_manual" ? "success" : "primary" }),
+      btn(validFilter === "completed" ? "✅ Approved ✓" : "✅ Approved", { callback_data: "adm_wd_history|completed|0", style: validFilter === "completed" ? "success" : "primary" }),
+      btn(validFilter === "rejected" ? "❌ Declined ✓" : "❌ Declined", { callback_data: "adm_wd_history|rejected|0", style: validFilter === "rejected" ? "success" : "primary" }),
+    ]);
+  }
+  const cbBase = targetUid ? `adm_user_wd_hist|${targetUid}` : `adm_wd_history|${validFilter}`;
+  if (totalPages > 1) {
+    const nav = [];
+    if (curPage > 0) nav.push(btn("⬅️ Prev", { callback_data: `${cbBase}|${curPage - 1}`, style: "primary" }));
+    nav.push(btn(`📄 ${curPage + 1}/${totalPages} (${total})`, { callback_data: "noop" }));
+    if (curPage < totalPages - 1) nav.push(btn("Next ➡️", { callback_data: `${cbBase}|${curPage + 1}`, style: "primary" }));
+    rows.push(nav);
+  }
+  if (!targetUid && list.some((w) => w.status === "pending_manual")) {
+    rows.push([btn("⏳ Open Actionable Pending Cards", { callback_data: "adm_withdraw_requests", style: "success" })]);
+  }
+  rows.push([
+    btn("🔄 Refresh", { callback_data: `${cbBase}|${curPage}`, style: "primary" }),
+    btn("🔙 Back", { callback_data: targetUid ? `adm_view_user|${targetUid}` : "adm_menu_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.back }),
+  ]);
+  const scopeTitle = targetUid ? `📜 <b>User Withdraw History</b> (<code>${escapeHtml(targetUid)}</code>)` : `📜 <b>Withdraw History</b> (${validFilter === "all" ? "All" : formatWdStatusBadge(validFilter)})`;
+  const text = `${scopeTitle} • <b>${total}</b>\n\n${lines.length ? lines.join("\n\n") : "<i>কোনো উইথড্র হিস্টোরি পাওয়া যায়নি।</i>"}`;
+  return { text, kb: ikb(rows) };
+}
 function adminWalletMenuPayload(walletConfig, statusNote = "") {
   const usdRate = getUsdRate(walletConfig);
   const dualOn = isDualCurrencyEnabled(walletConfig);
+  const wdOn = walletConfig?.withdraw_enabled !== false;
   const defCur = dualOn && String(walletConfig.default_currency || "BDT").toUpperCase() === "USD" ? "USD" : "BDT";
   const wSummary = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => `• <b>${escapeHtml(m)}:</b> ৳${Number(d.min_withdraw ?? 10).toFixed(2)}${dualOn ? ` (${fmtCurrency(d.min_withdraw ?? 10, "USD", walletConfig)})` : ""}`).join("\n");
-  const text = `💰 <b>Wallet &amp; Withdraw</b>\n\n${statusNote ? `${statusNote}\n` : ""}💱 <b>Dual Currency (USD $):</b> <b>${dualOn ? "ON ✅ (BDT + USD)" : "OFF ❌ (BDT Only)"}</b>\n💵 <b>1 USD Rate:</b> <code>$1 USD = ৳${usdRate.toFixed(2)} BDT</code>\n🌐 <b>Default Currency:</b> <b>${defCur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)"}</b>\n\n<b>💳 Current Minimum Withdraw:</b>\n${wSummary || "৳10.00"}`;
+  const text = `💰 <b>Wallet &amp; Withdraw</b>\n\n${statusNote ? `${statusNote}\n` : ""}💸 <b>Withdraw System:</b> <b>${wdOn ? "🟢 ON (Users can withdraw)" : "🔴 OFF (Disabled)"}</b>\n💱 <b>Dual Currency (USD $):</b> <b>${dualOn ? "ON ✅ (BDT + USD)" : "OFF ❌ (BDT Only)"}</b>\n💵 <b>1 USD Rate:</b> <code>$1 USD = ৳${usdRate.toFixed(2)} BDT</code>\n🌐 <b>Default Currency:</b> <b>${defCur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)"}</b>\n\n<b>💳 Current Minimum Withdraw:</b>\n${wSummary || "৳10.00"}`;
   const kb = ikb([
+    [btn(wdOn ? "🟢 Withdraw System: ON" : "🔴 Withdraw System: OFF", { callback_data: "adm_toggle_withdraw", style: wdOn ? "success" : "danger" })],
+    [btn("📋 Pending Requests", { callback_data: "adm_withdraw_requests", style: "success" }), btn("📜 Withdraw History", { callback_data: "adm_wd_history|all|0", style: "primary" })],
     [btn(`💱 Dual Currency (USD): ${dualOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_dual_currency", style: dualOn ? "success" : "danger" })],
     [btn(`💵 $1 USD = ৳${usdRate.toFixed(2)}`, { callback_data: "adm_set_usd_rate", style: "primary" }), btn(`🌐 Default: ${defCur}`, { callback_data: "adm_toggle_default_currency", style: "primary" })],
-    [btn("📋 Withdraw Requests", { callback_data: "adm_withdraw_requests" }), btn("💳 Min Withdraw", { callback_data: "adm_min_withdraw_menu", style: "primary" })],
-    [btn("💵 Rate Settings", { callback_data: "adm_rate_settings" }), btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+    [btn("💳 Min Withdraw", { callback_data: "adm_min_withdraw_menu", style: "primary" }), btn("💵 Rate Settings", { callback_data: "adm_rate_settings" })],
+    [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
   ]);
   return [text, kb];
 }
@@ -1878,7 +2004,15 @@ function getMethodVideoUrl(walletConfig, svc) {
   return /^https?:\/\//i.test(s) ? s : "";
 }
 
-async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, walletConfig, platforms, ctx = null) {
+function stripDialPrefix(numStr, dial = "") {
+  const s = String(numStr || "").trim().replace(/^\+/, "");
+  if (dial && s.startsWith(dial) && s.length > dial.length + 3) return s.slice(dial.length);
+  const [d, rest] = extractCountryCode(s);
+  if (d !== "unknown" && rest.length >= 4) return rest;
+  return s;
+}
+
+async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, walletConfig, platforms, ctx = null, stripCodeOverride = null) {
   if (isServiceCountryHidden(walletConfig, svc, ccode)) {
     const notice = `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.trash, "🚫")} Numbers Temporarily Unavailable</b>\n\n${getPlatformEmojiHtml(svc, platforms)} <b>Service:</b> ${svc}\n${getCountryFlagEmoji(ccode)} <b>Country:</b> ${getCountryDisplayName(ccode)}\n\nPlease select another country!</blockquote>`;
     const kb = ikb([[btn("🌍 Select Other Country", { callback_data: `country_list|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.globe })]]);
@@ -1912,8 +2046,12 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
   }
   const [rawDial] = splitCountryProvider(ccode);
   const dial = /^\d+$/.test(rawDial) ? rawDial : (() => { const [d] = extractCountryCode(fullNums[0] || ""); return d !== "unknown" ? d : ""; })();
+  const stripCode = stripCodeOverride !== null ? Boolean(stripCodeOverride) : Boolean(user?.hide_country_code);
   const msgHtml = `<blockquote><b>╭──────── ⋆⋅☆⋅⋆ ────────╮</b>\n<b>  ${getCountryFlagEmoji(dial || rawDial)} ${getCountryDisplayName(ccode)} Fresh Number</b>\n<b>   ${getPlatformEmojiHtml(svc, platforms)} ${svc} • <tg-emoji emoji-id="5978841844673416652">⏳</tg-emoji> ${Math.round(holdSec / 60)}M</b>\n<b>   <tg-emoji emoji-id="6282702779341346176">🔄</tg-emoji> Refreshed: ${formatBdClock(now)}</b>\n<b>╰──────── ⋆⋅☆⋅⋆ ────────╯</b></blockquote>`;
-  const rows = fullNums.map((n) => [btn(n, { copy_text: n, icon_custom_emoji_id: CUSTOM_EMOJIS.number_copy, style: "success" })]);
+  const rows = fullNums.map((n) => {
+    const dispNum = (stripCode && dial) ? stripDialPrefix(n, dial) : n;
+    return [btn(dispNum, { copy_text: dispNum, icon_custom_emoji_id: CUSTOM_EMOJIS.number_copy, style: "success" })];
+  });
   const methodVideoUrl = getMethodVideoUrl(walletConfig, svc);
   if (methodVideoUrl) rows.push([btn(`📹 ${svc} Method video`, { url: methodVideoUrl, style: "primary" })]);
   if (hasMore === null) {
@@ -1931,7 +2069,9 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
     rowMid.push(btn("📩 OTP Group", { url: otpGroupUrl, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group, style: "primary" }));
   }
   if (dial) {
-    rowMid.push(btn("❌ Remove Code", { callback_data: `cc_tog|off|${dial}`, icon_custom_emoji_id: CUSTOM_EMOJIS.cross, style: "danger" }));
+    rowMid.push(stripCode
+      ? btn("✅ Add Code", { callback_data: `cc_tog|on|${dial}`, icon_custom_emoji_id: CUSTOM_EMOJIS.check, style: "success" })
+      : btn("❌ Remove Code", { callback_data: `cc_tog|off|${dial}`, icon_custom_emoji_id: CUSTOM_EMOJIS.cross, style: "danger" }));
   }
   if (rowMid.length) rows.push(rowMid);
   if (walletConfig?.show_check_otp_btn !== false && walletConfig?.otp_inbox_api?.enabled && (walletConfig.otp_inbox_api.apis || []).some((a) => a.enabled)) {
@@ -1953,7 +2093,43 @@ function formatDurationShort(sec) {
   return m > 0 ? (r > 0 ? `${m}m ${r}s` : `${m}m`) : `${r}s`;
 }
 
+function getBulkAllowedServicesSet(walletConfig) {
+  const raw = Array.isArray(walletConfig?.bulk_allowed_services) ? walletConfig.bulk_allowed_services : [];
+  return new Set(raw.map((s) => String(s || "").trim()).filter(Boolean));
+}
+function isBulkServiceAllowed(walletConfig, svc) {
+  return getBulkAllowedServicesSet(walletConfig).has(String(svc || "").trim());
+}
+function adminBulkServicesView(walletConfig, platforms) {
+  const keys = Object.keys(platforms || {});
+  const allowed = getBulkAllowedServicesSet(walletConfig);
+  const rows = [];
+  for (let i = 0; i < keys.length; i += 2) {
+    rows.push(keys.slice(i, i + 2).map((s, j) => {
+      const idx = i + j;
+      const on = allowed.has(s);
+      return btn(`${on ? "🟢" : "🔴"} ${s} ${on ? "✅" : "❌"}`, { callback_data: `adm_bulk_svc_tog|${idx}`, style: on ? "success" : "danger" });
+    }));
+  }
+  rows.push([
+    btn("✅ Enable All", { callback_data: "adm_bulk_svc_all|on", style: "success" }),
+    btn("🚫 Disable All", { callback_data: "adm_bulk_svc_all|off", style: "danger" }),
+  ]);
+  rows.push([btn("🔙 Back to Bulk Manage", { callback_data: "adm_bulk_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  const activeNames = keys.filter((s) => allowed.has(s));
+  const text = `🌐 <b>Allowed Bulk Services (${activeNames.length}/${keys.length})</b>\n\n• <b>Active for Bulk:</b> ${activeNames.length ? activeNames.map((s) => `<code>${escapeHtml(s)}</code>`).join(", ") : "<i>None (বাল্ক কোনো সার্ভিসে চালু নেই)</i>"}\n\n<i>যেকোনো সার্ভিসে ট্যাপ করে সেটিতে বাল্ক নাম্বার নেওয়া ON/OFF করুন:</i>`;
+  return { text, kb: ikb(rows) };
+}
+
 async function deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, qty, walletConfig, platforms, ctx = null) {
+  if (walletConfig?.bulk_system_enabled === false) {
+    await tg.sendMessage(chatId, "🔴 <b>Bulk Number System</b> is currently disabled by Admin.");
+    return;
+  }
+  if (!isBulkServiceAllowed(walletConfig, svc)) {
+    await tg.sendMessage(chatId, `🚫 <b>${escapeHtml(svc)}</b> সার্ভিসে বর্তমানে বাল্ক নাম্বার নেওয়া বন্ধ রয়েছে।`);
+    return;
+  }
   const user = await db.getUser(uid);
   const limit = Math.floor(Number(user?.bulk_limit || 0));
   if (!user?.bulk_enabled || limit <= 0) {
@@ -1980,7 +2156,7 @@ async function deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, qty, wa
   const popped = await db.popNumbers(svc, ccode, reqQty);
   if (!popped.length) {
     await tg.sendMessage(chatId, `❌ No numbers left in stock for <b>${escapeHtml(svc)}</b> (${escapeHtml(getCountryDisplayName(ccode))}).`, {
-      reply_markup: ikb([[btn("🔙 Back to Bulk Countries", { callback_data: "bulk_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]),
+      reply_markup: ikb([[btn("🔙 Back to Countries", { callback_data: `bulk_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]),
     });
     return;
   }
@@ -3614,9 +3790,10 @@ async function formatWalletMessage(db, uid, walletConfig) {
   const user = (await db.getUser(uid)) || {}, bal = Number(user.balance || 0), cur = getUserCurrency(user, walletConfig), usdRate = getUsdRate(walletConfig);
   const wList = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => `${tgEmoji(d.emoji_id || CUSTOM_EMOJIS.set_wallet, "📱")} <b>${escapeHtml(m)}:</b> ${user.wallets?.[m] ? `<code>${escapeHtml(user.wallets[m])}</code> ✅` : "<i>Not Set</i> ⚠️"}`);
   const recent = await db.getWithdrawals(null, uid, 5);
-  const hLines = recent.map((w) => `• <b>${fmtCurrency(w.amount, cur, walletConfig)}</b> via ${escapeHtml(w.method)} [<b>${w.status}</b>]`);
+  const hLines = recent.map((w) => `• <b>${fmtCurrency(w.amount, cur, walletConfig)}</b> via ${escapeHtml(w.method)} (${w.account ? `<code>${escapeHtml(w.account)}</code>` : "N/A"}) — <b>${formatWdStatusBadge(w.status)}</b>`);
   const curBadge = cur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)";
-  return `<blockquote>${tgEmoji(CUSTOM_EMOJIS.wallet, "💰")} <b>YOUR WALLET</b>\n👤 ${escapeHtml(user.name || uid)} (<code>${uid}</code>) • <b>${curBadge}</b></blockquote>\n\n💵 <b>Balance:</b> ${fmtDualCurrency(bal, cur, walletConfig)}\n💱 <b>Rate:</b> <code>$1 = ৳${usdRate.toFixed(2)}</code>\n👥 <b>Referrals:</b> ${user.referral_count || 0} • <b>Earned:</b> <b>${fmtCurrency(user.referral_earnings || 0, cur, walletConfig, { code: true })}</b>\n\n<b>💳 Wallets:</b>\n${wList.join("\n")}\n\n<b>📜 Recent Withdrawals:</b>\n${hLines.length ? hLines.join("\n") : "<i>None yet</i>"}`;
+  const wdBadge = walletConfig?.withdraw_enabled !== false ? "🟢 Open" : "🔴 Closed by Admin";
+  return `<blockquote>${tgEmoji(CUSTOM_EMOJIS.wallet, "💰")} <b>YOUR WALLET</b>\n👤 ${escapeHtml(user.name || uid)} (<code>${uid}</code>) • <b>${curBadge}</b></blockquote>\n\n💵 <b>Balance:</b> ${fmtDualCurrency(bal, cur, walletConfig)}\n💸 <b>Withdrawals:</b> ${wdBadge}\n💱 <b>Rate:</b> <code>$1 = ৳${usdRate.toFixed(2)}</code>\n👥 <b>Referrals:</b> ${user.referral_count || 0} • <b>Earned:</b> <b>${fmtCurrency(user.referral_earnings || 0, cur, walletConfig, { code: true })}</b>\n\n<b>💳 Wallets:</b>\n${wList.join("\n")}\n\n<b>📜 Recent Withdrawals:</b>\n${hLines.length ? hLines.join("\n") : "<i>None yet</i>"}`;
 }
 async function formatProfileStatusMessage(db, uid, walletConfig, platforms) {
   const [user, stats, lb] = await Promise.all([
@@ -4276,7 +4453,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   }
   const cbData = update.callback_query?.data || "";
   const msgText = update.message?.text || "";
-  const needSummary = cbData === "get_number" || cbData.startsWith("svc|") || cbData.startsWith("country_list|") || cbData.startsWith("cty|") || cbData.startsWith("refresh|") || cbData === "bulk_menu" || msgText.includes("𝐆𝐞𝐭 𝐍𝐮𝐦𝐛𝐞𝐫") || msgText.toUpperCase().includes("GET NUMBER");
+  const needSummary = cbData === "get_number" || cbData.startsWith("svc|") || cbData.startsWith("country_list|") || cbData.startsWith("cty|") || cbData.startsWith("refresh|") || cbData === "bulk_menu" || cbData.startsWith("bulk_svc|") || msgText.includes("𝐆𝐞𝐭 𝐍𝐮𝐦𝐛𝐞𝐫") || msgText.toUpperCase().includes("GET NUMBER");
   const actorUid = update.callback_query?.from?.id || update.message?.from?.id || null;
   await db.preloadCore(actorUid, needSummary);
   const walletConfig = await db.getWalletConfig(), platforms = await db.getPlatforms();
@@ -4315,7 +4492,18 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.safeEditMessage(chatId, msgId, `<blockquote><b>${getPlatformEmojiHtml(svc, platforms)} ${escapeHtml(svc)} — Select Country</b></blockquote>`, countriesKb(svc, cmap, walletConfig));
     } else if (data.startsWith("cty|") || data.startsWith("refresh|")) {
       const [, svc, cc] = data.split("|");
-      await deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, cc, walletConfig, platforms, ctx);
+      let stripOverride = null;
+      if (data.startsWith("refresh|")) {
+        const origRows = call.message?.reply_markup?.inline_keyboard || [];
+        for (const row of origRows) {
+          for (const b of row) {
+            const cbd = String(b?.callback_data || "");
+            if (cbd.startsWith("cc_tog|on|")) stripOverride = true;
+            else if (cbd.startsWith("cc_tog|off|")) stripOverride = false;
+          }
+        }
+      }
+      await deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, cc, walletConfig, platforms, ctx, stripOverride);
     } else if (data.startsWith("cc_tog|")) {
       const [, mode, dialRaw] = data.split("|");
       const dial = String(dialRaw || "").replace(/[^\d]/g, "");
@@ -4332,14 +4520,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           const curNum = copyVal || String(b?.text || "").trim();
           let nextNum = curNum;
           if (mode === "off") {
-            const s = curNum.replace(/^\+/, "");
-            if (dial && s.startsWith(dial) && s.length > dial.length + 3) {
-              nextNum = s.slice(dial.length);
-            } else {
-              const [d, rest] = extractCountryCode(s);
-              if (d !== "unknown" && rest.length >= 4) nextNum = rest;
-              else nextNum = s;
-            }
+            nextNum = stripDialPrefix(curNum, dial);
           } else {
             const s = curNum.replace(/^\+/, "");
             if (curNum.startsWith("+")) nextNum = curNum;
@@ -4351,7 +4532,17 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         if (!cloned.style && !globalThis._disableBtnStyle) cloned.style = autoClassifyButtonStyle(cloned.text, cloned.callback_data);
         return cloned;
       }));
-      await tg.call("editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: ikb(newRows) });
+      const savePref = async () => {
+        const curU = await db.getUser(uid);
+        if (curU) {
+          curU.hide_country_code = mode === "off";
+          await db.saveUser(uid, curU);
+        }
+      };
+      const editP = tg.call("editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: ikb(newRows) });
+      if (ctx?.waitUntil) { ctx.waitUntil(savePref()); await editP; }
+      else await Promise.all([editP, savePref()]);
+      return new Response("OK");
     } else if (data === "bulk_menu") {
       if (walletConfig.bulk_system_enabled === false) {
         await tg.safeEditMessage(chatId, msgId, "🔴 <b>Bulk Number System</b> is currently disabled by Admin.", ikb([[btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
@@ -4369,26 +4560,66 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         return new Response("OK");
       }
       const sum = await db.getAllNumbersSummary();
-      const activeSvcs = Object.keys(sum || {}).filter((s) => Object.entries(sum[s] || {}).some(([c, cnt]) => !isServiceCountryHidden(walletConfig, s, c) && cnt > 0));
-      const multiSvc = activeSvcs.length > 1;
-      const buttons = [];
-      for (const svc of activeSvcs) {
-        for (const c of Object.keys(sum[svc] || {}).sort()) {
-          const cnt = sum[svc][c] || 0;
-          if (isServiceCountryHidden(walletConfig, svc, c) || cnt <= 0) continue;
-          const flagEid = resolveCountryFlagEid(c, walletConfig);
-          const lbl = multiSvc ? `${getCountryButtonLabel(c)} (${svc} • ${cnt})` : `${getCountryButtonLabel(c)} (${cnt})`;
-          buttons.push(btn(lbl, { callback_data: `bulk_cty|${svc}|${c}`, ...(flagEid ? { icon_custom_emoji_id: flagEid } : {}), style: "primary" }));
+      const allowedSet = getBulkAllowedServicesSet(walletConfig);
+      const svcButtons = [];
+      for (const svc of Object.keys(platforms || {})) {
+        if (!allowedSet.has(svc)) continue;
+        let totStock = 0;
+        for (const [c, cnt] of Object.entries(sum?.[svc] || {})) {
+          if (!isServiceCountryHidden(walletConfig, svc, c) && cnt > 0) totStock += cnt;
+        }
+        if (totStock > 0) {
+          const [bText, bOpts] = serviceBtnProps(svc, platforms, { callback_data: `bulk_svc|${svc}` }, ` (${totStock})`);
+          svcButtons.push(btn(bText, bOpts));
         }
       }
       const rows = [];
-      if (buttons.length) { for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2)); }
-      else rows.push([btn("🚫 No Numbers Available", { callback_data: "noop", icon_custom_emoji_id: CUSTOM_EMOJIS.trash })]);
+      if (svcButtons.length) {
+        for (let i = 0; i < svcButtons.length; i += 2) rows.push(svcButtons.slice(i, i + 2));
+      } else {
+        rows.push([btn(allowedSet.size ? "🚫 No Numbers Available" : "🔒 No Bulk Services Enabled", { callback_data: "noop", icon_custom_emoji_id: CUSTOM_EMOJIS.trash, style: "danger" })]);
+      }
       rows.push([btn("📩 Request Limit Increase", { callback_data: "bulk_req_start", style: "primary" })]);
       rows.push([btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
       const cdMins = Math.max(0, Number(u.bulk_cooldown_mins || 0)), cdRem = getBulkCooldownRemaining(u);
       const cdLine = cdMins > 0 ? `\n• <b>Cooldown:</b> ${cdMins} min(s)${cdRem > 0 ? ` (⏳ Wait <b>${formatDurationShort(cdRem)}</b>)` : " (✅ Ready)"}` : "";
-      const hdr = `<blockquote><b>🟢 Bulk Number System</b>\n\n• <b>Your Batch Limit:</b> ${limit} numbers\n• <b>Hold Time:</b> ${Math.round(getHoldSeconds(walletConfig) / 60)} minutes${cdLine}\n• <b>Delivery:</b> Instant .txt file</blockquote>\n\n🌍 <b>Select a Country below:</b>`;
+      const promptLine = allowedSet.size
+        ? (svcButtons.length ? "📱 <b>Select a Service below for Bulk Numbers:</b>" : "⚠️ <i>অনুমোদিত সার্ভিসে এই মুহূর্তে কোনো নাম্বার স্টকে নেই।</i>")
+        : "🔒 <i>বর্তমানে কোনো সার্ভিসে বাল্ক নাম্বার নেওয়া চালু করা নেই। অ্যাডমিন সার্ভিস চালু করলে এখানে দেখতে পাবেন।</i>";
+      const hdr = `<blockquote><b>🟢 Bulk Number System</b>\n\n• <b>Your Batch Limit:</b> ${limit} numbers\n• <b>Hold Time:</b> ${Math.round(getHoldSeconds(walletConfig) / 60)} minutes${cdLine}\n• <b>Delivery:</b> Instant .txt file</blockquote>\n\n${promptLine}`;
+      await tg.safeEditMessage(chatId, msgId, hdr, ikb(rows));
+    } else if (data.startsWith("bulk_svc|")) {
+      if (walletConfig.bulk_system_enabled === false) {
+        await tg.safeEditMessage(chatId, msgId, "🔴 <b>Bulk Number System</b> is currently disabled by Admin.", ikb([[btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        return new Response("OK");
+      }
+      const svc = data.slice("bulk_svc|".length);
+      const u = await db.getUser(uid);
+      const limit = Math.floor(Number(u?.bulk_limit || 0));
+      if (!u?.bulk_enabled || limit <= 0) {
+        await tg.safeEditMessage(chatId, msgId, "🔒 <b>Bulk Number Access Required</b>\n\nPlease request approval first.", ikb([[btn("📩 Send Approval Request", { callback_data: "bulk_req_start", style: "success" })], [btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        return new Response("OK");
+      }
+      if (!isBulkServiceAllowed(walletConfig, svc)) {
+        await tg.safeEditMessage(chatId, msgId, `🚫 <b>${escapeHtml(svc)}</b> সার্ভিসে বর্তমানে বাল্ক নাম্বার নেওয়া বন্ধ রয়েছে।`, ikb([[btn("🔙 Back to Services", { callback_data: "bulk_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        return new Response("OK");
+      }
+      const cmap = await db.getCountryCounts(svc);
+      const buttons = [];
+      for (const c of Object.keys(cmap || {}).sort()) {
+        const cnt = cmap[c] || 0;
+        if (isServiceCountryHidden(walletConfig, svc, c) || cnt <= 0) continue;
+        const flagEid = resolveCountryFlagEid(c, walletConfig);
+        buttons.push(btn(`${getCountryButtonLabel(c)} (${cnt})`, { callback_data: `bulk_cty|${svc}|${c}`, ...(flagEid ? { icon_custom_emoji_id: flagEid } : {}), style: "primary" }));
+      }
+      const rows = [];
+      if (buttons.length) {
+        for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+      } else {
+        rows.push([btn("🚫 No Numbers Left", { callback_data: "noop", icon_custom_emoji_id: CUSTOM_EMOJIS.trash, style: "danger" })]);
+      }
+      rows.push([btn("🔙 Back to Services", { callback_data: "bulk_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+      const hdr = `<blockquote>${getPlatformEmojiHtml(svc, platforms)} <b>Bulk — ${escapeHtml(svc)}</b>\n\n• <b>Your Batch Limit:</b> ${limit} numbers\n• <b>Hold Time:</b> ${Math.round(getHoldSeconds(walletConfig) / 60)} minutes</blockquote>\n\n🌍 <b>Select a Country below:</b>`;
       await tg.safeEditMessage(chatId, msgId, hdr, ikb(rows));
     } else if (data === "bulk_req_start") {
       const u = await db.getUser(uid);
@@ -4396,6 +4627,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       const defaultPrompt = "📩 <b>Bulk Number Approval Request</b>\n\nআপনি একসাথে কতগুলো নাম্বার নিতে চান এবং কোন সার্ভিস/দেশ লাগবে তা লিখে পাঠান (যেমন: <code>30 Facebook</code> অথবা <code>50</code>):\n\nবাতিল করতে /cancel লিখুন।";
       await tg.sendMessage(chatId, walletConfig.bulk_request_prompt || defaultPrompt);
     } else if (data.startsWith("bulk_cty|")) {
+      if (walletConfig.bulk_system_enabled === false) {
+        await tg.safeEditMessage(chatId, msgId, "🔴 <b>Bulk Number System</b> is currently disabled by Admin.", ikb([[btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        return new Response("OK");
+      }
       const [, svc, ccode] = data.split("|");
       const u = await db.getUser(uid);
       const limit = Math.floor(Number(u?.bulk_limit || 0));
@@ -4403,10 +4638,14 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, "🔒 <b>Bulk Number Access Required</b>\n\nPlease request approval from Help Desk.", ikb([[btn("💬 Request Approval (Help Desk)", { callback_data: "start_live_support", style: "success" })], [btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
         return new Response("OK");
       }
+      if (!isBulkServiceAllowed(walletConfig, svc)) {
+        await tg.safeEditMessage(chatId, msgId, `🚫 <b>${escapeHtml(svc)}</b> সার্ভিসে বর্তমানে বাল্ক নাম্বার নেওয়া বন্ধ রয়েছে।`, ikb([[btn("🔙 Back to Services", { callback_data: "bulk_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        return new Response("OK");
+      }
       const cmap = await db.getCountryCounts(svc);
       const stock = cmap[ccode] || 0;
       if (stock <= 0 || isServiceCountryHidden(walletConfig, svc, ccode)) {
-        await tg.safeEditMessage(chatId, msgId, `❌ No numbers left for <b>${escapeHtml(svc)}</b> (${escapeHtml(getCountryDisplayName(ccode))}).`, ikb([[btn("🔙 Back to Countries", { callback_data: "bulk_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        await tg.safeEditMessage(chatId, msgId, `❌ No numbers left for <b>${escapeHtml(svc)}</b> (${escapeHtml(getCountryDisplayName(ccode))}).`, ikb([[btn("🔙 Back to Countries", { callback_data: `bulk_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
         return new Response("OK");
       }
       const maxAllowed = Math.min(limit, stock);
@@ -4419,7 +4658,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       }
       rows.push([btn(`📱 ✏️ Custom (1-${maxAllowed})`, { callback_data: `bulk_custom|${svc}|${ccode}`, style: "primary" })]);
       rows.push([btn("💬 Increase Limit (Live Chat)", { callback_data: "start_live_support", style: "primary" })]);
-      rows.push([btn("🔙 Back to Countries", { callback_data: "bulk_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+      rows.push([btn("🔙 Back to Countries", { callback_data: `bulk_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
       const [dial] = splitCountryProvider(ccode);
       const hdr = `<blockquote><b>${getCountryFlagEmoji(dial)} ${escapeHtml(getCountryDisplayName(ccode))}</b> (${escapeHtml(svc)})\n\n• <b>Available Stock:</b> ${stock}\n• <b>Your Limit:</b> ${limit} numbers\n• <b>Hold Time:</b> ${Math.round(getHoldSeconds(walletConfig) / 60)} minutes</blockquote>\n\nHow many numbers do you want?`;
       await tg.safeEditMessage(chatId, msgId, hdr, ikb(rows));
@@ -4498,18 +4737,19 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       const u = await db.getUser(uid); if (u) { u.pending_action = { action: "set_wallet", method: data.split("|")[1] }; await db.saveUser(uid, u); }
       await tg.sendMessage(chatId, `✏️ Send your <b>${escapeHtml(data.split("|")[1])}</b> wallet/number (or /cancel):`);
     } else if (data === "withdraw_menu") {
-      if (!walletConfig.withdraw_enabled) { await tg.sendMessage(chatId, "⚠️ Withdrawals are disabled."); return new Response("OK"); }
+      if (walletConfig.withdraw_enabled === false) { await tg.sendMessage(chatId, "🔴 <b>Withdraw System is currently OFF!</b>\n\nঅ্যাডমিন উইথড্র সাময়িকভাবে বন্ধ রেখেছেন, চালু হলেই উইথড্র করতে পারবেন।"); return new Response("OK"); }
       const u = await db.getUser(uid), cur = getUserCurrency(u, walletConfig);
       const rows = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => [btn(`${wdMethodIcon(m)} ${m} (Min ${fmtCurrency(d.min_withdraw || 10, cur, walletConfig)})`, { callback_data: `wd_method|${m}`, style: "success" })]);
       rows.push([btn("🔙 Back", { callback_data: "wallet_back", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
       await tg.safeEditMessage(chatId, msgId, `💸 <b>Select Withdrawal Method</b> (${cur === "USD" ? "🇺🇸 USD $" : "🇧🇩 BDT ৳"}):`, ikb(rows));
     } else if (data.startsWith("wd_method|")) {
+      if (walletConfig.withdraw_enabled === false) { await tg.sendMessage(chatId, "🔴 <b>Withdraw System is currently OFF!</b>\n\nঅ্যাডমিন উইথড্র সাময়িকভাবে বন্ধ রেখেছেন।"); return new Response("OK"); }
       const m = data.split("|")[1], u = await db.getUser(uid);
-      if (!u?.wallets?.[m]) { await tg.sendMessage(chatId, `⚠️ Set your <b>${escapeHtml(m)}</b> wallet first!`); return new Response("OK"); }
+      if (!u?.wallets?.[m]) { await tg.sendMessage(chatId, `⚠️ Set your <b>${escapeHtml(m)}</b> wallet first!`, { reply_markup: ikb([[btn(`⚙️ Set ${m}`, { callback_data: `set_w|${m}`, style: "primary" })]]) }); return new Response("OK"); }
       const cur = getUserCurrency(u, walletConfig), minW = Number(walletConfig.withdraw_methods?.[m]?.min_withdraw ?? 10);
       u.pending_action = { action: "withdraw_amount", method: m, currency: cur }; await db.saveUser(uid, u);
       const minExample = cur === "USD" ? fmtCurrency(minW, "USD", walletConfig) : `৳${minW}`;
-      await tg.sendMessage(chatId, `💸 Enter <b>${cur}</b> amount to withdraw via <b>${escapeHtml(m)}</b>:\n💰 <b>Balance:</b> ${fmtDualCurrency(u.balance || 0, cur, walletConfig)}\n📌 <b>Min Withdraw:</b> <b>${minExample}</b>\n\nSend /cancel to abort.`);
+      await tg.sendMessage(chatId, `💸 Enter <b>${cur}</b> amount to withdraw via <b>${escapeHtml(m)}</b>:\n📱 <b>Wallet Number:</b> <code>${escapeHtml(u.wallets[m])}</code>\n💰 <b>Balance:</b> ${fmtDualCurrency(u.balance || 0, cur, walletConfig)}\n📌 <b>Min Withdraw:</b> <b>${minExample}</b>\n\nSend /cancel to abort.`);
     } else if (data === "referral_menu" || data.startsWith("referral_menu|")) {
       const fromProfile = data.endsWith("|profile");
       if (!globalThis._botUsername) {
@@ -4804,15 +5044,40 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const approvedCnt = Number(approvedRes?.cnt || 0);
         const sysOn = walletConfig.bulk_system_enabled !== false;
         const defLimit = Number(walletConfig.bulk_default_limit || 30);
+        const allKeys = Object.keys(platforms || {});
+        const allowedSet = getBulkAllowedServicesSet(walletConfig);
+        const allowedNames = allKeys.filter((s) => allowedSet.has(s));
         const kb = ikb([
           [btn(sysOn ? "🟢 Bulk System: ON" : "🔴 Bulk System: OFF", { callback_data: "adm_bulk_sys_toggle", style: sysOn ? "success" : "danger" })],
+          [btn(`🌐 Allowed Services (${allowedNames.length}/${allKeys.length})`, { callback_data: "adm_bulk_services_menu", style: "success" })],
           [btn(`📩 Pending Requests (${pendingCnt})`, { callback_data: "adm_bulk_requests", style: pendingCnt > 0 ? "success" : "primary" })],
           [btn(`👥 Bulk Approved Users (${approvedCnt})`, { callback_data: "adm_bulk_users_menu", style: "primary" })],
           [btn(`⚙️ Default Limit: ${defLimit}`, { callback_data: "adm_bulk_default_limit", style: "primary" }), btn("🔍 Search User", { callback_data: "adm_search_user", style: "primary" })],
           [btn("✏️ Edit Request Prompt Text", { callback_data: "adm_bulk_req_text", style: "primary" })],
           [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, `🟢 <b>Bulk Number Manage</b>\n\n• <b>System Status:</b> ${sysOn ? "🟢 ON" : "🔴 OFF"}\n• <b>Pending Requests:</b> ${pendingCnt}\n• <b>Approved Users:</b> ${approvedCnt}\n• <b>Default Quick Limit:</b> ${defLimit} numbers`, kb);
+        await tg.safeEditMessage(chatId, msgId, `🟢 <b>Bulk Number Manage</b>\n\n• <b>System Status:</b> ${sysOn ? "🟢 ON" : "🔴 OFF"}\n• <b>Allowed Services:</b> ${allowedNames.length ? allowedNames.map((s) => escapeHtml(s)).join(", ") : "<i>None selected (কোনোটি চালু নেই)</i>"}\n• <b>Pending Requests:</b> ${pendingCnt}\n• <b>Approved Users:</b> ${approvedCnt}\n• <b>Default Quick Limit:</b> ${defLimit} numbers`, kb);
+      } else if (data === "adm_bulk_services_menu") {
+        const view = adminBulkServicesView(walletConfig, platforms);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_bulk_svc_tog|")) {
+        const keys = Object.keys(platforms || {});
+        const idx = parseInt(data.split("|")[1], 10);
+        const svc = keys[idx];
+        if (!svc) return new Response("OK");
+        const allowed = getBulkAllowedServicesSet(walletConfig);
+        if (allowed.has(svc)) allowed.delete(svc);
+        else allowed.add(svc);
+        walletConfig.bulk_allowed_services = [...allowed];
+        await db.saveWalletConfig(walletConfig);
+        const view = adminBulkServicesView(walletConfig, platforms);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_bulk_svc_all|")) {
+        const mode = data.split("|")[1];
+        walletConfig.bulk_allowed_services = mode === "on" ? Object.keys(platforms || {}) : [];
+        await db.saveWalletConfig(walletConfig);
+        const view = adminBulkServicesView(walletConfig, platforms);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
       } else if (data === "adm_bulk_req_text") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_bulk_req_text" }; await db.saveUser(uid, u); }
         const curTxt = walletConfig.bulk_request_prompt || "📩 Bulk Number Approval Request\n\nআপনি একসাথে কতগুলো নাম্বার নিতে চান এবং কোন সার্ভিস/দেশ লাগবে তা লিখে পাঠান (যেমন: 30 Facebook অথবা 50):\n\nবাতিল করতে /cancel লিখুন।";
@@ -4926,24 +5191,29 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         rows.push([btn("🔙 Back", { callback_data: "adm_menu_users", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(chatId, msgId, "📋 <b>Recent Users (Top 10)</b>", ikb(rows));
       } else if (data.startsWith("adm_view_user|")) {
-        const tUid = data.split("|")[1], tu = await db.getUser(tUid);
+        const tUid = data.split("|")[1];
+        const [tu, wdTotal] = await Promise.all([db.getUser(tUid), db.countWithdrawals(null, tUid)]);
         if (!tu) { await tg.safeEditMessage(chatId, msgId, "❌ User not found.", adminPanelKb(uid, env, walletConfig)); return new Response("OK"); }
         const stTxt = tu.banned ? "🚫 <b>BANNED</b>" : "🟢 <b>Active</b>";
         const customInfo = (tu.custom_global_rate != null || (tu.custom_rates && Object.keys(tu.custom_rates).length))
           ? `\n🎁 <b>VIP Rates:</b> ${tu.custom_global_rate != null ? `Global ৳${Number(tu.custom_global_rate).toFixed(2)} ` : ""}${Object.entries(tu.custom_rates || {}).map(([k, v]) => `${k}: ৳${Number(v).toFixed(2)}`).join(", ")}`
           : "";
         const bulkInfo = tu.bulk_enabled ? `\n🟢 <b>Bulk Access:</b> Approved (Max ${tu.bulk_limit || 0} numbers${tu.bulk_cooldown_mins ? ` / ${tu.bulk_cooldown_mins}m` : ""})` : `\n🔒 <b>Bulk Access:</b> Not Approved`;
-        const msgTxt = `<blockquote>👤 <b>User Management</b>\n\n🆔 <b>ID:</b> <code>${tu.uid}</code>\n📛 <b>Name:</b> ${escapeHtml(tu.name)}\n🔗 <b>Username:</b> ${tu.username ? "@" + escapeHtml(tu.username) : "N/A"}\n💰 <b>Balance:</b> <b>৳${Number(tu.balance || 0).toFixed(2)} BDT</b>\n📌 <b>Status:</b> ${stTxt}${customInfo}${bulkInfo}</blockquote>`;
+        const walletsTxt = formatUserWalletsText(tu, walletConfig);
+        const msgTxt = `<blockquote>👤 <b>User Management</b>\n\n🆔 <b>ID:</b> <code>${tu.uid}</code>\n📛 <b>Name:</b> ${escapeHtml(tu.name)}\n🔗 <b>Username:</b> ${tu.username ? "@" + escapeHtml(tu.username) : "N/A"}\n💰 <b>Balance:</b> <b>৳${Number(tu.balance || 0).toFixed(2)} BDT</b>\n📌 <b>Status:</b> ${stTxt}${customInfo}${bulkInfo}\n\n💳 <b>Payment Wallets:</b>\n${walletsTxt}</blockquote>`;
         const kb = ikb([
-          [btn("➕ Add Balance", { callback_data: `adm_user_bal|add|${tu.uid}`, style: "success" })],
-          [btn("➖ Deduct Balance", { callback_data: `adm_user_bal|sub|${tu.uid}`, style: "primary" })],
+          [btn(`📜 Withdraw History (${wdTotal})`, { callback_data: `adm_user_wd_hist|${tu.uid}|0`, style: "primary" })],
+          [btn("➕ Add Balance", { callback_data: `adm_user_bal|add|${tu.uid}`, style: "success" }), btn("➖ Deduct Balance", { callback_data: `adm_user_bal|sub|${tu.uid}`, style: "primary" })],
           [btn("🎁 Set Custom Reward (VIP)", { callback_data: `adm_user_reward|${tu.uid}`, style: "primary" })],
           [btn(tu.bulk_enabled ? `🟢 Bulk: ON (Limit ${tu.bulk_limit || 0})` : "🔒 Enable Bulk & Set Limit", { callback_data: `adm_user_bulk|${tu.uid}`, style: tu.bulk_enabled ? "success" : "primary" })],
-          [btn("🔄 Reset Balance to ৳0", { callback_data: `adm_user_zero_confirm|${tu.uid}`, style: "danger" })],
-          [btn(tu.banned ? "✅ Unban User" : "🚫 Ban User", { callback_data: `adm_user_ban_confirm|${tu.uid}`, style: tu.banned ? "success" : "danger" })],
+          [btn("🔄 Reset Balance to ৳0", { callback_data: `adm_user_zero_confirm|${tu.uid}`, style: "danger" }), btn(tu.banned ? "✅ Unban User" : "🚫 Ban User", { callback_data: `adm_user_ban_confirm|${tu.uid}`, style: tu.banned ? "success" : "danger" })],
           [btn("🔙 Back", { callback_data: "adm_menu_users", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
         await tg.safeEditMessage(chatId, msgId, msgTxt, kb);
+      } else if (data.startsWith("adm_user_wd_hist|")) {
+        const [, tUid, pStr] = data.split("|");
+        const view = await buildAdminWithdrawHistoryView(db, walletConfig, "all", parseInt(pStr, 10) || 0, tUid);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
       } else if (data.startsWith("adm_user_bulk|")) {
         const tUid = data.split("|")[1], tu = await db.getUser(tUid);
         if (!tu) return new Response("OK");
@@ -5726,6 +5996,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       else if (data === "adm_menu_wallet") {
         const [wTxt, wKb] = adminWalletMenuPayload(walletConfig);
         await tg.safeEditMessage(chatId, msgId, wTxt, wKb);
+      } else if (data === "adm_toggle_withdraw") {
+        walletConfig.withdraw_enabled = !(walletConfig.withdraw_enabled !== false);
+        await db.saveWalletConfig(walletConfig);
+        const [wTxt, wKb] = adminWalletMenuPayload(walletConfig, `🔔 <b>Withdraw System turned ${walletConfig.withdraw_enabled ? "ON 🟢" : "OFF 🔴"}!</b>`);
+        await tg.safeEditMessage(chatId, msgId, wTxt, wKb);
       } else if (data === "adm_toggle_dual_currency") {
         walletConfig.dual_currency_enabled = !(walletConfig.dual_currency_enabled !== false);
         if (!walletConfig.dual_currency_enabled) walletConfig.default_currency = "BDT";
@@ -6131,26 +6406,49 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         let totN = 0; for (const cm of Object.values(sum)) for (const c of Object.values(cm)) totN += c;
         await tg.safeEditMessage(chatId, msgId, `<blockquote>📊 <b>Stats</b>\n👥 Users: ${totU}\n📱 Numbers: ${totN}\n🔐 OTPs (24h): ${evs.length}</blockquote>`, ikb([[btn("🔄 Refresh", { callback_data: "adm_stats", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_menu_stats", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_withdraw_requests") {
-        const list = await db.getWithdrawals("pending_manual", null, 10);
-        if (!list.length) await tg.sendMessage(chatId, "✅ No pending withdrawals.");
-        for (const w of list) await tg.sendMessage(chatId, `💳 <code>${w.id}</code>\n👤 <code>${w.user_id}</code>\n🏦 ${escapeHtml(w.method)}: <code>${escapeHtml(w.account)}</code>\n💰 ${fmtDualCurrency(w.amount, w.currency || "BDT", walletConfig)}`, { reply_markup: ikb([[btn("✅ Approve", { callback_data: `wd_approve|${w.id}`, style: "success" }), btn("❌ Reject", { callback_data: `wd_reject|${w.id}`, style: "danger" })]]) });
+        const list = await db.getWithdrawals("pending_manual", null, 15, 0);
+        if (!list.length) {
+          await tg.sendMessage(chatId, "✅ No pending withdrawals.", { reply_markup: ikb([[btn("📜 View Withdraw History", { callback_data: "adm_wd_history|all|0", style: "primary" }), btn("🔙 Wallet Menu", { callback_data: "adm_menu_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]) });
+        } else {
+          const uMap = await db.getUsersBatch([...new Set(list.map((w) => String(w.user_id || "")).filter(Boolean))]);
+          for (const w of list) {
+            const wu = uMap.get(String(w.user_id || "")) || null;
+            await tg.sendMessage(chatId, formatAdminWithdrawCard(w, wu, walletConfig), { reply_markup: adminWithdrawCardKb(w, wu, true) });
+          }
+        }
+      } else if (data.startsWith("adm_wd_history|")) {
+        const [, filter, pStr] = data.split("|");
+        const view = await buildAdminWithdrawHistoryView(db, walletConfig, filter || "all", parseInt(pStr, 10) || 0, null);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
       } else if (data.startsWith("wd_approve|")) {
-        const w = await db.updateWithdrawal(data.split("|")[1], { status: "completed" });
+        const wId = data.split("|")[1];
+        const curW = await db.getWithdrawal(wId);
+        if (!curW) { await tg.sendMessage(chatId, "❌ Withdrawal record not found."); return new Response("OK"); }
+        const wu = await db.getUser(curW.user_id);
+        if (curW.status !== "pending_manual") {
+          await tg.safeEditMessage(chatId, msgId, formatAdminWithdrawCard(curW, wu, walletConfig), adminWithdrawCardKb(curW, wu, false));
+          return new Response("OK");
+        }
+        const w = await db.updateWithdrawal(wId, { status: "completed", processed_at: nowTs(), processed_by: String(uid) });
         if (w) {
-          const wu = await db.getUser(w.user_id);
           const uCur = getUserCurrency(wu, walletConfig);
-          await tg.sendMessage(w.user_id, `✅ Withdrawal <code>${w.id}</code> (${fmtDualCurrency(w.amount, uCur, walletConfig)}) approved!`).catch(() => {});
-          await tg.safeEditMessage(chatId, msgId, `✅ Approved <code>${w.id}</code> (${fmtDualCurrency(w.amount, "BDT", walletConfig)})`);
+          await tg.sendMessage(w.user_id, `✅ Withdrawal <code>${w.id}</code> (${fmtDualCurrency(w.amount, uCur, walletConfig)}) via <b>${escapeHtml(w.method)}</b> (<code>${escapeHtml(resolveWdAccount(w, wu))}</code>) approved!`).catch(() => {});
+          await tg.safeEditMessage(chatId, msgId, formatAdminWithdrawCard(w, wu, walletConfig), adminWithdrawCardKb(w, wu, false));
         }
       } else if (data.startsWith("wd_reject|")) {
-        const w = await db.getWithdrawal(data.split("|")[1]);
-        if (w && w.status === "pending_manual") {
-          await db.updateWithdrawal(w.id, { status: "rejected" });
-          const u = await db.getUser(w.user_id); if (u) { u.balance = Number(((u.balance || 0) + Number(w.amount)).toFixed(2)); await db.saveUser(w.user_id, u); }
-          const uCur = getUserCurrency(u, walletConfig);
-          await tg.sendMessage(w.user_id, `❌ Withdrawal <code>${w.id}</code> (${fmtDualCurrency(w.amount, uCur, walletConfig)}) rejected &amp; refunded.`).catch(() => {});
-          await tg.safeEditMessage(chatId, msgId, `❌ Rejected <code>${w.id}</code>`);
+        const wId = data.split("|")[1];
+        const w = await db.getWithdrawal(wId);
+        if (!w) { await tg.sendMessage(chatId, "❌ Withdrawal record not found."); return new Response("OK"); }
+        const u = await db.getUser(w.user_id);
+        if (w.status !== "pending_manual") {
+          await tg.safeEditMessage(chatId, msgId, formatAdminWithdrawCard(w, u, walletConfig), adminWithdrawCardKb(w, u, false));
+          return new Response("OK");
         }
+        const updated = await db.updateWithdrawal(w.id, { status: "rejected", processed_at: nowTs(), processed_by: String(uid) });
+        if (u) { u.balance = Number((Number(u.balance || 0) + Number(w.amount || 0)).toFixed(4)); await db.saveUser(w.user_id, u); }
+        const uCur = getUserCurrency(u, walletConfig);
+        await tg.sendMessage(w.user_id, `❌ Withdrawal <code>${w.id}</code> (${fmtDualCurrency(w.amount, uCur, walletConfig)}) declined &amp; refunded to your wallet.\n💰 <b>Balance:</b> ${fmtDualCurrency(u?.balance || 0, uCur, walletConfig)}`).catch(() => {});
+        await tg.safeEditMessage(chatId, msgId, formatAdminWithdrawCard(updated || { ...w, status: "rejected" }, u, walletConfig), adminWithdrawCardKb(updated || w, u, false));
       } else if (data === "adm_rate_settings") {
         const rows = Object.keys(platforms).map((s) => [btn(`${getDefaultServiceNormalIcon(s, platforms)} ${s} (৳${walletConfig.service_rates?.[s]?.global ?? 0.5})`, { callback_data: `adm_rate_svc|${s}` })]);
         rows.push([btn("🔙 Back", { callback_data: "adm_reward_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
@@ -6544,9 +6842,22 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, "✅ Sent to Admin!");
   } else if (pa.action === "set_wallet") {
-    if (!u.wallets) u.wallets = {}; u.wallets[pa.method] = text; u.pending_action = null; await db.saveUser(uid, u);
-    await tg.sendMessage(chatId, `✅ Saved <b>${escapeHtml(pa.method)}</b>: <code>${escapeHtml(text)}</code>`);
+    const acc = text.trim();
+    if (!acc) { await tg.sendMessage(chatId, "❌ Invalid wallet number/address. Try again or /cancel:"); return new Response("OK"); }
+    if (!u.wallets) u.wallets = {}; u.wallets[pa.method] = acc; u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ Saved <b>${escapeHtml(pa.method)}</b>: <code>${escapeHtml(acc)}</code>`, { reply_markup: ikb([[btn("💸 Withdraw Now", { callback_data: "withdraw_menu", style: "success" }), btn("💰 Back to Wallet", { callback_data: "wallet_back", style: "primary" })]]) });
   } else if (pa.action === "withdraw_amount") {
+    if (walletConfig.withdraw_enabled === false) {
+      u.pending_action = null; await db.saveUser(uid, u);
+      await tg.sendMessage(chatId, "🔴 <b>Withdraw System is currently OFF!</b>\n\nঅ্যাডমিন উইথড্র সাময়িকভাবে বন্ধ রেখেছেন।");
+      return new Response("OK");
+    }
+    const accNum = String(u.wallets?.[pa.method] || "").trim();
+    if (!accNum) {
+      u.pending_action = null; await db.saveUser(uid, u);
+      await tg.sendMessage(chatId, `⚠️ Set your <b>${escapeHtml(pa.method)}</b> wallet number first!`, { reply_markup: ikb([[btn(`⚙️ Set ${pa.method}`, { callback_data: `set_w|${pa.method}`, style: "primary" })]]) });
+      return new Response("OK");
+    }
     const rawAmt = parseFloat(text), cur = pa.currency || getUserCurrency(u, walletConfig), rate = getUsdRate(walletConfig);
     const minW = Number(walletConfig.withdraw_methods?.[pa.method]?.min_withdraw ?? 10);
     const bdtAmt = cur === "USD" ? Number((rawAmt * rate).toFixed(2)) : rawAmt;
@@ -6555,11 +6866,16 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       return new Response("OK");
     }
     const finalBdt = Math.min(Number(u.balance || 0), bdtAmt);
-    u.balance = Math.max(0, Number((Number(u.balance || 0) - finalBdt).toFixed(2))); u.pending_action = null; await db.saveUser(uid, u);
+    u.balance = Math.max(0, Number((Number(u.balance || 0) - finalBdt).toFixed(4))); u.pending_action = null; await db.saveUser(uid, u);
     const wId = `W${nowTs()}${Math.floor(Math.random() * 900 + 100)}`;
-    await db.addWithdrawal({ id: wId, user_id: uid, method: pa.method, amount: finalBdt, currency: cur, requested_amount: rawAmt, account: u.wallets[pa.method], status: "pending_manual", ts: nowTs(), type: "manual" });
-    await tg.sendMessage(adminId, `💳 <b>Withdraw</b> <code>${wId}</code>\n👤 <code>${uid}</code>\n🏦 ${escapeHtml(pa.method)}: <code>${escapeHtml(u.wallets[pa.method])}</code>\n💰 ${fmtDualCurrency(finalBdt, cur, walletConfig)}`, { reply_markup: ikb([[btn("✅ Approve", { callback_data: `wd_approve|${wId}`, style: "success" }), btn("❌ Reject", { callback_data: `wd_reject|${wId}`, style: "danger" })]]) });
-    await tg.sendMessage(chatId, `✅ Request <code>${wId}</code> submitted!\n💰 <b>Amount:</b> ${fmtDualCurrency(finalBdt, cur, walletConfig)}`);
+    const wdObj = { id: wId, user_id: uid, method: pa.method, amount: finalBdt, currency: cur, requested_amount: rawAmt, account: accNum, status: "pending_manual", ts: nowTs(), type: "manual" };
+    await db.addWithdrawal(wdObj);
+    const cardTxt = formatAdminWithdrawCard(wdObj, u, walletConfig);
+    const cardKb = adminWithdrawCardKb(wdObj, u, true);
+    for (const admTarget of getWithdrawNotifyRecipients(env, walletConfig)) {
+      await tg.sendMessage(admTarget, cardTxt, { reply_markup: cardKb }).catch(() => {});
+    }
+    await tg.sendMessage(chatId, `✅ Request <code>${wId}</code> submitted!\n🏦 <b>Method:</b> ${escapeHtml(pa.method)}\n📱 <b>Wallet:</b> <code>${escapeHtml(accNum)}</code>\n💰 <b>Amount:</b> ${fmtDualCurrency(finalBdt, cur, walletConfig)}`);
   } else if (pa.action === "adm_set_rate" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text);
     if (!isNaN(val) && val >= 0) {
