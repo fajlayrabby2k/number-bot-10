@@ -386,6 +386,7 @@ function getCountryDisplayName(key) {
 }
 const _flagUnicodeCache = new Map();
 const _flagEidCache = new Map();
+const _isoCache = new Map();
 function getCountryFlagUnicode(key) {
   const [ccode] = splitCountryProvider(key);
   const ck = String(ccode || "");
@@ -706,6 +707,26 @@ function resolveCountryFlagEid(countryCode, walletConfig = null) {
   if (_flagEidCache.size >= 600) _flagEidCache.clear();
   _flagEidCache.set(memoKey, found);
   return found;
+}
+function resolveCountryIso(countryKey) {
+  const [ckRaw] = splitCountryProvider(countryKey);
+  const ck = String(ckRaw || "").replace(/^\+/, "").trim();
+  if (!ck) return "";
+  if (_isoCache.has(ck)) return _isoCache.get(ck);
+  let iso = DIAL_TO_ISO[ck] || "";
+  if (!iso) {
+    const cname = (COUNTRY_MAP[ck] || ck).replace(/[^\x00-\x7F]/g, " ").toLowerCase();
+    for (const [d, codeIso] of Object.entries(DIAL_TO_ISO)) {
+      const mapName = (COUNTRY_MAP[d] || "").replace(/[^\x00-\x7F]/g, "").split("/")[0].trim().toLowerCase();
+      if (mapName && (cname.startsWith(mapName) || cname.includes(mapName))) { iso = codeIso; break; }
+    }
+    if (!iso && /\buk\b/.test(cname)) iso = "GB";
+    if (!iso && /\busa?\b/.test(cname)) iso = "US";
+  }
+  const res = String(iso || "").toLowerCase();
+  if (_isoCache.size >= 600) _isoCache.clear();
+  _isoCache.set(ck, res);
+  return res;
 }
 function getCountryFlagEmoji(countryCode, walletConfig = null) {
   if (globalThis._useCustomEmojis === false) return getCountryFlagUnicode(countryCode);
@@ -1200,15 +1221,20 @@ const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS users (uid TEXT PRIMARY KEY, name TEXT DEFAULT '', username TEXT DEFAULT '', joined INTEGER DEFAULT 0, last_seen INTEGER DEFAULT 0, balance REAL DEFAULT 0.0, referred_by TEXT, referral_count INTEGER DEFAULT 0, referral_earnings REAL DEFAULT 0.0, referred_users TEXT DEFAULT '[]', service TEXT DEFAULT 'Facebook', country TEXT DEFAULT '', pending_action TEXT, wallets TEXT DEFAULT '{}', otps TEXT DEFAULT '[]', auto_withdraw_history TEXT DEFAULT '{}', extra TEXT DEFAULT '{}')`,
   `CREATE TABLE IF NOT EXISTS numbers (id INTEGER PRIMARY KEY AUTOINCREMENT, service TEXT NOT NULL, country_key TEXT NOT NULL, number TEXT NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS idx_numbers_svc_country ON numbers(service, country_key, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_numbers_num ON numbers(number)`,
   `CREATE TABLE IF NOT EXISTS sold (id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT NOT NULL, clean_number TEXT NOT NULL, service TEXT DEFAULT 'Facebook', country TEXT DEFAULT '', user_id TEXT NOT NULL, ts INTEGER NOT NULL, expires_at INTEGER, last_6 TEXT, last_4 TEXT, last_3 TEXT)`,
   `CREATE INDEX IF NOT EXISTS idx_sold_clean ON sold(clean_number)`,
   `CREATE INDEX IF NOT EXISTS idx_sold_last6 ON sold(last_6)`,
   `CREATE INDEX IF NOT EXISTS idx_sold_last4 ON sold(last_4)`,
   `CREATE INDEX IF NOT EXISTS idx_sold_user_exp ON sold(user_id, expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_sold_exp ON sold(expires_at)`,
   `CREATE TABLE IF NOT EXISTS otp_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, country TEXT, service TEXT, user_id TEXT, inbox INTEGER DEFAULT 0, number TEXT, code TEXT, sms TEXT, digits INTEGER DEFAULT 0, lang TEXT, duplicate INTEGER DEFAULT 0)`,
   `CREATE INDEX IF NOT EXISTS idx_otp_events_ts ON otp_events(ts)`,
   `CREATE INDEX IF NOT EXISTS idx_otp_events_inbox_ts ON otp_events(inbox, ts)`,
+  `CREATE INDEX IF NOT EXISTS idx_otp_events_user_inbox ON otp_events(user_id, inbox)`,
   `CREATE TABLE IF NOT EXISTS withdrawals (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, method TEXT, amount REAL DEFAULT 0.0, account TEXT, status TEXT, ts INTEGER, type TEXT, extra TEXT DEFAULT '{}')`,
+  `CREATE INDEX IF NOT EXISTS idx_withdrawals_user_ts ON withdrawals(user_id, ts)`,
+  `CREATE INDEX IF NOT EXISTS idx_withdrawals_status_ts ON withdrawals(status, ts)`,
   `CREATE TABLE IF NOT EXISTS filtered_numbers (clean TEXT PRIMARY KEY, number TEXT, ts INTEGER, service TEXT, country TEXT, code TEXT)`,
   `CREATE TABLE IF NOT EXISTS seen_api_msgs (msg_key TEXT PRIMARY KEY, ts INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS support_map (msg_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, ts INTEGER NOT NULL)`,
@@ -1221,22 +1247,41 @@ class BotDB {
   constructor(d1) { this.d1 = d1; this._cache = new Map(); this._userCache = new Map(); }
   async initSchema() {
     for (const sql of SCHEMA_STATEMENTS) await this.d1.prepare(sql).run();
+    globalThis._extraIdxReady = true;
+  }
+  async ensureExtraIndexes() {
+    if (globalThis._extraIdxReady) return;
+    globalThis._extraIdxReady = true;
+    try {
+      await this.d1.batch([
+        this.d1.prepare("CREATE INDEX IF NOT EXISTS idx_numbers_num ON numbers(number)"),
+        this.d1.prepare("CREATE INDEX IF NOT EXISTS idx_sold_exp ON sold(expires_at)"),
+        this.d1.prepare("CREATE INDEX IF NOT EXISTS idx_otp_events_inbox_ts ON otp_events(inbox, ts)"),
+        this.d1.prepare("CREATE INDEX IF NOT EXISTS idx_otp_events_user_inbox ON otp_events(user_id, inbox)"),
+        this.d1.prepare("CREATE INDEX IF NOT EXISTS idx_withdrawals_user_ts ON withdrawals(user_id, ts)"),
+        this.d1.prepare("CREATE INDEX IF NOT EXISTS idx_withdrawals_status_ts ON withdrawals(status, ts)"),
+      ]);
+    } catch { globalThis._extraIdxReady = false; }
   }
   async preloadCore(uid = null, needSummary = false) {
     const now = Date.now();
     const mem = globalThis._kvMemCache;
-    const memValid = mem && (now - mem.ts < 300000);
+    const memValid = mem && (now - mem.ts < 30000);
     const uCache = globalThis._userMemCache || (globalThis._userMemCache = new Map());
     const uKey = uid ? String(uid) : "";
     const uCached = uKey ? uCache.get(uKey) : null;
-    const uValid = uCached && (now - uCached.ts < 60000);
-    const sumValid = !needSummary || (globalThis._numSummaryCache && (now - globalThis._numSummaryCache.ts < 90000));
+    const uValid = uCached && (now - uCached.ts < 10000);
+    const sumValid = !needSummary || (globalThis._numSummaryCache && (now - globalThis._numSummaryCache.ts < 10000));
     if (memValid) {
-      for (const [k, v] of Object.entries(mem.data)) this._cache.set(k, v);
+      for (const [k, v] of Object.entries(mem.data)) {
+        if (k !== "numbers_summary" || sumValid) this._cache.set(k, v);
+      }
       const ops = [];
       if (uKey && !uValid) ops.push(this.d1.prepare("SELECT * FROM users WHERE uid = ?").bind(uKey).first());
       else if (uKey) this._userCache.set(uKey, uCached.u);
-      if (!sumValid) ops.push(this.d1.prepare("SELECT service, country_key, COUNT(*) as cnt FROM numbers GROUP BY service, country_key").all());
+      if (!sumValid) {
+        ops.push(this.d1.prepare("SELECT value FROM kv_store WHERE key = 'numbers_summary'").first());
+      }
       if (!ops.length) return;
       const resArr = await Promise.all(ops);
       let idx = 0;
@@ -1246,16 +1291,24 @@ class BotDB {
         uCache.set(uKey, { ts: now, u });
       }
       if (!sumValid) {
-        const out = {};
-        for (const r of resArr[idx]?.results || []) { if (!out[r.service]) out[r.service] = {}; out[r.service][r.country_key] = r.cnt; }
-        globalThis._numSummaryCache = { ts: now, data: out };
+        const kvRow = resArr[idx];
+        if (kvRow?.value) {
+          try {
+            const parsed = JSON.parse(kvRow.value);
+            if (parsed && typeof parsed === "object") {
+              this._cache.set("numbers_summary", parsed);
+              mem.data.numbers_summary = parsed;
+              globalThis._numSummaryCache = { ts: now, data: parsed };
+            }
+          } catch {}
+        }
+        if (!globalThis._numSummaryCache || (now - globalThis._numSummaryCache.ts >= 10000)) await this.getAllNumbersSummary(true);
       }
       return;
     }
-    const kvPromise = this.d1.prepare("SELECT key, value FROM kv_store WHERE key IN ('wallet_config', 'platforms', 'providers')").all();
+    const kvPromise = this.d1.prepare("SELECT key, value FROM kv_store WHERE key IN ('wallet_config', 'platforms', 'providers', 'numbers_summary')").all();
     const userPromise = (uKey && !uValid) ? this.d1.prepare("SELECT * FROM users WHERE uid = ?").bind(uKey).first() : Promise.resolve(null);
-    const sumPromise = !sumValid ? this.d1.prepare("SELECT service, country_key, COUNT(*) as cnt FROM numbers GROUP BY service, country_key").all() : Promise.resolve(null);
-    const [kvRes, uRow, sumRes] = await Promise.all([kvPromise, userPromise, sumPromise]);
+    const [kvRes, uRow] = await Promise.all([kvPromise, userPromise]);
     const memData = {};
     for (const row of kvRes?.results || []) {
       try { const p = JSON.parse(row.value); this._cache.set(row.key, p); memData[row.key] = p; } catch {}
@@ -1264,10 +1317,10 @@ class BotDB {
     if (!this._cache.has("platforms")) { const d = _cloneFast(DEFAULT_PLATFORMS); this._cache.set("platforms", d); memData.platforms = d; }
     if (!this._cache.has("providers")) { this._cache.set("providers", ["RX SMS"]); memData.providers = ["RX SMS"]; }
     globalThis._kvMemCache = { ts: now, data: memData };
-    if (sumRes) {
-      const out = {};
-      for (const r of sumRes.results || []) { if (!out[r.service]) out[r.service] = {}; out[r.service][r.country_key] = r.cnt; }
-      globalThis._numSummaryCache = { ts: now, data: out };
+    if (memData.numbers_summary && typeof memData.numbers_summary === "object") {
+      globalThis._numSummaryCache = { ts: now, data: memData.numbers_summary };
+    } else if (needSummary) {
+      await this.getAllNumbersSummary(true);
     }
     if (uKey) {
       const u = uValid ? uCached.u : this._rowToUser(uRow);
@@ -1292,7 +1345,7 @@ class BotDB {
     this._cache.set(key, val);
     if (globalThis._kvMemCache?.data) {
       globalThis._kvMemCache.data[key] = val;
-      globalThis._kvMemCache.ts = Date.now();
+      if (key === "wallet_config" || key === "platforms" || key === "providers") globalThis._kvMemCache.ts = Date.now();
     }
     await this.d1.prepare("INSERT INTO kv_store (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at").bind(key, JSON.stringify(val), nowTs()).run();
   }
@@ -1317,6 +1370,7 @@ class BotDB {
     }
     _flagUnicodeCache.clear();
     _flagEidCache.clear();
+    _isoCache.clear();
     _hydratedCfgs.add(cfg);
     globalThis._useCustomEmojis = cfg?.use_custom_emojis !== false;
     globalThis._dualCurrencyEnabled = cfg?.dual_currency_enabled !== false;
@@ -1350,6 +1404,7 @@ class BotDB {
   }
   saveLeaderboard(lb) {
     globalThis._lbBoardCache = null;
+    globalThis._lbApiCacheMap = null;
     globalThis._lbKvCache = { ts: Date.now(), data: lb };
     return this.setKV("leaderboard", lb);
   }
@@ -1456,11 +1511,30 @@ class BotDB {
   }
   async getAllNumbersSummary(forceFresh = false) {
     const now = Date.now(), c = globalThis._numSummaryCache;
-    if (!forceFresh && c && now - c.ts < 90000) return c.data;
+    if (!forceFresh && c && now - c.ts < 10000) return c.data;
+    if (!forceFresh) {
+      this._cache.delete("numbers_summary");
+      const kvSum = await this.getKV("numbers_summary", null);
+      if (kvSum && typeof kvSum === "object" && !Array.isArray(kvSum)) {
+        globalThis._numSummaryCache = { ts: now, data: kvSum };
+        return kvSum;
+      }
+    }
     const { results } = await this.d1.prepare("SELECT service, country_key, COUNT(*) as cnt FROM numbers GROUP BY service, country_key").all();
     const out = {}; for (const r of results || []) { if (!out[r.service]) out[r.service] = {}; out[r.service][r.country_key] = r.cnt; }
     globalThis._numSummaryCache = { ts: now, data: out };
+    if (globalThis._kvMemCache?.data) globalThis._kvMemCache.data.numbers_summary = out;
+    await this.setKV("numbers_summary", out).catch(() => {});
     return out;
+  }
+  async _updateNumSummary(mutatorFn) {
+    const sum = _cloneFast(await this.getAllNumbersSummary(false));
+    mutatorFn(sum);
+    globalThis._numSummaryCache = { ts: Date.now(), data: sum };
+    if (globalThis._kvMemCache?.data) globalThis._kvMemCache.data.numbers_summary = sum;
+    globalThis._trafficApiCache = null;
+    await this.setKV("numbers_summary", sum).catch(() => {});
+    return sum;
   }
   async getNumbersList(svc, cKey, limit = 1) {
     const { results } = await this.d1.prepare("SELECT number FROM numbers WHERE service = ? AND country_key = ? ORDER BY id ASC LIMIT ?").bind(svc, cKey, limit).all();
@@ -1486,14 +1560,13 @@ class BotDB {
       poppedNums = results.map((r) => r.number);
     }
     if (!poppedNums.length) return [];
-    const cache = globalThis._numSummaryCache?.data;
-    if (cache?.[svc]?.[cKey] !== undefined) {
-      const remCnt = Math.max(0, Number(cache[svc][cKey]) - poppedNums.length);
-      if (remCnt > 0) cache[svc][cKey] = remCnt;
-      else delete cache[svc][cKey];
-    } else {
-      this._invalidateNumCache();
-    }
+    await this._updateNumSummary((sum) => {
+      if (sum?.[svc]?.[cKey] !== undefined) {
+        const remCnt = Math.max(0, Number(sum[svc][cKey]) - poppedNums.length);
+        if (remCnt > 0) sum[svc][cKey] = remCnt;
+        else delete sum[svc][cKey];
+      }
+    });
     return poppedNums;
   }
   async getTrafficHistory() {
@@ -1526,39 +1599,71 @@ class BotDB {
     if (!list?.length) return 0;
     const stmt = this.d1.prepare("INSERT INTO numbers (service, country_key, number) VALUES (?, ?, ?)");
     for (let i = 0; i < list.length; i += 80) await this.d1.batch(list.slice(i, i + 80).map((n) => stmt.bind(svc, cKey, n)));
-    await this.recordTrafficStock(svc, cKey, list.length).catch(() => {});
-    this._invalidateNumCache();
+    await Promise.all([
+      this.recordTrafficStock(svc, cKey, list.length).catch(() => {}),
+      this._updateNumSummary((sum) => {
+        if (!sum[svc]) sum[svc] = {};
+        sum[svc][cKey] = Number(sum[svc][cKey] || 0) + list.length;
+      }),
+    ]);
     return list.length;
   }
-  async removeNumbersByCountry(svc, cKey) { const r = await this.d1.prepare("DELETE FROM numbers WHERE service = ? AND country_key = ?").bind(svc, cKey).run(); this._invalidateNumCache(); return r.meta?.changes || 0; }
-  async removeNumbersByService(svc) { const r = await this.d1.prepare("DELETE FROM numbers WHERE service = ?").bind(svc).run(); this._invalidateNumCache(); return r.meta?.changes || 0; }
+  async removeNumbersByCountry(svc, cKey) {
+    const r = await this.d1.prepare("DELETE FROM numbers WHERE service = ? AND country_key = ?").bind(svc, cKey).run();
+    const chg = r.meta?.changes || 0;
+    if (chg) await this._updateNumSummary((sum) => { if (sum?.[svc]) delete sum[svc][cKey]; });
+    return chg;
+  }
+  async removeNumbersByService(svc) {
+    const r = await this.d1.prepare("DELETE FROM numbers WHERE service = ?").bind(svc).run();
+    const chg = r.meta?.changes || 0;
+    if (chg) await this._updateNumSummary((sum) => { delete sum[svc]; });
+    return chg;
+  }
   async removeNumbersByCleanList(cleanSet) {
     if (!cleanSet?.size) return 0;
     let rows = [];
     if (cleanSet.size <= 10) {
-      const suffixes = [...new Set([...cleanSet].map((x) => String(x).slice(-6)).filter(Boolean))];
-      if (suffixes.length) {
-        const cond = suffixes.map(() => "number LIKE ?").join(" OR ");
-        const res = await this.d1.prepare(`SELECT id, number FROM numbers WHERE ${cond}`).bind(...suffixes.map((s) => `%${s}`)).all();
+      const vals = [];
+      for (const x of cleanSet) {
+        const d = String(x || "").replace(/[^\d]/g, "");
+        if (d) { vals.push(d, `+${d}`); }
+      }
+      const uniq = [...new Set(vals)].slice(0, 40);
+      if (uniq.length) {
+        const ph = uniq.map(() => "?").join(",");
+        const res = await this.d1.prepare(`SELECT id, number, service, country_key FROM numbers WHERE number IN (${ph})`).bind(...uniq).all();
         rows = res?.results || [];
       }
     } else {
-      const res = await this.d1.prepare("SELECT id, number FROM numbers").all();
+      const res = await this.d1.prepare("SELECT id, number, service, country_key FROM numbers").all();
       rows = res?.results || [];
     }
-    const del = rows.filter((r) => cleanSet.has(String(r.number).replace(/[^\d]/g, ""))).map((r) => r.id);
+    const matchedRows = rows.filter((r) => cleanSet.has(String(r.number).replace(/[^\d]/g, "")));
+    if (!matchedRows.length) return 0;
+    const del = matchedRows.map((r) => r.id);
     for (let i = 0; i < del.length; i += 80) { const c = del.slice(i, i + 80); await this.d1.prepare(`DELETE FROM numbers WHERE id IN (${c.map(() => "?").join(",")})`).bind(...c).run(); }
-    if (del.length) this._invalidateNumCache();
+    await this._updateNumSummary((sum) => {
+      for (const r of matchedRows) {
+        if (sum?.[r.service]?.[r.country_key] !== undefined) {
+          const left = Number(sum[r.service][r.country_key]) - 1;
+          if (left > 0) sum[r.service][r.country_key] = left;
+          else delete sum[r.service][r.country_key];
+        }
+      }
+    });
     return del.length;
   }
 
   async addSold(item) {
+    globalThis._activeLast4Cache = null;
     const clean = item.clean_number || String(item.number).replace(/[^\d]/g, "");
     await this.d1.prepare("INSERT INTO sold (number, clean_number, service, country, user_id, ts, expires_at, last_6, last_4, last_3) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
       .bind(item.number, clean, item.service || "Facebook", item.country || "", String(item.user_id), item.ts, item.expires_at || null, clean.slice(-6), clean.slice(-4), clean.slice(-3)).run();
   }
   async addSoldBatch(items) {
     if (!items?.length) return;
+    globalThis._activeLast4Cache = null;
     const stmt = this.d1.prepare("INSERT INTO sold (number, clean_number, service, country, user_id, ts, expires_at, last_6, last_4, last_3) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
     for (let i = 0; i < items.length; i += 80) {
       await this.d1.batch(items.slice(i, i + 80).map((item) => {
@@ -1568,6 +1673,7 @@ class BotDB {
     }
   }
   async expireUserNumbers(uid) {
+    globalThis._activeLast4Cache = null;
     const now = nowTs();
     await this.d1.prepare("UPDATE sold SET expires_at = ? WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?)").bind(now - 1, String(uid), now).run();
   }
@@ -1630,7 +1736,7 @@ class BotDB {
     }
     return [...map.values()];
   }
-  cleanupExpiredSold() { const c = nowTs() - 7200; return this.d1.prepare("DELETE FROM sold WHERE expires_at IS NOT NULL AND expires_at < ? AND ts < ?").bind(c, c).run(); }
+  cleanupExpiredSold() { globalThis._activeLast4Cache = null; const c = nowTs() - 7200; return this.d1.prepare("DELETE FROM sold WHERE expires_at IS NOT NULL AND expires_at < ? AND ts < ?").bind(c, c).run(); }
 
   addOtpEvent(ev) {
     return this.d1.prepare("INSERT INTO otp_events (ts, country, service, user_id, inbox, number, code, sms, digits, lang, duplicate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
@@ -1730,8 +1836,13 @@ class BotDB {
     await Promise.all(batches);
   }
   async getActiveSoldLast4Set(now) {
-    const { results } = await this.d1.prepare("SELECT DISTINCT last_4 FROM sold WHERE expires_at IS NULL OR expires_at > ?").bind(now).all();
-    return new Set((results || []).map((r) => String(r.last_4 || "")).filter(Boolean));
+    const nowMs = Date.now(), cached = globalThis._activeLast4Cache;
+    if (cached && (nowMs - cached.ts < 10000)) return cached.set;
+    const { results } = await this.d1.prepare("SELECT last_4 FROM sold WHERE expires_at > ?").bind(now).all();
+    const out = new Set();
+    for (const r of results || []) if (r.last_4) out.add(String(r.last_4));
+    globalThis._activeLast4Cache = { ts: nowMs, set: out };
+    return out;
   }
   cleanupSeenApiMsgs() { return this.d1.prepare("DELETE FROM seen_api_msgs WHERE ts < ?").bind(nowTs() - 86400).run(); }
 
@@ -1916,6 +2027,141 @@ function adminWithdrawCardKb(w, wu, isPending = false, backTag = "") {
   ]);
   return ikb(rows);
 }
+function resolveTelegramTargetFromLink(explicitChatId = "", url = "") {
+  const explicit = String(explicitChatId || "").trim();
+  if (explicit) return explicit;
+  const u = String(url || "").trim();
+  if (!u) return "";
+  if (u.startsWith("@") && /^@[A-Za-z0-9_]{3,32}$/.test(u)) return u;
+  const m = /^https?:\/\/(?:t\.me|telegram\.me)\/(?:s\/)?([A-Za-z0-9_]{3,32})(?:[/?#].*)?$/i.exec(u);
+  return (m && !/^(joinchat|addlist)$/i.test(m[1])) ? `@${m[1]}` : "";
+}
+function maskWithdrawAccount(acc) {
+  const s = String(acc || "").trim();
+  if (!s) return "N/A";
+  if (s.length <= 4) return `${s[0]}•••`;
+  if (s.length <= 7) return `${s.slice(0, 2)}•••${s.slice(-2)}`;
+  return `${s.slice(0, 3)}•••••${s.slice(-3)}`;
+}
+function resolveWithdrawNewsChannel(walletConfig = {}) {
+  const cfg = walletConfig?.channel_logs?.withdraw || {};
+  if (cfg.manually_disabled === true) {
+    return { enabled: false, target: "", url: String(cfg.channel_url || "").trim(), source: "disabled", cfg };
+  }
+  const expTarget = resolveTelegramTargetFromLink(cfg.chat_id, cfg.channel_url);
+  if (expTarget) {
+    return { enabled: cfg.enabled !== false, target: expTarget, url: String(cfg.channel_url || "").trim(), source: "custom", cfg };
+  }
+  const req = Array.isArray(walletConfig?.required_channels) ? walletConfig.required_channels : [];
+  const chEntries = req.map((c) => parseChannelEntry(c)).filter((e) => e.kind !== "group" && resolveTelegramTargetFromLink(e.id, e.url));
+  const normMain = getMainChannelUrl(walletConfig).toLowerCase().replace(/\/+$/, "");
+  const picked = chEntries.find((e) => /news/i.test(`${e.id} ${e.url} ${CHANNEL_TITLE_CACHE[e.id] || ""}`))
+    || chEntries.find((e) => normMain && e.url && e.url.toLowerCase().replace(/\/+$/, "") !== normMain)
+    || chEntries[0]
+    || null;
+  if (picked) {
+    const t = resolveTelegramTargetFromLink(picked.id, picked.url);
+    return { enabled: true, target: t, url: picked.url || "", source: "auto", cfg };
+  }
+  const mainUrl = getMainChannelUrl(walletConfig);
+  const mainTarget = resolveTelegramTargetFromLink("", mainUrl);
+  if (mainTarget) {
+    return { enabled: true, target: mainTarget, url: mainUrl, source: "auto", cfg };
+  }
+  return { enabled: false, target: "", url: "", source: "none", cfg };
+}
+function formatWithdrawNewsMessage(w, wu, walletConfig) {
+  const st = String(w?.status || "pending_manual");
+  const hdr = st === "completed"
+    ? "✅ <b>WITHDRAW APPROVED / PAID</b>"
+    : (st === "rejected" ? "❌ <b>WITHDRAW DECLINED</b>" : "💸 <b>NEW WITHDRAW NOTIFICATION</b>");
+  const uName = wu?.name ? escapeHtml(wu.name) : "User";
+  const maskedUid = maskWithdrawAccount(String(w?.user_id || ""));
+  const maskedAcc = maskWithdrawAccount(resolveWdAccount(w, wu));
+  const stBadge = formatWdStatusBadge(st);
+  return (
+    `<blockquote>${hdr}\n\n` +
+    `🆔 <b>ID:</b> <code>#${escapeHtml(w?.id || "")}</code>\n` +
+    `👤 <b>User:</b> ${uName} (<code>${escapeHtml(maskedUid)}</code>)\n` +
+    `🏦 <b>Method:</b> ${wdMethodIcon(w?.method)} <b>${escapeHtml(w?.method || "N/A")}</b>\n` +
+    `📱 <b>Wallet:</b> <code>${escapeHtml(maskedAcc)}</code>\n` +
+    `💰 <b>Amount:</b> ${fmtDualCurrency(w?.amount || 0, w?.currency || "BDT", walletConfig)}\n` +
+    `📌 <b>Status:</b> ${stBadge}\n` +
+    `⏰ <b>Time:</b> ${formatWdTimeBd(w?.ts)}</blockquote>`
+  );
+}
+function buildWithdrawNewsKeyboard(botUrl, mainChUrl = "", newsUrl = "") {
+  const row = [];
+  if (botUrl) row.push(btn("🤖 Open Bot", { url: botUrl, style: "success" }));
+  const cleanMain = String(mainChUrl || "").trim();
+  const cleanNews = String(newsUrl || "").trim();
+  if (cleanMain && cleanMain.toLowerCase().replace(/\/+$/, "") !== cleanNews.toLowerCase().replace(/\/+$/, "")) {
+    row.push(btn("📢 Main Channel", { url: cleanMain, style: "primary" }));
+  }
+  return row.length ? ikb([row]) : null;
+}
+async function syncWithdrawNewsChannelPost(db, tg, w, wu, walletConfig, isUpdate = false) {
+  if (!w) return null;
+  const info = resolveWithdrawNewsChannel(walletConfig);
+  const wdTg = info.cfg?.bot_token ? new TelegramAPI(info.cfg.bot_token) : tg;
+  const botUrl = await getBotUrl(tg);
+  const mainChUrl = getMainChannelUrl(walletConfig);
+  const msgTxt = formatWithdrawNewsMessage(w, wu, walletConfig);
+  const kb = buildWithdrawNewsKeyboard(botUrl, mainChUrl, info.url);
+  if (isUpdate) {
+    if (!w.news_channel_chat_id || !w.news_channel_msg_id) return null;
+    try {
+      return await wdTg.safeEditMessage(w.news_channel_chat_id, w.news_channel_msg_id, msgTxt, kb);
+    } catch {
+      return null;
+    }
+  }
+  if (!info.enabled || !info.target) return null;
+  try {
+    const res = await wdTg.sendMessage(info.target, msgTxt, { disable_web_page_preview: true, ...(kb ? { reply_markup: kb } : {}) });
+    globalThis._lastWdNewsStatus = { ok: Boolean(res?.ok), target: info.target, err: res?.ok ? "" : String(res?.description || "Telegram rejected message"), ts: nowTs() };
+    if (res?.ok && res.result?.message_id && db && w.id) {
+      await db.updateWithdrawal(w.id, { news_channel_chat_id: info.target, news_channel_msg_id: res.result.message_id }).catch(() => {});
+    }
+    return res;
+  } catch (e) {
+    globalThis._lastWdNewsStatus = { ok: false, target: info.target, err: String(e?.message || e || "Send error"), ts: nowTs() };
+    return null;
+  }
+}
+function buildWithdrawNewsSettingsView(walletConfig) {
+  const info = resolveWithdrawNewsChannel(walletConfig);
+  const cfg = info.cfg || {};
+  const hasCustom = Boolean(String(cfg.chat_id || "").trim() || String(cfg.channel_url || "").trim());
+  const isOn = info.enabled && Boolean(info.target);
+  const srcTxt = info.source === "custom" ? "Custom Setup ✅" : (info.source === "auto" ? "Auto-Detected (Required/Main Channel) ⚡" : (info.source === "disabled" ? "Manually Turned OFF" : "Not Configured"));
+  const lastSt = globalThis._lastWdNewsStatus;
+  const stLine = lastSt ? `\n• <b>Last Post:</b> ${lastSt.ok ? `✅ OK (<code>${escapeHtml(lastSt.target)}</code>)` : `❌ Failed: <code>${escapeHtml(lastSt.err)}</code>`}` : "";
+  const req = Array.isArray(walletConfig?.required_channels) ? walletConfig.required_channels : [];
+  const chEntries = req.map((c, idx) => ({ e: parseChannelEntry(c), idx })).filter(({ e }) => e.kind !== "group" && resolveTelegramTargetFromLink(e.id, e.url));
+  const rows = [
+    [btn(info.enabled ? "📢 News Notify: ON ✅" : "📢 News Notify: OFF ❌", { callback_data: "adm_toggle_wd_news", style: info.enabled ? "success" : "danger" })],
+    [btn("🔗 Set Channel Link", { callback_data: "adm_set_wd_news_url", style: "success" }), btn("💬 Set Channel Chat ID", { callback_data: "adm_set_wd_news_id", style: "primary" })],
+  ];
+  for (const { e, idx } of chEntries) {
+    const t = resolveTelegramTargetFromLink(e.id, e.url);
+    if (t && t !== cfg.chat_id) {
+      rows.push([btn(`📌 Use Force-Join Channel: ${e.id}`, { callback_data: `adm_pick_wd_news|${idx}`, style: "primary" })]);
+    }
+  }
+  if (info.target) rows.push([btn("🧪 Send Test Notification", { callback_data: "adm_wd_news_test", style: "primary" })]);
+  if (hasCustom) rows.push([btn("🗑️ Clear Custom Channel", { callback_data: "adm_clear_wd_news", style: "danger" })]);
+  rows.push([btn("🔙 Back", { callback_data: "adm_menu_wallet", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  const text = (
+    `📢 <b>Withdraw News Channel Setup</b>\n\n` +
+    `• <b>Status:</b> ${isOn ? "🟢 ON (উইথড্র করলেই নিউজ চ্যানেলে পোস্ট যাবে)" : "🔴 OFF"}\n` +
+    `• <b>Source:</b> ${srcTxt}\n` +
+    `• <b>Target Channel ID:</b> ${info.target ? `<code>${escapeHtml(info.target)}</code>` : "<i>Not Set</i>"}\n` +
+    `• <b>Channel Link:</b> ${info.url ? `<code>${escapeHtml(info.url)}</code>` : "<i>Not Set</i>"}${stLine}\n\n` +
+    `💡 <i>টিপস: আপনার নিউজ চ্যানেলে বটকে <b>Admin</b> বানিয়ে চ্যানেলের ভেতর <code>/setnewschannel</code> লিখলেও সরাসরি কানেক্ট হয়ে যাবে! (প্রাইভেসি রক্ষায় ওয়ালেট নাম্বারের মাঝের অংশ হাইড থাকবে ও অ্যাপ্রুভ/ডিক্লাইন করলে মেসেজ অটো আপডেট হবে)</i>`
+  );
+  return [text, ikb(rows)];
+}
 async function buildAdminWithdrawHistoryView(db, walletConfig, filter = "all", page = 0, targetUid = null) {
   const validFilter = ["all", "pending_manual", "completed", "rejected"].includes(filter) ? filter : "all";
   const dbStatus = validFilter === "all" ? null : validFilter;
@@ -2054,9 +2300,10 @@ async function submitWithdrawalRequest(db, tg, env, chatId, uid, u, method, rawA
   await db.addWithdrawal(wdObj);
   const cardTxt = formatAdminWithdrawCard(wdObj, u, walletConfig);
   const cardKb = adminWithdrawCardKb(wdObj, u, true);
-  for (const admTarget of getWithdrawNotifyRecipients(env, walletConfig)) {
-    await tg.sendMessage(admTarget, cardTxt, { reply_markup: cardKb }).catch(() => {});
-  }
+  const adminPromises = getWithdrawNotifyRecipients(env, walletConfig).map((admTarget) =>
+    tg.sendMessage(admTarget, cardTxt, { reply_markup: cardKb }).catch(() => {})
+  );
+  await Promise.all([...adminPromises, syncWithdrawNewsChannelPost(db, tg, wdObj, u, walletConfig, false)]);
   const doneTxt = `✅ <b>Withdraw Request Submitted!</b>\n\n💳 <b>ID:</b> <code>${wId}</code>\n🏦 <b>Method:</b> ${escapeHtml(method)}\n📱 <b>Wallet:</b> <code>${escapeHtml(accNum)}</code>\n💰 <b>Amount:</b> ${fmtDualCurrency(finalBdt, cur, walletConfig)}\n📌 <b>Status:</b> ⏳ Pending Admin Approval`;
   const doneKb = ikb([[btn("📜 Withdraw History", { callback_data: "my_wd_history|0|wallet", style: "primary" }), btn("💰 Back to Wallet", { callback_data: "wallet_back", style: "success" })]]);
   if (editMsgId) await tg.safeEditMessage(chatId, editMsgId, doneTxt, doneKb);
@@ -2070,9 +2317,11 @@ function adminWalletMenuPayload(walletConfig, statusNote = "", pendingCount = nu
   const defCur = dualOn && String(walletConfig.default_currency || "BDT").toUpperCase() === "USD" ? "USD" : "BDT";
   const wSummary = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => `• <b>${escapeHtml(m)}:</b> ৳${Number(d.min_withdraw ?? 10).toFixed(2)}${dualOn ? ` (${fmtCurrency(d.min_withdraw ?? 10, "USD", walletConfig)})` : ""}`).join("\n");
   const pendLbl = pendingCount !== null ? `⏳ Pending (${pendingCount})` : "⏳ Pending Requests";
-  const text = `💰 <b>Wallet &amp; Withdraw</b>\n\n${statusNote ? `${statusNote}\n` : ""}💸 <b>Withdraw System:</b> <b>${wdOn ? "🟢 ON (Users can withdraw)" : "🔴 OFF (Disabled)"}</b>\n💱 <b>Dual Currency (USD $):</b> <b>${dualOn ? "ON ✅ (BDT + USD)" : "OFF ❌ (BDT Only)"}</b>\n💵 <b>1 USD Rate:</b> <code>$1 USD = ৳${usdRate.toFixed(2)} BDT</code>\n🌐 <b>Default Currency:</b> <b>${defCur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)"}</b>\n\n<b>💳 Current Minimum Withdraw:</b>\n${wSummary || "৳10.00"}`;
+  const newsInfo = resolveWithdrawNewsChannel(walletConfig);
+  const newsOn = newsInfo.enabled && Boolean(newsInfo.target);
+  const text = `💰 <b>Wallet &amp; Withdraw</b>\n\n${statusNote ? `${statusNote}\n` : ""}💸 <b>Withdraw System:</b> <b>${wdOn ? "🟢 ON (Users can withdraw)" : "🔴 OFF (Disabled)"}</b>\n📢 <b>News Channel Notify:</b> <b>${newsOn ? `🟢 ON (${escapeHtml(newsInfo.target)})` : "🔴 OFF"}</b>\n💱 <b>Dual Currency (USD $):</b> <b>${dualOn ? "ON ✅ (BDT + USD)" : "OFF ❌ (BDT Only)"}</b>\n💵 <b>1 USD Rate:</b> <code>$1 USD = ৳${usdRate.toFixed(2)} BDT</code>\n🌐 <b>Default Currency:</b> <b>${defCur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)"}</b>\n\n<b>💳 Current Minimum Withdraw:</b>\n${wSummary || "৳10.00"}`;
   const kb = ikb([
-    [btn(wdOn ? "🟢 Withdraw System: ON" : "🔴 Withdraw System: OFF", { callback_data: "adm_toggle_withdraw", style: wdOn ? "success" : "danger" })],
+    [btn(wdOn ? "🟢 Withdraw System: ON" : "🔴 Withdraw System: OFF", { callback_data: "adm_toggle_withdraw", style: wdOn ? "success" : "danger" }), btn(newsOn ? "📢 News Notify: ON ✅" : "📢 News Notify: OFF", { callback_data: "adm_wd_news_menu", style: newsOn ? "success" : "primary" })],
     [btn(pendLbl, { callback_data: "adm_withdraw_requests", style: pendingCount > 0 ? "success" : "primary" }), btn("📜 Withdraw History", { callback_data: "adm_wd_history|all|0", style: "primary" })],
     [btn(`💱 Dual Currency: ${dualOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_dual_currency", style: dualOn ? "success" : "danger" }), btn(`🌐 Default: ${defCur}`, { callback_data: "adm_toggle_default_currency", style: "primary" })],
     [btn(`💵 $1 = ৳${usdRate.toFixed(2)}`, { callback_data: "adm_set_usd_rate", style: "primary" }), btn("💳 Min Withdraw", { callback_data: "adm_min_withdraw_menu", style: "primary" })],
@@ -2675,19 +2924,25 @@ function getLeaderboardConfig(lb) {
 }
 async function syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, dayKeys = []) {
   if (!lb || !dayKeys.length) return lb;
+  const nowMs = Date.now();
+  const syncMap = globalThis._lastLbDaySync || (globalThis._lastLbDaySync = new Map());
   const curTodayKey = new Date((nowTs() + 6 * 3600) * 1000).toISOString().slice(0, 10);
   let dirty = false;
   for (const dk of dayKeys) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dk || ""))) continue;
+    const ttlMs = dk === curTodayKey ? 120000 : 600000;
+    const prevSync = syncMap.get(dk) || 0;
+    if (prevSync && (nowMs - prevSync < ttlMs)) continue;
     const statMap = lb.daily_stats?.[dk] || {};
     const statCount = Object.values(statMap).reduce((s, v) => s + Number(v || 0), 0);
     const curSvcMap = lb.daily_service_payouts?.[dk] || {};
     const recordedSvcCount = Object.values(curSvcMap).reduce((s, d) => s + Number(d?.otps || 0), 0);
     const recordedPayout = Math.max(0, Number(lb.daily_payouts?.[dk] || 0));
-    if (dk < curTodayKey && recordedSvcCount > 0 && recordedSvcCount >= statCount && recordedPayout > 0) continue;
+    if (dk < curTodayKey && recordedSvcCount > 0 && recordedSvcCount >= statCount && recordedPayout > 0) { syncMap.set(dk, nowMs); continue; }
     const startSec = Math.floor(Date.parse(`${dk}T00:00:00Z`) / 1000) - 6 * 3600;
     const endSec = startSec + 86400;
     const res = await db.d1.prepare("SELECT country, service, user_id FROM otp_events WHERE inbox = 1 AND ts >= ? AND ts < ?").bind(startSec, endSec).all().catch(() => null);
+    syncMap.set(dk, nowMs);
     const rows = res?.results || [];
     if (!rows.length) continue;
     const uIds = [...new Set(rows.map((r) => String(r.user_id || "")).filter((id) => id && id !== "No User"))];
@@ -3196,7 +3451,8 @@ function renderBoard(data){
       + '<div class="rule-row"><span>🥈 Silver</span><b>'+(reqs.silver_min||5)+'+ OTPs/day</b></div></div>';
 }
 loadBoard();
-setInterval(loadBoard, 20000);
+setInterval(() => { if (!document.hidden) loadBoard(); }, 15000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) loadBoard(); });
 </script>
 </body>
 </html>`;
@@ -3204,7 +3460,7 @@ setInterval(loadBoard, 20000);
 
 async function getTrafficStats(db, walletConfig) {
   const mins = Number(walletConfig.live_traffic_minutes || 60);
-  const [events, summary] = await Promise.all([db.getOtpEventsSince(nowTs() - mins * 60, 2000), db.getAllNumbersSummary(true)]);
+  const [events, summary] = await Promise.all([db.getOtpEventsSince(nowTs() - mins * 60, 1000), db.getAllNumbersSummary(false)]);
   const stockedPairs = new Set();
   for (const [sName, cmap] of Object.entries(summary || {})) {
     const ns = normalizeServiceName(sName);
@@ -3288,16 +3544,39 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   const todaySpan = Math.max(3600, now - todayStartUtc);
   const histSpan = Math.max(3600, now - historyStartUtc);
 
-  const [evRes, recentRowsRes, allEvRes, soldRes, stockHist, summary] = await Promise.all([
-    db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE ts >= ? AND inbox = 1 ORDER BY ts DESC LIMIT 3000").bind(historyStartUtc).all().catch(() => ({ results: [] })),
-    db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE inbox = 1 ORDER BY id DESC LIMIT 30").all().catch(() => ({ results: [] })),
-    db.d1.prepare("SELECT country, service, COUNT(*) as cnt, MIN(ts) as first_ts, MAX(ts) as latest_ts FROM otp_events WHERE inbox = 1 GROUP BY country, service").all().catch(() => ({ results: [] })),
-    db.d1.prepare("SELECT country, service, COUNT(*) as cnt, MIN(ts) as first_ts, MAX(ts) as latest_ts FROM sold GROUP BY country, service").all().catch(() => ({ results: [] })),
+  const nowMs = Date.now();
+  let pastData = (globalThis._trafficPastCache && (nowMs - globalThis._trafficPastCache.ts < 600000)) ? globalThis._trafficPastCache : null;
+  if (!pastData) {
+    const kvPast = await db.getKV("traffic_past_summary", null);
+    if (kvPast && typeof kvPast === "object" && kvPast.ts && (nowMs - kvPast.ts < 600000)) {
+      pastData = kvPast;
+      globalThis._trafficPastCache = kvPast;
+    }
+  }
+  const needPast = !pastData;
+  const [evRes, pastQueriesRes, stockHist, summary] = await Promise.all([
+    db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE inbox = 1 AND ts >= ? ORDER BY ts DESC LIMIT 600").bind(historyStartUtc).all().catch(() => ({ results: [] })),
+    needPast ? Promise.all([
+      db.d1.prepare("SELECT country, service, COUNT(*) as cnt, MIN(ts) as first_ts, MAX(ts) as latest_ts FROM otp_events WHERE inbox = 1 GROUP BY country, service").all().catch(() => ({ results: [] })),
+      db.d1.prepare("SELECT country, service, COUNT(*) as cnt, MIN(ts) as first_ts, MAX(ts) as latest_ts FROM sold GROUP BY country, service").all().catch(() => ({ results: [] })),
+    ]) : Promise.resolve(null),
     db.getTrafficHistory().catch(() => ({})),
-    db.getAllNumbersSummary(true).catch(() => ({})),
+    db.getAllNumbersSummary(false).catch(() => ({})),
   ]);
   const events = evRes?.results || [];
-  const lastRow = (recentRowsRes?.results || []).find((ev) => {
+  let recentRows = events;
+  if (!recentRows.length) {
+    const recRes = await db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE inbox = 1 ORDER BY id DESC LIMIT 10").all().catch(() => ({ results: [] }));
+    recentRows = recRes?.results || [];
+  }
+  if (needPast && pastQueriesRes) {
+    pastData = { ts: nowMs, allEv: pastQueriesRes[0]?.results || [], sold: pastQueriesRes[1]?.results || [] };
+    globalThis._trafficPastCache = pastData;
+    await db.setKV("traffic_past_summary", pastData).catch(() => {});
+  }
+  const allEvRes = { results: pastData?.allEv || [] };
+  const soldRes = { results: pastData?.sold || [] };
+  const lastRow = recentRows.find((ev) => {
     const cRaw = String(ev.country || "unknown");
     const svc = normalizeServiceName(ev.service || "Unknown");
     return !isServiceCountryHidden(walletConfig, svc, cRaw);
@@ -3327,22 +3606,31 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     const ns = normalizeServiceName(raw || "Unknown");
     return normSvcCanon.get(ns.toLowerCase()) || ns;
   };
-  const normBase = (v) => (splitCountryProvider(v)[0] || String(v || "")).replace(/^\+/, "");
-  const hasStockFor = (baseCountry, svc) => {
-    const sMap = normSummary[svc] || {};
-    const bNorm = normBase(baseCountry);
-    return Object.entries(sMap).some(([k, cnt]) => Number(cnt || 0) > 0 && normBase(k) === bNorm);
+  const normBase = (v) => (splitCountryProvider(v)[0] || String(v || "")).replace(/^\+/, "").trim();
+  const normVariantKey = (v) => {
+    const [base, prov] = splitCountryProvider(v);
+    return makeCountryProviderKey(String(base || "").replace(/^\+/, "").trim(), prov);
   };
-  const ensurePastRow = (baseCountry, svc) => {
-    let prow = pastGroups.get(`${baseCountry}|${svc}`);
+  const hasStockFor = (variantOrBase, svc) => {
+    const sMap = normSummary[svc] || {};
+    const vNorm = normVariantKey(variantOrBase);
+    const hasProv = Boolean(splitCountryProvider(vNorm)[1]);
+    return Object.entries(sMap).some(([k, cnt]) => {
+      if (Number(cnt || 0) <= 0) return false;
+      return hasProv ? normVariantKey(k) === vNorm : normBase(k) === normBase(vNorm);
+    });
+  };
+  const ensurePastRow = (countryKey, svc) => {
+    const vKey = normVariantKey(countryKey);
+    const baseC = normBase(vKey);
+    let prow = pastGroups.get(`${vKey}|${svc}`);
     if (!prow) {
-      const iso = (DIAL_TO_ISO[String(baseCountry)] || "").toLowerCase();
       prow = {
-        country: baseCountry,
-        dial: baseCountry,
-        iso,
-        flag: getCountryFlagUnicode(baseCountry),
-        name: getCountryDisplayName(baseCountry),
+        country: vKey,
+        dial: baseC,
+        iso: resolveCountryIso(vKey),
+        flag: getCountryFlagUnicode(vKey),
+        name: getCountryDisplayName(vKey),
         service: svc,
         count: 0,
         sold_count: 0,
@@ -3352,7 +3640,7 @@ async function getTrafficAppData(db, walletConfig, platforms) {
         has_stock: false,
         today_buckets: new Array(12).fill(0),
       };
-      pastGroups.set(`${baseCountry}|${svc}`, prow);
+      pastGroups.set(`${vKey}|${svc}`, prow);
       pastSvcSet.add(svc);
     }
     return prow;
@@ -3365,30 +3653,40 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     if (isServiceCountryHidden(walletConfig, svc, cRaw)) continue;
     const ts = Number(ev.ts || 0);
     if (!latestEv || ts >= Number(latestEv.ts || 0)) latestEv = ev;
-    const baseCountry = normBase(cRaw);
-    const gKey = `${baseCountry}|${svc}`;
+    let vKey = normVariantKey(cRaw);
+    const [, evProv] = splitCountryProvider(vKey);
+    const baseCountry = normBase(vKey);
 
     let stockKey = "", hasStock = false;
     const sMap = normSummary[svc] || {};
     if (Number(sMap[cRaw] || 0) > 0) {
       stockKey = cRaw; hasStock = true;
     } else {
-      const matchStock = Object.entries(sMap).find(([k, cnt]) => Number(cnt || 0) > 0 && normBase(k) === baseCountry);
-      if (matchStock) { stockKey = matchStock[0]; hasStock = true; }
+      const exactVar = Object.entries(sMap).find(([k, cnt]) => Number(cnt || 0) > 0 && normVariantKey(k) === vKey);
+      if (exactVar) {
+        stockKey = exactVar[0]; hasStock = true;
+      } else if (!evProv) {
+        const baseMatches = Object.entries(sMap).filter(([k, cnt]) => Number(cnt || 0) > 0 && normBase(k) === baseCountry);
+        if (baseMatches.length === 1) {
+          stockKey = baseMatches[0][0];
+          vKey = normVariantKey(stockKey);
+          hasStock = true;
+        }
+      }
     }
 
     if (hasStock) {
       if (ts < todayStartUtc) continue;
+      const gKey = `${vKey}|${svc}`;
       let row = groups.get(gKey);
       if (!row) {
-        const iso = (DIAL_TO_ISO[String(baseCountry)] || "").toLowerCase();
-        const totalStk = Object.entries(sMap).filter(([k]) => normBase(k) === baseCountry).reduce((a, [, v]) => a + Number(v || 0), 0);
+        const totalStk = Object.entries(sMap).filter(([k]) => normVariantKey(k) === vKey).reduce((a, [, v]) => a + Number(v || 0), 0);
         row = {
           country: stockKey,
           dial: baseCountry,
-          iso,
-          flag: getCountryFlagUnicode(baseCountry),
-          name: getCountryDisplayName(baseCountry),
+          iso: resolveCountryIso(vKey),
+          flag: getCountryFlagUnicode(vKey),
+          name: getCountryDisplayName(vKey),
           service: svc,
           stock_count: totalStk,
           count: 0,
@@ -3416,7 +3714,7 @@ async function getTrafficAppData(db, walletConfig, platforms) {
       if (ts < row.first_ts) row.first_ts = ts;
       if (ts > row.latest_ts) row.latest_ts = ts;
     } else {
-      const prow = ensurePastRow(baseCountry, svc);
+      const prow = ensurePastRow(vKey, svc);
       prow.count++;
       const pb = Math.min(11, Math.max(0, Math.floor(((ts - historyStartUtc) / histSpan) * 12)));
       prow.today_buckets[pb]++;
@@ -3429,9 +3727,9 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     const cRaw = String(r.country || "unknown");
     const svc = resolveCanonSvc(r.service);
     if (!cRaw || cRaw === "unknown" || isServiceCountryHidden(walletConfig, svc, cRaw)) continue;
-    const baseC = normBase(cRaw);
-    if (hasStockFor(baseC, svc)) continue;
-    const prow = ensurePastRow(baseC, svc);
+    const vKey = normVariantKey(cRaw);
+    if (hasStockFor(vKey, svc)) continue;
+    const prow = ensurePastRow(vKey, svc);
     prow.count = Math.max(prow.count, Number(r.cnt || 0));
     const fts = Number(r.first_ts || 0), lts = Number(r.latest_ts || 0);
     if (fts && (!prow.first_ts || fts < prow.first_ts)) prow.first_ts = fts;
@@ -3442,9 +3740,9 @@ async function getTrafficAppData(db, walletConfig, platforms) {
     const cRaw = String(r.country || "");
     const svc = resolveCanonSvc(r.service);
     if (!cRaw || isServiceCountryHidden(walletConfig, svc, cRaw)) continue;
-    const baseC = normBase(cRaw);
-    if (hasStockFor(baseC, svc)) continue;
-    const prow = ensurePastRow(baseC, svc);
+    const vKey = normVariantKey(cRaw);
+    if (hasStockFor(vKey, svc)) continue;
+    const prow = ensurePastRow(vKey, svc);
     prow.sold_count += Number(r.cnt || 0);
     const fts = Number(r.first_ts || 0), lts = Number(r.latest_ts || 0);
     if (fts && (!prow.first_ts || fts < prow.first_ts)) prow.first_ts = fts;
@@ -3454,10 +3752,10 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   for (const item of Object.values(stockHist || {})) {
     if (!item || !item.country || !item.service) continue;
     const svc = normalizeServiceName(item.service);
-    const baseC = normBase(item.country);
-    if (isServiceCountryHidden(walletConfig, svc, baseC)) continue;
-    if (hasStockFor(baseC, svc)) continue;
-    const prow = ensurePastRow(baseC, svc);
+    const vKey = normVariantKey(item.country);
+    if (isServiceCountryHidden(walletConfig, svc, vKey)) continue;
+    if (hasStockFor(vKey, svc)) continue;
+    const prow = ensurePastRow(vKey, svc);
     prow.added_count = Math.max(prow.added_count, Number(item.added_count || 0));
     const fts = Number(item.first_ts || 0), lts = Number(item.latest_ts || 0);
     if (fts && (!prow.first_ts || fts < prow.first_ts)) prow.first_ts = fts;
@@ -3465,24 +3763,24 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   }
 
   for (const [svc, cMap] of Object.entries(normSummary)) {
-    const byBase = new Map();
+    const byVariant = new Map();
     for (const [cRaw, cnt] of Object.entries(cMap)) {
       if (Number(cnt || 0) <= 0) continue;
-      const baseC = normBase(cRaw);
-      const cur = byBase.get(baseC) || { stockKey: cRaw, total: 0 };
+      const vKey = normVariantKey(cRaw);
+      const cur = byVariant.get(vKey) || { stockKey: cRaw, total: 0 };
       cur.total += Number(cnt || 0);
-      byBase.set(baseC, cur);
+      byVariant.set(vKey, cur);
     }
-    for (const [baseC, info] of byBase.entries()) {
-      const gKey = `${baseC}|${svc}`;
+    for (const [vKey, info] of byVariant.entries()) {
+      const gKey = `${vKey}|${svc}`;
       if (!groups.has(gKey)) {
-        const iso = (DIAL_TO_ISO[String(baseC)] || "").toLowerCase();
+        const baseC = normBase(vKey);
         groups.set(gKey, {
           country: info.stockKey,
           dial: baseC,
-          iso,
-          flag: getCountryFlagUnicode(baseC),
-          name: getCountryDisplayName(baseC),
+          iso: resolveCountryIso(vKey),
+          flag: getCountryFlagUnicode(vKey),
+          name: getCountryDisplayName(vKey),
           service: svc,
           stock_count: info.total,
           count: 0,
@@ -3533,18 +3831,21 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   const refEv = latestEv || lastRow;
   let latestPayload = null;
   if (refEv) {
-    const [d] = splitCountryProvider(refEv.country || "");
+    const evVariant = normVariantKey(refEv.country || "");
+    const [d] = splitCountryProvider(evVariant);
     const rawNum = String(refEv.number || "").replace(/[^\d]/g, "");
     const masked = rawNum.length >= 6 ? `+${rawNum.slice(0, 3)}***${rawNum.slice(-3)}` : rawNum;
-    const evSvc = normalizeServiceName(refEv.service || "Unknown");
-    const evMatch = liveList.find((r) => r.service === evSvc && r.dial === (d || String(refEv.country || "")));
+    const evSvc = resolveCanonSvc(refEv.service || "Unknown");
+    const evMatch = liveList.find((r) => r.service === evSvc && (normVariantKey(r.country) === evVariant || r.dial === d))
+      || todayList.find((r) => r.service === evSvc && (normVariantKey(r.country) === evVariant || r.dial === d));
+    const dispCountry = evMatch ? evMatch.country : (evVariant || d || String(refEv.country || ""));
     latestPayload = {
       id: Number(refEv.id || refEv.ts || 0),
       ts: Number(refEv.ts || 0),
       time: formatBdClock(refEv.ts),
-      country_name: getCountryDisplayName(d || refEv.country || ""),
-      flag: getCountryFlagUnicode(d || refEv.country || ""),
-      iso: (DIAL_TO_ISO[String(d)] || "").toLowerCase(),
+      country_name: getCountryDisplayName(dispCountry),
+      flag: getCountryFlagUnicode(dispCountry),
+      iso: resolveCountryIso(dispCountry),
       service: evSvc,
       masked_num: masked,
       live_count: evMatch ? Number(evMatch.live_count || 1) : 1,
@@ -3644,13 +3945,13 @@ function renderTrafficAppHtml() {
   .sec-r.blue{color:#2563eb;font-weight:700}
   .card{background:#fff;border-radius:18px;border:1px solid #e2e8f0;box-shadow:0 2px 12px rgba(15,23,42,.04);overflow:hidden}
   .empty-box{padding:18px 14px;text-align:center;color:#475569;font-size:13px;line-height:1.45;font-weight:500}
-  .row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 13px;border-bottom:1px solid #f1f5f9}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:7px;padding:10px 11px;border-bottom:1px solid #f1f5f9}
   .row:last-child{border-bottom:0}
-  .row-l{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
-  .flag-box{width:32px;height:24px;border-radius:6px;background:#f1f5f9;border:1px solid #e2e8f0;display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0;font-size:17px}
+  .row-l{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+  .flag-box{width:28px;height:21px;border-radius:6px;background:#f1f5f9;border:1px solid #e2e8f0;display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0;font-size:15px}
   .flag-box img{width:100%;height:100%;object-fit:cover;display:block}
-  .c-info{min-width:0}
-  .c-name{font-size:14px;font-weight:700;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .c-info{min-width:0;flex:1}
+  .c-name{font-size:13.5px;font-weight:700;color:#0f172a;line-height:1.22;word-break:break-word}
   .c-svc{display:flex;align-items:center;gap:5px;font-size:12px;color:#334155;font-weight:600;margin-top:2px}
   .mid-bar{width:62px;height:3.5px;border-radius:99px;background:#e2e8f0;overflow:hidden;flex-shrink:0}
   .mid-fill{height:100%;background:#2563eb;border-radius:99px}
@@ -3685,7 +3986,7 @@ function renderTrafficAppHtml() {
   .get-num-btn{background:linear-gradient(135deg,#22c55e,#16a34a);border:0;color:#fff;font-size:12.5px;font-weight:800;padding:8px 14px;border-radius:99px;cursor:pointer;white-space:nowrap;box-shadow:0 4px 12px rgba(22,163,74,.3)}
   .get-num-btn:active{transform:scale(.96)}
   .get-num-btn:disabled{opacity:.6}
-  .mini-wave{width:76px;height:26px;flex-shrink:0}
+  .mini-wave{width:54px;height:24px;flex-shrink:0}
   .row.past{opacity:.86}
   .past-t{font-size:11px;font-weight:700;color:#64748b;margin-bottom:4px;white-space:nowrap}
   .out-pill{display:inline-block;background:#f1f5f9;border:1px solid #cbd5e1;color:#64748b;font-size:11px;font-weight:700;padding:4px 10px;border-radius:99px;white-space:nowrap}
@@ -4059,7 +4360,8 @@ document.addEventListener("click", function(ev){
 });
 renderEq();
 loadTraffic(false);
-setInterval(() => loadTraffic(false), 10000);
+setInterval(() => { if (!document.hidden) loadTraffic(false); }, 12000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) loadTraffic(false); });
 </script>
 </body>
 </html>`;
@@ -4264,16 +4566,7 @@ function fnvHash(str) {
 
 function resolveOtpGroupPostChatId(walletConfig) {
   const grp = walletConfig?.channel_logs?.otp_group || {};
-  const explicit = String(grp.chat_id || "").trim();
-  if (explicit) return explicit;
-  const u = String(grp.channel_url || "").trim();
-  if (!u) return "";
-  if (u.startsWith("@") && /^@[A-Za-z0-9_]{3,32}$/.test(u)) return u;
-  const m = /^https?:\/\/(?:t\.me|telegram\.me)\/([A-Za-z0-9_]{3,32})(?:[/?#].*)?$/i.exec(u);
-  if (m && !/^(joinchat|addlist|s)$/i.test(m[1])) return `@${m[1]}`;
-  const m2 = /^https?:\/\/(?:t\.me|telegram\.me)\/s\/([A-Za-z0-9_]{3,32})(?:[/?#].*)?$/i.exec(u);
-  if (m2) return `@${m2[1]}`;
-  return "";
+  return resolveTelegramTargetFromLink(grp.chat_id, grp.channel_url);
 }
 function isOtpGroupFeedEnabled(walletConfig) {
   const grp = walletConfig?.channel_logs?.otp_group;
@@ -4481,6 +4774,7 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
   await Promise.all(postOps);
   globalThis._trafficApiCache = null;
   globalThis._lbBoardCache = null;
+  globalThis._lbApiCacheMap = null;
   return true;
 }
 
@@ -4498,21 +4792,21 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
       if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name || "API")}:</b> Disabled or missing URL`);
       return;
     }
-    const cdKey = `api_cd|${api.id}`, lastKey = `api_last|${api.id}`, slowKey = `api_slow|${api.id}`;
+    const cdKey = `api_cd|${api.id}`, slowKey = `api_slow|${api.id}`;
+    const lastMem = globalThis._apiLastPollMem || (globalThis._apiLastPollMem = new Map());
     try {
-      const { results: stateRows } = await db.d1.prepare("SELECT msg_key, ts FROM seen_api_msgs WHERE msg_key IN (?, ?, ?)").bind(cdKey, lastKey, slowKey).all();
+      const memLastTs = lastMem.get(api.id) || 0;
+      if (!debugLogs && force && memLastTs && (now - memLastTs) < 8) return;
+      const { results: stateRows } = await db.d1.prepare("SELECT msg_key, ts FROM seen_api_msgs WHERE msg_key IN (?, ?)").bind(cdKey, slowKey).all();
       const stMap = {};
       for (const r of stateRows || []) stMap[r.msg_key] = Number(r.ts || 0);
-      const cdUntil = stMap[cdKey] || 0, lastTs = stMap[lastKey] || 0, slowUntil = stMap[slowKey] || 0;
+      const cdUntil = stMap[cdKey] || 0, slowUntil = stMap[slowKey] || 0;
       if (cdUntil > now) {
         if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> ⏳ Cooldown active (${cdUntil - now}s left to clear HTTP 429)`);
         return;
       }
-      if (!debugLogs) {
-        if (force && lastTs && (now - lastTs) < 8) return;
-        if (!force && slowUntil > now && lastTs && (now - lastTs) < 40) return;
-      }
-      await db.d1.prepare("INSERT INTO seen_api_msgs (msg_key, ts) VALUES (?, ?) ON CONFLICT(msg_key) DO UPDATE SET ts=excluded.ts").bind(lastKey, now).run();
+      if (!debugLogs && !force && slowUntil > now && memLastTs && (now - memLastTs) < 40) return;
+      lastMem.set(api.id, now);
 
       let url = api.url;
       const headers = {
@@ -4607,13 +4901,10 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
         const eventTag = dt ? (rowId ? `${dt}#${rowId}` : dt) : rowId;
         parsed.push({ num, svc, sms, dt, clean, extractedCode, eventTag, key: `${api.id}|${clean}|${eventTag}|${extractedCode}|${fnvHash(sms)}` });
       }
-      const seenSet = await db.getSeenApiKeysSet(parsed.map((p) => p.key));
-      const unseen = parsed.filter((p) => !seenSet.has(p.key));
-      const toDeliver = [], nonMatchingKeys = [], deliveredKeys = [];
-      for (const p of unseen) {
-        if (activeLast4.has(p.clean.slice(-4))) toDeliver.push(p);
-        else nonMatchingKeys.push(p.key);
-      }
+      const candMatches = parsed.filter((p) => activeLast4.has(p.clean.slice(-4)));
+      const seenSet = candMatches.length ? await db.getSeenApiKeysSet(candMatches.map((p) => p.key)) : new Set();
+      const toDeliver = candMatches.filter((p) => !seenSet.has(p.key));
+      const deliveredKeys = [];
       let apiDelivered = 0;
       if (toDeliver.length) {
         for (const p of [...toDeliver].reverse()) {
@@ -4626,9 +4917,8 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
           } catch {}
         }
       }
-      const allDoneKeys = [...nonMatchingKeys, ...deliveredKeys];
-      if (allDoneKeys.length) await db.markApiMsgSeenBatch(allDoneKeys);
-      if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> OK | Rows: ${rows.length} | New: ${unseen.length} | Delivered: ${apiDelivered}${sampleInfo}`);
+      if (deliveredKeys.length) await db.markApiMsgSeenBatch(deliveredKeys);
+      if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> OK | Rows: ${rows.length} | Matched: ${toDeliver.length} | Delivered: ${apiDelivered}${sampleInfo}`);
     } catch (e) {
       if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> Error: <code>${escapeHtml(e?.message || String(e))}</code>`);
     }
@@ -6389,7 +6679,58 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const snOn = walletConfig.stock_notify_enabled !== false;
         const mUrl = getMainChannelUrl(walletConfig);
         const supUser = getLiveSupportUsername(walletConfig);
-        await tg.safeEditMessage(chatId, msgId, `📢 <b>Announcement &amp; Channels</b>\n\n📢 <b>Main Channel (Support):</b> ${mUrl ? `<code>${escapeHtml(mUrl)}</code>` : "<i>Not Set</i>"}\n💬 <b>Live Support Username:</b> ${supUser ? `<code>@${escapeHtml(supUser)}</code>` : "<i>Not Set (In-bot chat)</i>"}\n🔔 <b>Auto Stock Notify on Add Numbers:</b> ${snOn ? "ON ✅" : "OFF ❌"}\n📣 <i>Send Announcement দিয়ে টেক্সট, ছবি, ভিডিও, ডকুমেন্ট বা ফরওয়ার্ড পোস্ট সবই সব ইউজারকে পাঠাতে পারবেন।</i>`, ikb([[btn("📣 Send Announcement", { callback_data: "adm_announcement", style: "success" })], [btn("📢 Main Channel Link", { callback_data: "adm_main_channel_menu", style: "primary" }), btn("👤 Support Username", { callback_data: "adm_support_user_menu", style: "primary" })], [btn("🔒 Required Channels", { callback_data: "adm_channels_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.channel_settings }), btn(`🔔 Auto Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        await tg.safeEditMessage(chatId, msgId, `📢 <b>Announcement &amp; Channels</b>\n\n📢 <b>Main Channel (Support):</b> ${mUrl ? `<code>${escapeHtml(mUrl)}</code>` : "<i>Not Set</i>"}\n💬 <b>Live Support Username:</b> ${supUser ? `<code>@${escapeHtml(supUser)}</code>` : "<i>Not Set (In-bot chat)</i>"}\n🔔 <b>Auto Stock Notify on Add Numbers:</b> ${snOn ? "ON ✅" : "OFF ❌"}\n📣 <i>Send Announcement দিয়ে টেক্সট, ছবি, ভিডিও, ডকুমেন্ট বা ফরওয়ার্ড পোস্ট সবই সব ইউজারকে পাঠাতে পারবেন।</i>`, ikb([[btn("📣 Send Announcement", { callback_data: "adm_announcement", style: "success" })], [btn("📢 Main Channel Link", { callback_data: "adm_main_channel_menu", style: "primary" }), btn("👤 Support Username", { callback_data: "adm_support_user_menu", style: "primary" })], [btn("🔒 Required Channels", { callback_data: "adm_channels_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.channel_settings }), btn("💸 Withdraw News Channel", { callback_data: "adm_wd_news_menu", style: "primary" })], [btn(`🔔 Auto Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" }), btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data === "adm_wd_news_menu") {
+        const [nTxt, nKb] = buildWithdrawNewsSettingsView(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, nTxt, nKb);
+      } else if (data === "adm_toggle_wd_news") {
+        if (!walletConfig.channel_logs) walletConfig.channel_logs = {};
+        if (!walletConfig.channel_logs.withdraw) walletConfig.channel_logs.withdraw = { enabled: true, chat_id: "", bot_token: "", channel_url: "" };
+        const currentlyOn = resolveWithdrawNewsChannel(walletConfig).enabled;
+        const turnOff = currentlyOn;
+        walletConfig.channel_logs.withdraw.manually_disabled = turnOff;
+        walletConfig.channel_logs.withdraw.enabled = !turnOff;
+        await db.saveWalletConfig(walletConfig);
+        const [nTxt, nKb] = buildWithdrawNewsSettingsView(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, nTxt, nKb);
+      } else if (data === "adm_set_wd_news_url") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_wd_news_url" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, "📢 Send your <b>Withdraw News Channel</b> link or <code>@ChannelUsername</code> (e.g. <code>@YourNewsChannel</code> or <code>https://t.me/YourNewsChannel</code>):\n\n<i>(নোট: বটকে ওই চ্যানেলে অবশ্যই Admin করতে হবে, অথবা চ্যানেলের ভেতর সরাসরি <code>/setnewschannel</code> লিখতে পারেন!)</i>\n\nSend /cancel to abort.");
+      } else if (data === "adm_set_wd_news_id") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_wd_news_id" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, "💬 Send the <b>Withdraw News Channel Chat ID</b> (e.g. <code>-1001234567890</code>) or public <code>@ChannelUsername</code>:\n\n• টিপস: চ্যানেলের ভেতর <code>/id</code> লিখলে Chat ID পাবেন অথবা চ্যানেলে <code>/setnewschannel</code> লিখলেই অটো সেট হবে!\n\nSend /cancel to abort.");
+      } else if (data.startsWith("adm_pick_wd_news|")) {
+        const idx = parseInt(data.split("|")[1], 10);
+        const req = Array.isArray(walletConfig.required_channels) ? walletConfig.required_channels : [];
+        if (idx >= 0 && idx < req.length) {
+          const entry = parseChannelEntry(req[idx]);
+          const target = resolveTelegramTargetFromLink(entry.id, entry.url);
+          if (target) {
+            if (!walletConfig.channel_logs) walletConfig.channel_logs = {};
+            walletConfig.channel_logs.withdraw = { ...(walletConfig.channel_logs.withdraw || {}), chat_id: target, channel_url: entry.url || "", enabled: true, manually_disabled: false };
+            await db.saveWalletConfig(walletConfig);
+          }
+        }
+        const [nTxt, nKb] = buildWithdrawNewsSettingsView(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, nTxt, nKb);
+      } else if (data === "adm_clear_wd_news") {
+        if (!walletConfig.channel_logs) walletConfig.channel_logs = {};
+        walletConfig.channel_logs.withdraw = { enabled: false, chat_id: "", bot_token: "", channel_url: "", manually_disabled: false };
+        await db.saveWalletConfig(walletConfig);
+        const [nTxt, nKb] = buildWithdrawNewsSettingsView(walletConfig);
+        await tg.safeEditMessage(chatId, msgId, nTxt, nKb);
+      } else if (data === "adm_wd_news_test") {
+        const info = resolveWithdrawNewsChannel(walletConfig);
+        if (!info.target) {
+          await tg.safeEditMessage(chatId, msgId, "⚠️ News Channel এখনো সেট করা হয়নি! লিংক বা Chat ID সেট করুন।", ikb([[btn("🔙 Back", { callback_data: "adm_wd_news_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+          return new Response("OK");
+        }
+        const sampleWd = { id: "WTEST101", user_id: uid, method: "Bkash", amount: 150, currency: "BDT", account: "01712345678", status: "pending_manual", ts: nowTs() };
+        const res = await syncWithdrawNewsChannelPost(null, tg, sampleWd, { uid, name: "Test User" }, { ...walletConfig, channel_logs: { ...(walletConfig.channel_logs || {}), withdraw: { ...(walletConfig.channel_logs?.withdraw || {}), chat_id: info.target, channel_url: info.url, enabled: true, manually_disabled: false } } }, false);
+        const statusTxt = res?.ok
+          ? `✅ Test withdraw notification sent successfully to <code>${escapeHtml(info.target)}</code>!`
+          : `❌ Failed to send to <code>${escapeHtml(info.target)}</code>: <code>${escapeHtml(res?.description || "Bot must be Admin in that channel with Post Messages permission")}</code>`;
+        await tg.safeEditMessage(chatId, msgId, statusTxt, ikb([[btn("📢 Back to News Channel", { callback_data: "adm_wd_news_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_main_channel_menu") {
         const curUrl = getMainChannelUrl(walletConfig);
         const rows = [[btn("✏️ Set Main Channel Link", { callback_data: "adm_set_main_channel", style: "success" })]];
@@ -6809,7 +7150,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const [, svc, c] = data.split("|"), rem = await db.removeNumbersByCountry(svc, c);
         await tg.safeEditMessage(chatId, msgId, `✅ Removed <b>${rem}</b> numbers.`, adminPanelKb(uid, env, walletConfig));
       } else if (data === "adm_allremove") {
-        for (const s of Object.keys(platforms)) await db.removeNumbersByService(s);
+        await db.d1.prepare("DELETE FROM numbers").run();
+        await db._updateNumSummary((sum) => { for (const k of Object.keys(sum)) delete sum[k]; });
         await tg.safeEditMessage(chatId, msgId, "✅ All numbers cleared.", adminPanelKb(uid, env, walletConfig));
       } else if (data === "adm_stats") {
         const [totU, sum, evs] = await Promise.all([db.countUsers(), db.getAllNumbersSummary(), db.getOtpEventsSince(nowTs() - 86400, 5000)]);
@@ -6840,8 +7182,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const w = await db.updateWithdrawal(wId, { status: "completed", processed_at: nowTs(), processed_by: String(uid) });
         if (w) {
           const uCur = getUserCurrency(wu, walletConfig);
-          await tg.sendMessage(w.user_id, `✅ Withdrawal <code>${w.id}</code> (${fmtDualCurrency(w.amount, uCur, walletConfig)}) via <b>${escapeHtml(w.method)}</b> (<code>${escapeHtml(resolveWdAccount(w, wu))}</code>) approved!`).catch(() => {});
-          await tg.safeEditMessage(chatId, msgId, formatAdminWithdrawCard(w, wu, walletConfig), adminWithdrawCardKb(w, wu, false, backTag || ""));
+          await Promise.all([
+            tg.sendMessage(w.user_id, `✅ Withdrawal <code>${w.id}</code> (${fmtDualCurrency(w.amount, uCur, walletConfig)}) via <b>${escapeHtml(w.method)}</b> (<code>${escapeHtml(resolveWdAccount(w, wu))}</code>) approved!`).catch(() => {}),
+            tg.safeEditMessage(chatId, msgId, formatAdminWithdrawCard(w, wu, walletConfig), adminWithdrawCardKb(w, wu, false, backTag || "")),
+            syncWithdrawNewsChannelPost(db, tg, w, wu, walletConfig, true),
+          ]);
         }
       } else if (data.startsWith("wd_reject|")) {
         const [, wId, backTag] = data.split("|");
@@ -6855,8 +7200,12 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const updated = await db.updateWithdrawal(w.id, { status: "rejected", processed_at: nowTs(), processed_by: String(uid) });
         if (u) { u.balance = Number((Number(u.balance || 0) + Number(w.amount || 0)).toFixed(4)); await db.saveUser(w.user_id, u); }
         const uCur = getUserCurrency(u, walletConfig);
-        await tg.sendMessage(w.user_id, `❌ Withdrawal <code>${w.id}</code> (${fmtDualCurrency(w.amount, uCur, walletConfig)}) declined &amp; refunded to your wallet.\n💰 <b>Balance:</b> ${fmtDualCurrency(u?.balance || 0, uCur, walletConfig)}`).catch(() => {});
-        await tg.safeEditMessage(chatId, msgId, formatAdminWithdrawCard(updated || { ...w, status: "rejected" }, u, walletConfig), adminWithdrawCardKb(updated || w, u, false, backTag || ""));
+        const finalRejected = updated || { ...w, status: "rejected" };
+        await Promise.all([
+          tg.sendMessage(w.user_id, `❌ Withdrawal <code>${w.id}</code> (${fmtDualCurrency(w.amount, uCur, walletConfig)}) declined &amp; refunded to your wallet.\n💰 <b>Balance:</b> ${fmtDualCurrency(u?.balance || 0, uCur, walletConfig)}`).catch(() => {}),
+          tg.safeEditMessage(chatId, msgId, formatAdminWithdrawCard(finalRejected, u, walletConfig), adminWithdrawCardKb(updated || w, u, false, backTag || "")),
+          syncWithdrawNewsChannelPost(db, tg, finalRejected, u, walletConfig, true),
+        ]);
       } else if (data === "adm_rate_settings") {
         const rows = Object.keys(platforms).map((s) => [btn(`${getDefaultServiceNormalIcon(s, platforms)} ${s} (৳${walletConfig.service_rates?.[s]?.global ?? 0.5})`, { callback_data: `adm_rate_svc|${s}` })]);
         rows.push([btn("🔙 Back", { callback_data: "adm_reward_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
@@ -6969,6 +7318,17 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       if (walletConfig.channel_logs.otp_group.channel_url) walletConfig.show_otp_group_btn = true;
       await db.saveWalletConfig(walletConfig);
       await tg.sendMessage(msg.chat.id, `✅ এই গ্রুপটি (<code>${msg.chat.id}</code>) এখন সব ইউজারের <b>Live Masked OTP Feed</b>-এর জন্য সেট হয়েছে!`);
+    } else if (gCmd === "/setnewschannel" && (msg.chat?.type === "channel" || (msg.from && isAdminUser(String(msg.from.id), env, walletConfig)))) {
+      if (!walletConfig.channel_logs) walletConfig.channel_logs = {};
+      if (!walletConfig.channel_logs.withdraw) walletConfig.channel_logs.withdraw = { enabled: true, chat_id: "", bot_token: "", channel_url: "" };
+      walletConfig.channel_logs.withdraw.chat_id = String(msg.chat.id);
+      walletConfig.channel_logs.withdraw.enabled = true;
+      walletConfig.channel_logs.withdraw.manually_disabled = false;
+      if (!walletConfig.channel_logs.withdraw.channel_url && msg.chat.username) {
+        walletConfig.channel_logs.withdraw.channel_url = `https://t.me/${msg.chat.username}`;
+      }
+      await db.saveWalletConfig(walletConfig);
+      await tg.sendMessage(msg.chat.id, `✅ এই চ্যানেলটি (<code>${msg.chat.id}</code>) এখন <b>Withdraw News Channel</b> হিসেবে সেট হয়েছে! ইউজার উইথড্র করলে অটো নোটিফিকেশন এখানে আসবে।`);
     }
     return new Response("OK");
   }
@@ -7152,6 +7512,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         }
       }
 
+      await db.getAllNumbersSummary(true);
       u.pending_action = null; await db.saveUser(uid, u);
       await tg.sendMessage(chatId, `✅ <b>Backup Restored Successfully!</b>\n\n👥 <b>Users Restored:</b> ${uCount}\n💳 <b>Withdrawals Restored:</b> ${wCount}\n📩 <b>OTP Events Restored:</b> ${oCount}\n⚙️ <b>Settings, Services &amp; Leaderboard Restored!</b>`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
     } catch (err) {
@@ -7966,6 +8327,47 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ <b>Target OTP Group Chat ID</b> set to <code>${escapeHtml(cid)}</code>!\n\nবটকে ওই গ্রুপের <b>Admin</b> করে নিচের <b>🧪 Send Test OTP</b> চেপে টেস্ট করতে পারেন:`, { reply_markup: ikb([[btn("🧪 Send Test Masked OTP", { callback_data: "adm_otp_group_test", style: "success" })], [btn("📩 OTP Group Settings", { callback_data: "adm_otp_group_menu", style: "primary" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]]) });
+  } else if (pa.action === "adm_set_wd_news_url" && isAdminUser(uid, env, walletConfig)) {
+    const raw = text.trim();
+    const link = /^https?:\/\/(?:t\.me|telegram\.me)\//i.test(raw) ? raw : (raw.startsWith("@") ? `https://t.me/${raw.slice(1)}` : (/^[A-Za-z0-9_]{3,32}$/.test(raw) ? `https://t.me/${raw}` : ""));
+    if (!link) { await tg.sendMessage(chatId, "❌ Invalid Telegram link/username. Send <code>@YourNewsChannel</code> or <code>https://t.me/...</code>. Try again or /cancel."); return new Response("OK"); }
+    if (!walletConfig.channel_logs) walletConfig.channel_logs = {};
+    if (!walletConfig.channel_logs.withdraw) walletConfig.channel_logs.withdraw = { enabled: true, chat_id: "", bot_token: "", channel_url: "" };
+    walletConfig.channel_logs.withdraw.channel_url = link;
+    walletConfig.channel_logs.withdraw.enabled = true;
+    walletConfig.channel_logs.withdraw.manually_disabled = false;
+    const pubMatch = /^https?:\/\/(?:t\.me|telegram\.me)\/(?:s\/)?([A-Za-z0-9_]{3,32})(?:[/?#].*)?$/i.exec(link);
+    let checkNote = "";
+    if (pubMatch && !/^(joinchat|addlist)$/i.test(pubMatch[1])) {
+      const chatRes = await tg.getChat(`@${pubMatch[1]}`).catch(() => null);
+      if (chatRes?.ok && chatRes.result?.id) {
+        walletConfig.channel_logs.withdraw.chat_id = String(chatRes.result.id);
+        checkNote = `\n✅ <b>Auto-Connected Chat ID:</b> <code>${escapeHtml(String(chatRes.result.id))}</code>`;
+      } else {
+        walletConfig.channel_logs.withdraw.chat_id = `@${pubMatch[1]}`;
+        checkNote = `\n⚠️ <b>Note:</b> বট এখনো <code>@${escapeHtml(pubMatch[1])}</code> চ্যানেলে মেসেজ পাঠানোর এক্সেস পায়নি (${escapeHtml(chatRes?.description || "Bot must be added as Admin")})। বটকে চ্যানেলে <b>Admin</b> করে <b>🧪 Send Test Notification</b> চাপুন।`;
+      }
+    }
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    const info = resolveWithdrawNewsChannel(walletConfig);
+    const note = info.target
+      ? `${checkNote}\n\n📢 এখন থেকে কোনো ইউজার উইথড্র করলে নোটিফিকেশন <code>${escapeHtml(info.target)}</code> চ্যানেলে যাবে।`
+      : `\n\n⚠️ প্রাইভেট চ্যানেলের (<code>t.me/+...</code>) ক্ষেত্রে লিংক থেকে সরাসরি পোস্ট করা যায় না। চ্যানেলের ভেতর বটকে <b>Admin</b> বানিয়ে <code>/setnewschannel</code> লিখুন অথবা <b>💬 Set Channel Chat ID</b>-তে ID (যেমন <code>-100...</code>) দিন।`;
+    await tg.sendMessage(chatId, `✅ <b>Withdraw News Channel</b> link saved:\n<code>${escapeHtml(link)}</code>${note}`, { reply_markup: ikb([[btn("🧪 Send Test Notification", { callback_data: "adm_wd_news_test", style: "success" }), btn("💬 Set Chat ID", { callback_data: "adm_set_wd_news_id", style: "primary" })], [btn("📢 News Channel Settings", { callback_data: "adm_wd_news_menu" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]]) });
+  } else if (pa.action === "adm_set_wd_news_id" && isAdminUser(uid, env, walletConfig)) {
+    const raw = text.trim();
+    const pubMatch = /^https?:\/\/(?:t\.me|telegram\.me)\/(?:s\/)?([A-Za-z0-9_]{3,32})(?:[/?#].*)?$/i.exec(raw);
+    const cid = /^-?\d+$/.test(raw) ? raw : (pubMatch && !/^(joinchat|addlist)$/i.test(pubMatch[1]) ? `@${pubMatch[1]}` : (raw.startsWith("@") && /^@[A-Za-z0-9_]{3,32}$/.test(raw) ? raw : ""));
+    if (!cid) { await tg.sendMessage(chatId, "❌ Invalid Chat ID / Username. Send numeric ID like <code>-1001234567890</code> or <code>@ChannelUsername</code>. Try again or /cancel."); return new Response("OK"); }
+    if (!walletConfig.channel_logs) walletConfig.channel_logs = {};
+    if (!walletConfig.channel_logs.withdraw) walletConfig.channel_logs.withdraw = { enabled: true, chat_id: "", bot_token: "", channel_url: "" };
+    walletConfig.channel_logs.withdraw.chat_id = cid;
+    walletConfig.channel_logs.withdraw.enabled = true;
+    walletConfig.channel_logs.withdraw.manually_disabled = false;
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `✅ <b>Withdraw News Channel Chat ID</b> set to <code>${escapeHtml(cid)}</code>!\n\nবটকে ওই চ্যানেলের <b>Admin</b> করে নিচের <b>🧪 Send Test Notification</b> চেপে টেস্ট করতে পারেন:`, { reply_markup: ikb([[btn("🧪 Send Test Notification", { callback_data: "adm_wd_news_test", style: "success" })], [btn("📢 News Channel Settings", { callback_data: "adm_wd_news_menu", style: "primary" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]]) });
   } else if (pa.action === "adm_set_otp_source_id" && isAdminUser(uid, env, walletConfig)) {
     const cid = text.trim();
     if (!/^-?\d+$/.test(cid)) { await tg.sendMessage(chatId, "❌ Invalid Chat ID (e.g. <code>-1003888145264</code>). Try again or /cancel."); return new Response("OK"); }
@@ -8019,7 +8421,7 @@ export default {
     if (url.origin && /^https:\/\//i.test(url.origin)) globalThis._appOrigin = url.origin;
 
     if (path === "/health") {
-      return new Response(JSON.stringify({ ok: true, mode: "single-file-pages-d1" }), { headers: { "Content-Type": "application/json" } });
+      return new Response(JSON.stringify({ ok: true, mode: "single-file-pages-d1", last_webhook_error: globalThis._lastWebhookErr || null }), { headers: { "Content-Type": "application/json" } });
     }
 
     if (path === "/traffic-app") {
@@ -8030,16 +8432,20 @@ export default {
       if (!env.DB) return new Response(JSON.stringify({ ok: false, error: "Missing DB" }), { status: 500, headers: { "Content-Type": "application/json" } });
       try {
         const nowMs = Date.now(), tc = globalThis._trafficApiCache;
-        if (tc && (nowMs - tc.ts < 3000)) {
+        if (tc && (nowMs - tc.ts < 10000)) {
           return new Response(tc.json, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
         }
         const db = new BotDB(env.DB);
-        const [kvRows, platformsFallback] = await Promise.all([
-          db.d1.prepare("SELECT key, value FROM kv_store WHERE key IN ('wallet_config', 'platforms')").all().catch(() => ({ results: [] })),
-          Promise.resolve(DEFAULT_PLATFORMS),
-        ]);
-        for (const r of (kvRows?.results || [])) {
-          try { db._cache.set(r.key, JSON.parse(r.value)); } catch {}
+        const mem = globalThis._kvMemCache;
+        if (mem && (nowMs - mem.ts < 30000)) {
+          for (const [k, v] of Object.entries(mem.data)) {
+            if (k !== "numbers_summary") db._cache.set(k, v);
+          }
+        } else {
+          const kvRows = await db.d1.prepare("SELECT key, value FROM kv_store WHERE key IN ('wallet_config', 'platforms', 'numbers_summary', 'traffic_past_summary')").all().catch(() => ({ results: [] }));
+          for (const r of (kvRows?.results || [])) {
+            try { db._cache.set(r.key, JSON.parse(r.value)); } catch {}
+          }
         }
         const [walletConfig, platforms] = await Promise.all([db.getWalletConfig(), db.getPlatforms()]);
         const data = await getTrafficAppData(db, walletConfig, platforms);
@@ -8077,33 +8483,46 @@ export default {
 
     if (path === "/api/leaderboard") {
       if (!env.DB) return new Response(JSON.stringify({ ok: false, error: "Missing DB" }), { status: 500, headers: { "Content-Type": "application/json" } });
-      const db = new BotDB(env.DB), tg = env.BOT_TOKEN ? new TelegramAPI(env.BOT_TOKEN) : null;
       const qUid = url.searchParams.get("uid") || null;
+      const cacheKey = qUid ? String(qUid) : "anon";
+      const nowMs = Date.now();
+      const lMap = globalThis._lbApiCacheMap || (globalThis._lbApiCacheMap = new Map());
+      const lHit = lMap.get(cacheKey);
+      if (lHit && (nowMs - lHit.ts < 10000)) {
+        return new Response(lHit.json, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      }
+      const db = new BotDB(env.DB), tg = env.BOT_TOKEN ? new TelegramAPI(env.BOT_TOKEN) : null;
       await db.preloadCore(qUid);
       const data = await getLeaderboardAppData(db, qUid, tg);
-      return new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      const json = JSON.stringify(data);
+      if (lMap.size > 300) lMap.clear();
+      if (data?.ok) lMap.set(cacheKey, { ts: nowMs, json });
+      return new Response(json, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
 
     if (path === "/setup") {
       const secret = url.searchParams.get("secret") || "";
       if (env.CRON_SECRET && secret !== env.CRON_SECRET) return new Response("Unauthorized", { status: 401 });
       if (!env.DB) return new Response("D1 binding 'DB' not found!", { status: 500 });
-      await new BotDB(env.DB).initSchema();
-      return new Response(JSON.stringify({ ok: true, message: "D1 tables initialized!" }), { headers: { "Content-Type": "application/json" } });
+      const setupDb = new BotDB(env.DB);
+      await setupDb.initSchema();
+      await setupDb.getAllNumbersSummary(true);
+      return new Response(JSON.stringify({ ok: true, message: "D1 tables & indexes initialized!" }), { headers: { "Content-Type": "application/json" } });
     }
 
     if (path === "/cron") {
       const secret = url.searchParams.get("secret") || "";
       if (env.CRON_SECRET && secret !== env.CRON_SECRET) return new Response("Unauthorized", { status: 401 });
       const db = new BotDB(env.DB), tg = new TelegramAPI(env.BOT_TOKEN);
+      await db.ensureExtraIndexes();
       await db.preloadCore();
       const [walletConfig, platforms] = await Promise.all([db.getWalletConfig(), db.getPlatforms()]);
       const lbPaid = await checkAndAutoPayoutLeaderboard(db, tg).catch(() => false);
       const polled = await pollOtpInboxApis(db, tg, walletConfig, platforms, false);
       const nowMs = Date.now();
-      if (!globalThis._lastCronCleanupTs || (nowMs - globalThis._lastCronCleanupTs) >= 300000) {
+      if (!globalThis._lastCronCleanupTs || (nowMs - globalThis._lastCronCleanupTs) >= 1800000) {
         globalThis._lastCronCleanupTs = nowMs;
-        await Promise.all([db.cleanupExpiredSold(), db.cleanupSeenApiMsgs()]);
+        await Promise.all([db.cleanupExpiredSold(), db.cleanupSeenApiMsgs(), db.cleanupOldOtpEvents()]);
       }
       return new Response(JSON.stringify({ ok: true, polled, lbPaid }), { headers: { "Content-Type": "application/json" } });
     }
@@ -8160,7 +8579,10 @@ export default {
       if (!env.BOT_TOKEN || !env.DB) return new Response("Missing BOT_TOKEN or DB binding", { status: 500 });
       try {
         const update = await request.json();
-        const work = handleTelegramUpdate(update, env, ctx).catch((e) => console.error("Webhook error:", e));
+        const work = handleTelegramUpdate(update, env, ctx).catch((e) => {
+          globalThis._lastWebhookErr = { ts: nowTs(), msg: String(e?.message || e) };
+          console.error("Webhook error:", e);
+        });
         if (ctx?.waitUntil) {
           ctx.waitUntil(work);
           return new Response("OK", { status: 200 });
