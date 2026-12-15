@@ -384,23 +384,30 @@ function getCountryDisplayName(key) {
   const clean = cname.split("/")[0].replace(/[^a-zA-Z0-9\s/]/g, "").trim() || ccode;
   return prov ? `${clean} ${prov}` : clean;
 }
+const _flagUnicodeCache = new Map();
+const _flagEidCache = new Map();
 function getCountryFlagUnicode(key) {
   const [ccode] = splitCountryProvider(key);
-  const cname = COUNTRY_MAP[String(ccode)] || "";
+  const ck = String(ccode || "");
+  if (_flagUnicodeCache.has(ck)) return _flagUnicodeCache.get(ck);
+  const cname = COUNTRY_MAP[ck] || "";
   const m = cname.match(/^([^\x00-\x7F]+(?:\u200d[^\x00-\x7F]+)*)/);
-  if (m) return m[1];
-  const low = cname.toLowerCase();
-  if (low) {
+  let res = m ? m[1] : "";
+  if (!res && cname) {
+    const low = cname.toLowerCase();
     for (const [k, v] of Object.entries(COUNTRY_MAP)) {
       if (!/^\d+$/.test(k)) continue;
       const vn = v.replace(/[^\x00-\x7F]/g, "").split("/")[0].trim().toLowerCase();
       if (vn && (low.startsWith(vn) || low.includes(vn))) {
         const vm = v.match(/^([^\x00-\x7F]+)/);
-        if (vm) return vm[1];
+        if (vm) { res = vm[1]; break; }
       }
     }
   }
-  return "🏳️";
+  const finalFlag = res || "🏳️";
+  if (_flagUnicodeCache.size >= 600) _flagUnicodeCache.clear();
+  _flagUnicodeCache.set(ck, finalFlag);
+  return finalFlag;
 }
 function getCountryButtonLabel(key) {
   return `${getCountryFlagUnicode(key)} ${getCountryDisplayName(key)}`;
@@ -581,6 +588,79 @@ function buildTypedCountryResultView(svc, rawQuery, items, walletConfig) {
   const text = `🌍 <b>Typed Country: "${escapeHtml(rawQuery)}"</b> (${escapeHtml(svc)})\n\nদেশটিতে ক্লিক করে নাম্বার যোগ করুন অথবা <b>➕ Add to Top</b> দিয়ে প্রথম স্ক্রিনের উপরে রেখে দিন:`;
   return { text, kb: ikb(rows) };
 }
+function getCountryExtrasList(walletConfig, baseCode) {
+  const key = String(baseCode || "").trim();
+  const raw = key && walletConfig?.country_extras && Array.isArray(walletConfig.country_extras[key]) ? walletConfig.country_extras[key] : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const clean = String(item || "").replace(/[#|\r\n]+/g, " ").trim().slice(0, 32);
+    if (!clean) continue;
+    const low = clean.toLowerCase();
+    if (seen.has(low)) continue;
+    seen.add(low);
+    out.push(clean);
+  }
+  return out;
+}
+function addCountryExtraConfig(walletConfig, baseCode, rawExtra) {
+  const key = String(baseCode || "").trim();
+  const clean = String(rawExtra || "").replace(/[#|\r\n]+/g, " ").trim().slice(0, 32);
+  if (!key || !clean) return "";
+  if (!walletConfig.country_extras || typeof walletConfig.country_extras !== "object") walletConfig.country_extras = {};
+  const list = getCountryExtrasList(walletConfig, key);
+  if (!list.some((x) => x.toLowerCase() === clean.toLowerCase())) list.push(clean);
+  walletConfig.country_extras[key] = list;
+  return clean;
+}
+function removeCountryExtraConfig(walletConfig, baseCode, extraName) {
+  const key = String(baseCode || "").trim();
+  if (!key || !walletConfig?.country_extras?.[key]) return;
+  const target = String(extraName || "").toLowerCase();
+  walletConfig.country_extras[key] = getCountryExtrasList(walletConfig, key).filter((x) => x.toLowerCase() !== target);
+}
+function buildCountryExtraPickerView(svc, prov, baseCode, walletConfig, removeMode = false) {
+  const entry = getCountryEntryLabel(baseCode, walletConfig);
+  const extras = getCountryExtrasList(walletConfig, baseCode);
+  const rmActive = Boolean(removeMode && extras.length > 0);
+  const rows = [];
+  for (let i = 0; i < extras.length; i += 2) {
+    rows.push(extras.slice(i, i + 2).map((ex, j) => {
+      const idx = i + j;
+      return btn(rmActive ? `❌ ${ex}` : `🏷️ ${entry.label} ${ex}`, {
+        callback_data: rmActive ? `adm_extra_del|${idx}` : `adm_extra_pick|${idx}`,
+        style: rmActive ? "danger" : "success",
+      });
+    }));
+  }
+  rows.push([
+    btn(`⚙️ Default (${entry.label})`, { callback_data: "adm_extra_pick|NONE", style: "primary" }),
+    btn("➕ Add Extra", { callback_data: "adm_extra_add", style: "success" }),
+  ]);
+  const bottomRow = [];
+  if (extras.length) bottomRow.push(btn(rmActive ? "✅ Done Removing" : "🗑️ Remove Extra", { callback_data: "adm_extra_rm_mode", style: rmActive ? "success" : "danger" }));
+  bottomRow.push(btn("🔙 Back to Countries", { callback_data: "adm_add_back_first", icon_custom_emoji_id: CUSTOM_EMOJIS.back }));
+  rows.push(bottomRow);
+  const previewExample = extras.length ? `${entry.label} ${extras[0]}` : `${entry.label} High`;
+  const text = rmActive
+    ? `🗑️ <b>Remove Extra from ${escapeHtml(entry.display)}</b>\n<i>যেকোনো Extra-তে ক্লিক করলে সেটি এই দেশ থেকে মুছে যাবে:</i>`
+    : `🏷️ <b>Select Extra for ${escapeHtml(entry.display)}</b>\n📦 <b>Service:</b> ${escapeHtml(svc)}${extras.length ? `\n\n<i>এই দেশের জন্য সেভ করা Extra-গুলো নিচে দেখাচ্ছে (যেমন <b>${escapeHtml(previewExample)}</b>) — একটি বেছে নিন অথবা নতুন যোগ করুন:</i>` : `\n\n<i>এই দেশের জন্য এখনো কোনো Extra সেভ করা নেই। "➕ Add Extra" চেপে <code>High</code> ইত্যাদি যোগ করলে প্রতিবার এখানে দেখাবে, অথবা "⚙️ Default" চাপুন:</i>`}`;
+  return { text, kb: ikb(rows), extras };
+}
+function buildManageCountryExtrasView(baseCode, walletConfig) {
+  const entry = getCountryEntryLabel(baseCode, walletConfig);
+  const extras = getCountryExtrasList(walletConfig, baseCode);
+  const rows = [];
+  for (let i = 0; i < extras.length; i += 2) {
+    rows.push(extras.slice(i, i + 2).map((ex, j) => btn(`🗑️ ${ex}`, { callback_data: `adm_cty_extra_del|${i + j}`, style: "danger" })));
+  }
+  rows.push([
+    btn("➕ Add Extra", { callback_data: `adm_cty_extra_add|${baseCode}`, style: "success" }),
+    btn("🔙 Back", { callback_data: `adm_cty_manage|${baseCode}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back }),
+  ]);
+  const text = `🏷️ <b>Extras for ${escapeHtml(entry.display)}</b>\n\n${extras.length ? `<i>শুধু এই দেশের জন্য সেভ করা Extra (ডিলিট করতে ট্যাপ করুন):</i>` : `<i>এই দেশের জন্য কোনো Extra যোগ করা নেই। "➕ Add Extra" দিয়ে <code>High</code>, <code>VIP</code> ইত্যাদি যোগ করুন।</i>`}`;
+  return { text, kb: ikb(rows), extras };
+}
 function adminManageCountriesView(walletConfig) {
   const selected = getSelectedAdminCountries(walletConfig);
   const customOnly = (walletConfig.custom_countries || []).filter((c) => c?.code && !selected.some((s) => s.code === String(c.code)));
@@ -603,21 +683,29 @@ function adminManageCountriesView(walletConfig) {
   return { text, kb: ikb(rows) };
 }
 function resolveCountryFlagEid(countryCode, walletConfig = null) {
-  const [dialCode] = splitCountryProvider(countryCode);
-  const custom = (walletConfig?.custom_countries || []).find((c) => String(c.code) === String(countryCode) || String(c.code) === String(dialCode));
+  const ck = String(countryCode || "");
+  const [dialCode] = splitCountryProvider(ck);
+  const custom = (walletConfig?.custom_countries || []).find((c) => String(c.code) === ck || String(c.code) === String(dialCode));
   if (custom?.icon_id) return custom.icon_id;
+  const memoKey = String(dialCode || ck);
+  if (_flagEidCache.has(memoKey)) return _flagEidCache.get(memoKey);
   const iso = DIAL_TO_ISO[String(dialCode)] || String(dialCode).toUpperCase();
-  if (FLAG_CUSTOM_EMOJIS[iso]) return FLAG_CUSTOM_EMOJIS[iso];
-  const cname = (COUNTRY_MAP[String(dialCode)] || String(countryCode)).replace(/[^\x00-\x7F]/g, "").toLowerCase();
-  for (const [d, codeIso] of Object.entries(DIAL_TO_ISO)) {
-    const mapName = (COUNTRY_MAP[d] || "").replace(/[^\x00-\x7F]/g, "").split("/")[0].trim().toLowerCase();
-    if (mapName && (cname.startsWith(mapName) || cname.includes(mapName)) && FLAG_CUSTOM_EMOJIS[codeIso]) {
-      return FLAG_CUSTOM_EMOJIS[codeIso];
+  let found = FLAG_CUSTOM_EMOJIS[iso] || null;
+  if (!found) {
+    const cname = (COUNTRY_MAP[String(dialCode)] || ck).replace(/[^\x00-\x7F]/g, "").toLowerCase();
+    for (const [d, codeIso] of Object.entries(DIAL_TO_ISO)) {
+      const mapName = (COUNTRY_MAP[d] || "").replace(/[^\x00-\x7F]/g, "").split("/")[0].trim().toLowerCase();
+      if (mapName && (cname.startsWith(mapName) || cname.includes(mapName)) && FLAG_CUSTOM_EMOJIS[codeIso]) {
+        found = FLAG_CUSTOM_EMOJIS[codeIso];
+        break;
+      }
     }
+    if (!found && /\buk\b/.test(cname) && FLAG_CUSTOM_EMOJIS.GB) found = FLAG_CUSTOM_EMOJIS.GB;
+    if (!found && /\busa?\b/.test(cname) && FLAG_CUSTOM_EMOJIS.US) found = FLAG_CUSTOM_EMOJIS.US;
   }
-  if (/\buk\b/.test(cname) && FLAG_CUSTOM_EMOJIS.GB) return FLAG_CUSTOM_EMOJIS.GB;
-  if (/\busa?\b/.test(cname) && FLAG_CUSTOM_EMOJIS.US) return FLAG_CUSTOM_EMOJIS.US;
-  return null;
+  if (_flagEidCache.size >= 600) _flagEidCache.clear();
+  _flagEidCache.set(memoKey, found);
+  return found;
 }
 function getCountryFlagEmoji(countryCode, walletConfig = null) {
   if (globalThis._useCustomEmojis === false) return getCountryFlagUnicode(countryCode);
@@ -871,11 +959,12 @@ function extractOtpCode(text, candNumbers = null) {
   return null;
 }
 
+const NUMBER_PATTERNS_G = NUMBER_PATTERNS.map((pat) => new RegExp(pat.source, pat.flags.includes("g") ? pat.flags : pat.flags + "g"));
 function extractNumberCandidates(text) {
   if (!text) return [];
   const cands = [], seen = new Set();
-  for (const pat of NUMBER_PATTERNS) {
-    for (const m of text.matchAll(new RegExp(pat.source, pat.flags.includes("g") ? pat.flags : pat.flags + "g"))) {
+  for (const pat of NUMBER_PATTERNS_G) {
+    for (const m of text.matchAll(pat)) {
       const raw = (m[1] || m[0] || "").trim();
       if (raw.replace(/[^\d]/g, "").length >= 4 && !seen.has(raw)) { seen.add(raw); cands.push(raw); }
     }
@@ -900,19 +989,23 @@ function hasPermission(userId, perm, env, walletConfig) {
 }
 
 // ============ 3. TELEGRAM API WRAPPER & BUTTONS ============
+const _DANGER_BTN_ICONS = ["🔙", "❌", "🗑", "⛔", "🚫", "🔴", "পিছনে", "বাতিল", "মুছুন", "বন্ধ"];
+const _DANGER_BTN_CBS = ["_del", "del_", "_back", "back_", "cancel", "_remove", "remove_", "_reject", "reject_", "_ban", "_clear", "noop"];
+const _SUCCESS_BTN_ICONS = ["✅", "🟢", "🎁", "💵", "💰", "➕", "নিশ্চিত", "ক্লেইম", "উত্তোলন", "𝐆𝐞𝐭 𝐍𝐮𝐦𝐛𝐞𝐫"];
+const _SUCCESS_BTN_CBS = ["confirm", "claim", "approve", "save", "withdraw", "get_", "add_", "check_join"];
+const _DANGER_BTN_RE = /\b(?:back|cancel|delete|remove|reject|ban|clear|reset|close|off|disable|no numbers)\b/i;
+const _SUCCESS_BTN_RE = /\b(?:confirm|claim|approve|accept|save|add|create|withdraw|get number|pay|enable|start|yes)\b/i;
 function autoClassifyButtonStyle(text, cb = null) {
   if (!text) return "primary";
   const tStr = String(text), tLow = tStr.toLowerCase(), cLow = String(cb || "").toLowerCase();
-  const dangerIcons = ["🔙", "❌", "🗑", "⛔", "🚫", "🔴", "পিছনে", "বাতিল", "মুছুন", "বন্ধ"];
-  if (dangerIcons.some((i) => tLow.includes(i) || tStr.includes(i))) return "danger";
-  if (/\b(?:back|cancel|delete|remove|reject|ban|clear|reset|close|off|disable|no numbers)\b/i.test(tStr) && !/\badd\/remove\b/i.test(tStr)) return "danger";
-  if (["_del", "del_", "_back", "back_", "cancel", "_remove", "remove_", "_reject", "reject_", "_ban", "_clear", "noop"].some((i) => cLow.includes(i))) return "danger";
+  if (_DANGER_BTN_ICONS.some((i) => tLow.includes(i) || tStr.includes(i))) return "danger";
+  if (_DANGER_BTN_RE.test(tStr) && !/\badd\/remove\b/i.test(tStr)) return "danger";
+  if (_DANGER_BTN_CBS.some((i) => cLow.includes(i))) return "danger";
   const cleanNum = tStr.replace(/[^\d+]/g, "");
   if (cleanNum.startsWith("+") || (/^\d+$/.test(cleanNum) && cleanNum.length >= 7)) return "success";
-  const successIcons = ["✅", "🟢", "🎁", "💵", "💰", "➕", "নিশ্চিত", "ক্লেইম", "উত্তোলন", "𝐆𝐞𝐭 𝐍𝐮𝐦𝐛𝐞𝐫"];
-  if (successIcons.some((i) => tLow.includes(i) || tStr.includes(i))) return "success";
-  if (/\b(?:confirm|claim|approve|accept|save|add|create|withdraw|get number|pay|enable|start|yes)\b/i.test(tStr)) return "success";
-  if (["confirm", "claim", "approve", "save", "withdraw", "get_", "add_", "check_join"].some((i) => cLow.includes(i))) return "success";
+  if (_SUCCESS_BTN_ICONS.some((i) => tLow.includes(i) || tStr.includes(i))) return "success";
+  if (_SUCCESS_BTN_RE.test(tStr)) return "success";
+  if (_SUCCESS_BTN_CBS.some((i) => cLow.includes(i))) return "success";
   return "primary";
 }
 
@@ -1122,6 +1215,8 @@ const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS kv_store (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER DEFAULT 0)`,
 ];
 
+const _cloneFast = (v) => (typeof structuredClone === "function" ? structuredClone(v) : JSON.parse(JSON.stringify(v)));
+const _hydratedCfgs = new WeakSet();
 class BotDB {
   constructor(d1) { this.d1 = d1; this._cache = new Map(); this._userCache = new Map(); }
   async initSchema() {
@@ -1165,8 +1260,8 @@ class BotDB {
     for (const row of kvRes?.results || []) {
       try { const p = JSON.parse(row.value); this._cache.set(row.key, p); memData[row.key] = p; } catch {}
     }
-    if (!this._cache.has("wallet_config")) { const d = JSON.parse(JSON.stringify(DEFAULT_WALLET_CONFIG)); this._cache.set("wallet_config", d); memData.wallet_config = d; }
-    if (!this._cache.has("platforms")) { const d = JSON.parse(JSON.stringify(DEFAULT_PLATFORMS)); this._cache.set("platforms", d); memData.platforms = d; }
+    if (!this._cache.has("wallet_config")) { const d = _cloneFast(DEFAULT_WALLET_CONFIG); this._cache.set("wallet_config", d); memData.wallet_config = d; }
+    if (!this._cache.has("platforms")) { const d = _cloneFast(DEFAULT_PLATFORMS); this._cache.set("platforms", d); memData.platforms = d; }
     if (!this._cache.has("providers")) { this._cache.set("providers", ["RX SMS"]); memData.providers = ["RX SMS"]; }
     globalThis._kvMemCache = { ts: now, data: memData };
     if (sumRes) {
@@ -1188,7 +1283,7 @@ class BotDB {
     if (this._cache.has(key)) return this._cache.get(key);
     const row = await this.d1.prepare("SELECT value FROM kv_store WHERE key = ?").bind(key).first();
     if (!row) {
-      if (fallback !== null) { const c = JSON.parse(JSON.stringify(fallback)); this._cache.set(key, c); return c; }
+      if (fallback !== null) { const c = _cloneFast(fallback); this._cache.set(key, c); return c; }
       return null;
     }
     try { const p = JSON.parse(row.value); this._cache.set(key, p); return p; } catch { return fallback; }
@@ -1203,11 +1298,14 @@ class BotDB {
   }
   async getWalletConfig() {
     const cfg = await this.getKV("wallet_config", DEFAULT_WALLET_CONFIG);
-    for (const [k, v] of Object.entries(DEFAULT_WALLET_CONFIG)) if (cfg[k] === undefined) cfg[k] = JSON.parse(JSON.stringify(v));
-    if (!cfg.num_limit_explicit && Number(cfg.default_number_limit) === 3) cfg.default_number_limit = NUMBERS_PER_REQUEST;
-    if (!cfg.ts_window_60_init) cfg.live_traffic_window = 60;
-    if (Array.isArray(cfg.custom_countries)) {
-      for (const c of cfg.custom_countries) if (c?.code && c?.name) COUNTRY_MAP[String(c.code)] = c.name;
+    if (!_hydratedCfgs.has(cfg)) {
+      for (const [k, v] of Object.entries(DEFAULT_WALLET_CONFIG)) if (cfg[k] === undefined) cfg[k] = _cloneFast(v);
+      if (!cfg.num_limit_explicit && Number(cfg.default_number_limit) === 3) cfg.default_number_limit = NUMBERS_PER_REQUEST;
+      if (!cfg.ts_window_60_init) cfg.live_traffic_window = 60;
+      if (Array.isArray(cfg.custom_countries)) {
+        for (const c of cfg.custom_countries) if (c?.code && c?.name) COUNTRY_MAP[String(c.code)] = c.name;
+      }
+      _hydratedCfgs.add(cfg);
     }
     globalThis._useCustomEmojis = cfg?.use_custom_emojis !== false;
     globalThis._dualCurrencyEnabled = cfg?.dual_currency_enabled !== false;
@@ -1217,6 +1315,9 @@ class BotDB {
     if (Array.isArray(cfg?.custom_countries)) {
       for (const c of cfg.custom_countries) if (c?.code && c?.name) COUNTRY_MAP[String(c.code)] = c.name;
     }
+    _flagUnicodeCache.clear();
+    _flagEidCache.clear();
+    _hydratedCfgs.add(cfg);
     globalThis._useCustomEmojis = cfg?.use_custom_emojis !== false;
     globalThis._dualCurrencyEnabled = cfg?.dual_currency_enabled !== false;
     globalThis._lbBoardCache = null;
@@ -1239,7 +1340,7 @@ class BotDB {
     if (!lb.daily_service_payouts) lb.daily_service_payouts = {};
     if (!lb.history) lb.history = {};
     if (!lb.claims) lb.claims = {};
-    if (!lb.settings) lb.settings = JSON.parse(JSON.stringify(DEFAULT_LEADERBOARD.settings));
+    if (!lb.settings) lb.settings = _cloneFast(DEFAULT_LEADERBOARD.settings);
     return lb;
   }
   async getFreshLeaderboard() {
@@ -1321,6 +1422,15 @@ class BotDB {
   }
   async saveUser(uid, u) {
     const k = String(uid);
+    if (u.otps && typeof u.otps === "object" && !Array.isArray(u.otps)) {
+      const otpKeys = Object.keys(u.otps);
+      if (otpKeys.length > 80) {
+        otpKeys.sort((a, b) => Number(u.otps[b]?.time || 0) - Number(u.otps[a]?.time || 0));
+        const trimmed = {};
+        for (const ok of otpKeys.slice(0, 80)) trimmed[ok] = u.otps[ok];
+        u.otps = trimmed;
+      }
+    }
     this._userCache.set(k, u);
     if (!globalThis._userMemCache) globalThis._userMemCache = new Map();
     globalThis._userMemCache.set(k, { ts: Date.now(), u });
@@ -1736,8 +1846,8 @@ function getWithdrawNotifyRecipients(env, walletConfig) {
   const out = new Set();
   if (env?.ADMIN_ID) out.add(String(env.ADMIN_ID).trim());
   for (const [sid, info] of Object.entries(walletConfig?.sub_admins || {})) {
-    const perms = Array.isArray(info?.perms) ? info.perms : [];
-    if (perms.includes("withdraw") || perms.includes("wallet")) out.add(String(sid).trim());
+    const perms = Array.isArray(info?.permissions) ? info.permissions : (Array.isArray(info?.perms) ? info.perms : []);
+    if (perms.includes("all") || perms.includes("withdraw") || perms.includes("wallet")) out.add(String(sid).trim());
   }
   return [...out].filter(Boolean);
 }
@@ -2147,8 +2257,9 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
     if (msgId) await tg.safeEditMessage(chatId, msgId, notice, kb); else await tg.sendMessage(chatId, notice, { reply_markup: kb });
     return;
   }
+  const reqLimit = getCountryNumberLimit(walletConfig, ccode);
   const [popped, user] = await Promise.all([
-    db.popNumbers(svc, ccode, getCountryNumberLimit(walletConfig, ccode)),
+    db.popNumbers(svc, ccode, reqLimit),
     db.getUser(uid),
   ]);
   if (!popped.length) {
@@ -2165,12 +2276,17 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
     soldItems.push({ number: fmt, clean_number: fmt.replace(/[^\d]/g, ""), service: svc, country: ccode, user_id: String(uid), ts: now, expires_at: exp });
   }
   const cachedCnt = globalThis._numSummaryCache?.data?.[svc]?.[ccode];
-  let hasMore = cachedCnt !== undefined ? Number(cachedCnt) > 0 : null;
+  let hasMore = cachedCnt !== undefined ? Number(cachedCnt) > 0 : (popped.length < reqLimit ? false : null);
   const bgSaveOps = [db.addSoldBatch(soldItems)];
-  if (user) {
+  if (user && (user.service !== svc || user.country !== ccode || (now - Number(user.last_seen || 0)) >= 180)) {
     user.service = svc; user.country = ccode; user.last_seen = now;
     const saveP = db.saveUser(uid, user);
     if (ctx?.waitUntil) ctx.waitUntil(saveP); else bgSaveOps.push(saveP);
+  }
+  if (hasMore === null) {
+    const [moreRows] = await Promise.all([db.getNumbersList(svc, ccode, 1), Promise.all(bgSaveOps)]);
+    bgSaveOps.length = 0;
+    hasMore = Boolean(moreRows?.length);
   }
   const [rawDial] = splitCountryProvider(ccode);
   const dial = /^\d+$/.test(rawDial) ? rawDial : (() => { const [d] = extractCountryCode(fullNums[0] || ""); return d !== "unknown" ? d : ""; })();
@@ -2182,10 +2298,6 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
   });
   const methodVideoUrl = getMethodVideoUrl(walletConfig, svc);
   if (methodVideoUrl) rows.push([btn(`📹 ${svc} Method video`, { url: methodVideoUrl, style: "primary" })]);
-  if (hasMore === null) {
-    const moreRows = await db.getNumbersList(svc, ccode, 1);
-    hasMore = Boolean(moreRows?.length);
-  }
   const rowB = [];
   if (hasMore) rowB.push(btn("🔄 Change", { callback_data: `refresh|${svc}|${ccode}`, icon_custom_emoji_id: "6282702779341346176", style: "primary" }));
   rowB.push(btn("🌍 Country", { callback_data: `country_list|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.globe, style: "primary" }));
@@ -2453,8 +2565,9 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null, outCtx = null) {
   }
 }
 function parseLiveTime(raw) {
-  const s = String(raw || "").trim().toLowerCase();
-  const m = s.match(/^(\d{1,2})(?::(\d{1,2}))?\s*(am|pm)?$/);
+  const bnDigits = { "০": "0", "১": "1", "২": "2", "৩": "3", "৪": "4", "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9" };
+  const s = String(raw || "").replace(/[০-৯]/g, (ch) => bnDigits[ch] || ch).trim().toLowerCase();
+  const m = s.match(/^(\d{1,2})(?:[:.](\d{1,2}))?\s*(am|pm)?$/);
   if (!m) return null;
   let h = parseInt(m[1], 10);
   const min = m[2] !== undefined ? parseInt(m[2], 10) : 0;
@@ -2468,6 +2581,22 @@ function parseLiveTime(raw) {
     return null;
   }
   return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+}
+async function applyLeaderboardLiveTime(db, walletConfig, norm) {
+  const lb = await db.getFreshLeaderboard();
+  const now = nowTs();
+  const bdDate = new Date((now + 6 * 3600) * 1000);
+  const nowBdMins = bdDate.getUTCHours() * 60 + bdDate.getUTCMinutes();
+  const [nh, nm] = norm.split(":").map(Number);
+  lb.settings.auto_live_time = norm;
+  lb.settings.pool_set_day = "";
+  lb.settings.auto_live_day = "";
+  delete lb.settings.pool_source;
+  const startedNow = nowBdMins >= nh * 60 + nm;
+  if (!startedNow) lb.settings.bonus_pool = 0;
+  await db.saveLeaderboard(lb);
+  if (startedNow) await ensureTodayAutoLivePool(db, lb, walletConfig, now);
+  return { lb, disp: formatLiveTime12h(norm), startedNow };
 }
 function formatLiveTime12h(hhmm) {
   const norm = parseLiveTime(hhmm) || "17:00";
@@ -4594,7 +4723,7 @@ async function processUploadedNumbers(db, tg, chatId, uid, u, walletConfig, plat
     const cl = String(n || "").replace(/[^\d]/g, "");
     if (filteredSet.has(cl)) { skippedFiltered++; continue; }
     const cc = pa.country && pa.country !== "AUTO" ? pa.country : extractCountryCode(n)[0];
-    const ck = makeCountryProviderKey(cc, pa.provider || "");
+    const ck = String(cc || "").includes("#") ? String(cc) : makeCountryProviderKey(cc, pa.provider || "");
     if (!grouped[ck]) grouped[ck] = [];
     grouped[ck].push(n);
   }
@@ -5669,12 +5798,39 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const code = data.slice("adm_cty_manage|".length);
         const cObj = (walletConfig.custom_countries || []).find((c) => String(c.code) === String(code));
         const curName = cObj?.name || getCountryButtonLabel(code);
+        const extras = getCountryExtrasList(walletConfig, code);
         const kb = ikb([
-          [btn("✏️ Edit Name & Icon", { callback_data: `adm_edit_cty|${code}`, style: "success" })],
-          [btn("🗑️ Delete Country", { callback_data: `adm_del_country|${code}`, style: "danger" })],
-          [btn("🔙 Back", { callback_data: "adm_countries_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          [btn(`🏷️ Manage Extras (${extras.length})`, { callback_data: `adm_cty_extras|${code}`, style: "primary" }), btn("✏️ Edit Name & Icon", { callback_data: `adm_edit_cty|${code}`, style: "success" })],
+          [btn("🗑️ Delete Country", { callback_data: `adm_del_country|${code}`, style: "danger" }), btn("🔙 Back", { callback_data: "adm_countries_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, `🌍 <b>Manage Country</b>\n\n• <b>Display Name:</b> ${escapeHtml(curName)}\n• <b>Key:</b> <code>${escapeHtml(code)}</code>`, kb);
+        await tg.safeEditMessage(chatId, msgId, `🌍 <b>Manage Country</b>\n\n• <b>Display Name:</b> ${escapeHtml(curName)}\n• <b>Key:</b> <code>${escapeHtml(code)}</code>\n• <b>Saved Extras:</b> ${extras.length ? extras.map((x) => `<code>${escapeHtml(x)}</code>`).join(", ") : "<i>None</i>"}`, kb);
+      } else if (data.startsWith("adm_cty_extras|")) {
+        const code = data.slice("adm_cty_extras|".length);
+        const view = buildManageCountryExtrasView(code, walletConfig);
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        u.add_num_ctx = { ...(u.add_num_ctx || {}), mode: "manage_extras", countryBase: code, extraList: view.extras };
+        await db.saveUser(uid, u);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_cty_extra_add|")) {
+        const code = data.slice("adm_cty_extra_add|".length);
+        const entry = getCountryEntryLabel(code, walletConfig);
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        u.pending_action = { action: "adm_extra_add", mode: "manage", countryBase: code, service: "", provider: "" };
+        await db.saveUser(uid, u);
+        await tg.sendMessage(chatId, `🏷️ <b>${escapeHtml(entry.display)}</b>-এর জন্য Extra নাম লিখুন (যেমন <code>High</code> বা একাধিক হলে কমা দিয়ে <code>High, Low</code>):\n\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_cty_extra_del|")) {
+        const idx = parseInt(data.split("|")[1], 10);
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        const code = String(ac.countryBase || "").trim();
+        const exName = ac.extraList?.[idx];
+        if (!code || !exName) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired.", adminManageCountriesView(walletConfig).kb); return new Response("OK"); }
+        removeCountryExtraConfig(walletConfig, code, exName);
+        await db.saveWalletConfig(walletConfig);
+        const view = buildManageCountryExtrasView(code, walletConfig);
+        u.add_num_ctx = { ...ac, countryBase: code, extraList: view.extras };
+        await db.saveUser(uid, u);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
       } else if (data.startsWith("adm_edit_cty|")) {
         const code = data.slice("adm_edit_cty|".length);
         const u = await db.getUser(uid);
@@ -6052,38 +6208,29 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_live_time" }; await db.saveUser(uid, u); }
         await tg.sendMessage(
           chatId,
-          `⏰ <b>Daily Leaderboard Bonus Live Time (BD Time)</b>\n\n• <b>Current Time:</b> <b>${curT} BD</b>\n\nএই সময়ের আগে ইউজাররা বোনাস ব্যালেন্সের বদলে পেন্ডিং মেসেজ (<i>"${escapeHtml(cfg.pending_text)}"</i>) দেখবে, এবং ঠিক <b>${curT}</b>-এ আজকের OTP পে-আউটের <b>${cfg.auto_pool_percent}%</b> স্বয়ংক্রিয়ভাবে লাইভ হয়ে যাবে।\n\nনিচের সময় থেকে বাছাই করুন অথবা নিজের সময় লিখে পাঠান (যেমন <code>5 PM</code>, <code>8 PM</code>, <code>18:30</code> বা <code>20:00</code>)। বাতিল করতে /cancel।`,
+          `⏰ <b>Daily Leaderboard Bonus Live Time (BD Time)</b>\n\n• <b>Current Time:</b> <b>${curT} BD</b>\n\nএই সময়ের আগে ইউজাররা বোনাস ব্যালেন্সের বদলে পেন্ডিং মেসেজ (<i>"${escapeHtml(cfg.pending_text)}"</i>) দেখবে, এবং ঠিক <b>${curT}</b>-এ আজকের OTP পে-আউটের <b>${cfg.auto_pool_percent}%</b> স্বয়ংক্রিয়ভাবে লাইভ হয়ে যাবে।\n\nনিচের সময় থেকে বাছাই করুন অথবা যেকোনো সময় লিখে পাঠান (যেমন <code>12 PM</code>, <code>3:30 PM</code>, <code>6 PM</code>, <code>12:00 AM</code>)। বাতিল করতে /cancel।`,
           {
             reply_markup: ikb([
-              [btn("🕔 5:00 PM", { callback_data: "adm_lb_quick_live|17:00", style: "success" }), btn("🕕 6:00 PM", { callback_data: "adm_lb_quick_live|18:00", style: "primary" }), btn("🕖 7:00 PM", { callback_data: "adm_lb_quick_live|19:00", style: "primary" })],
-              [btn("🕗 8:00 PM", { callback_data: "adm_lb_quick_live|20:00", style: "primary" }), btn("🕘 9:00 PM", { callback_data: "adm_lb_quick_live|21:00", style: "primary" }), btn("🕙 10:00 PM", { callback_data: "adm_lb_quick_live|22:00", style: "primary" })],
-              [btn("✏️ Custom Time (Type)", { callback_data: "adm_lb_type_live_time", style: "success" })],
+              [btn("🕛 12:00 PM (দুপুর)", { callback_data: "adm_lb_quick_live|12:00", style: cfg.auto_live_time === "12:00" ? "success" : "primary" }), btn("🕑 2:00 PM", { callback_data: "adm_lb_quick_live|14:00", style: cfg.auto_live_time === "14:00" ? "success" : "primary" })],
+              [btn("🕓 4:00 PM", { callback_data: "adm_lb_quick_live|16:00", style: cfg.auto_live_time === "16:00" ? "success" : "primary" }), btn("🕔 5:00 PM", { callback_data: "adm_lb_quick_live|17:00", style: cfg.auto_live_time === "17:00" ? "success" : "primary" })],
+              [btn("🕕 6:00 PM", { callback_data: "adm_lb_quick_live|18:00", style: cfg.auto_live_time === "18:00" ? "success" : "primary" }), btn("🕖 7:00 PM", { callback_data: "adm_lb_quick_live|19:00", style: cfg.auto_live_time === "19:00" ? "success" : "primary" })],
+              [btn("🕗 8:00 PM", { callback_data: "adm_lb_quick_live|20:00", style: cfg.auto_live_time === "20:00" ? "success" : "primary" }), btn("🕘 9:00 PM", { callback_data: "adm_lb_quick_live|21:00", style: cfg.auto_live_time === "21:00" ? "success" : "primary" })],
+              [btn("✏️ Custom Time (যেকোনো সময়)", { callback_data: "adm_lb_type_live_time", style: "success" })],
               [btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
             ]),
           }
         );
       } else if (data === "adm_lb_type_live_time") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_live_time" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, `✏️ Enter custom <b>Daily Live Time (BD Time)</b> (e.g. <code>5 PM</code>, <code>6:30 PM</code>, <code>20:00</code>):\n\nSend /cancel to abort.`);
+        await tg.sendMessage(chatId, `✏️ যেকোনো <b>Daily Live Time (BD Time)</b> লিখে পাঠান (যেমন <code>12 PM</code>, <code>12:30 PM</code>, <code>5 PM</code>, <code>18:00</code>):\n\nSend /cancel to abort.`);
       } else if (data.startsWith("adm_lb_quick_live|")) {
         const norm = parseLiveTime(data.split("|")[1]) || "17:00";
-        const lb = await db.getFreshLeaderboard();
-        const now = nowTs();
-        const bdDate = new Date((now + 6 * 3600) * 1000);
-        const nowBdMins = bdDate.getUTCHours() * 60 + bdDate.getUTCMinutes();
-        const [nh, nm] = norm.split(":").map(Number);
-        lb.settings.auto_live_time = norm;
-        lb.settings.pool_set_day = "";
-        lb.settings.auto_live_day = "";
-        if (nowBdMins < nh * 60 + nm) lb.settings.bonus_pool = 0;
-        await db.saveLeaderboard(lb);
-        if (nowBdMins >= nh * 60 + nm) await ensureTodayAutoLivePool(db, lb, walletConfig, now);
+        const { lb, disp, startedNow } = await applyLeaderboardLiveTime(db, walletConfig, norm);
         const au = await db.getUser(uid); if (au?.pending_action) { au.pending_action = null; await db.saveUser(uid, au); }
-        const disp = formatLiveTime12h(norm);
         await tg.safeEditMessage(
           chatId,
           msgId,
-          `✅ Daily Auto Live Time set to <b>${disp} BD</b>!\n\n${nowBdMins < nh * 60 + nm ? `⏳ ইউজাররা এখন পেন্ডিং মেসেজ দেখবে এবং <b>${disp} BD</b>-এ বোনাস অটো লাইভ হবে।` : `🟢 সময় পেরিয়ে যাওয়ায় আজকের বোনাস পুল (${fmtDualCurrency(lb.settings.bonus_pool || 0, "BDT", walletConfig)}) লাইভ হয়েছে।`}`,
+          `✅ Daily Auto Live Time set to <b>${disp} BD</b>!\n\n${!startedNow ? `⏳ ইউজাররা এখন পেন্ডিং মেসেজ দেখবে এবং <b>${disp} BD</b>-এ বোনাস অটো লাইভ হবে।` : `🟢 সময় পেরিয়ে যাওয়ায় আজকের বোনাস পুল (${fmtDualCurrency(lb.settings.bonus_pool || 0, "BDT", walletConfig)}) লাইভ হয়েছে।`}`,
           ikb([[btn("🏆 Back to Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
         );
       } else if (data.startsWith("adm_lb_apply_pool|")) {
@@ -6564,20 +6711,77 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           u.pending_action = { action: "adm_add_cty_type", service: ac.svc, provider: ac.prov || "" };
           await db.saveUser(uid, u);
           await tg.sendMessage(chatId, `✏️ <b>Type Country Name or Code</b> for <b>${escapeHtml(ac.svc)}</b>:\n\n• <code>Italy</code> বা <code>🇮🇹 Italy</code>\n• <code>Bangladesh</code> বা <code>880</code>\n• <code>Italy VIP</code>\n• <code>39 | 🇮🇹 Italy</code>\n\nSend /cancel to abort.`);
+        } else if (key === "AUTO") {
+          u.pending_action = { action: "add_numbers_upload", service: ac.svc, provider: ac.prov || "", country: "AUTO" };
+          await db.saveUser(uid, u);
+          const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
+          await tg.sendMessage(chatId, `📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(ac.svc)}</b> [Auto-Detect]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`);
         } else {
           const idx = parseInt(key, 10);
           const item = Array.isArray(ac.typedItems) && !isNaN(idx) ? ac.typedItems[idx] : null;
-          const ccode = key === "AUTO" ? "AUTO" : (ac.codes?.[idx] || "AUTO");
-          if (item?.isCustom && ccode !== "AUTO") {
+          const ccode = ac.codes?.[idx] || "";
+          if (!ccode) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired. Please select service again.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+          if (item?.isCustom) {
             upsertCustomCountryConfig(walletConfig, ccode, item.customName || ccode, item.iconId || "");
             await db.saveWalletConfig(walletConfig);
           }
-          u.pending_action = { action: "add_numbers_upload", service: ac.svc, provider: ac.prov || "", country: ccode };
+          const [baseCode] = splitCountryProvider(ccode);
+          const view = buildCountryExtraPickerView(ac.svc, ac.prov || "", baseCode, walletConfig, false);
+          u.add_num_ctx = { ...ac, countryBase: baseCode, extraList: view.extras, extraRemoveMode: false };
           await db.saveUser(uid, u);
-          const cLabel = ccode && ccode !== "AUTO" ? getCountryEntryLabel(ccode, walletConfig).display : "Auto-Detect";
-          const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
-          await tg.sendMessage(chatId, `📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(ac.svc)}</b> [${escapeHtml(cLabel)}]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`);
+          await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
         }
+      } else if (data === "adm_extra_back") {
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        if (!ac.svc || !ac.countryBase) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+        if (u.pending_action?.action === "add_numbers_upload" || u.pending_action?.action === "adm_extra_add") u.pending_action = null;
+        const view = buildCountryExtraPickerView(ac.svc, ac.prov || "", ac.countryBase, walletConfig, false);
+        u.add_num_ctx = { ...ac, extraList: view.extras, extraRemoveMode: false };
+        await db.saveUser(uid, u);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data === "adm_extra_rm_mode") {
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        if (!ac.svc || !ac.countryBase) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+        const nextRm = !ac.extraRemoveMode;
+        const view = buildCountryExtraPickerView(ac.svc, ac.prov || "", ac.countryBase, walletConfig, nextRm);
+        u.add_num_ctx = { ...ac, extraList: view.extras, extraRemoveMode: view.extras.length ? nextRm : false };
+        await db.saveUser(uid, u);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_extra_del|")) {
+        const idx = parseInt(data.split("|")[1], 10);
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        const exName = ac.extraList?.[idx];
+        if (!ac.svc || !ac.countryBase || !exName) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+        removeCountryExtraConfig(walletConfig, ac.countryBase, exName);
+        await db.saveWalletConfig(walletConfig);
+        const view = buildCountryExtraPickerView(ac.svc, ac.prov || "", ac.countryBase, walletConfig, Boolean(ac.extraRemoveMode));
+        u.add_num_ctx = { ...ac, extraList: view.extras, extraRemoveMode: view.extras.length ? Boolean(ac.extraRemoveMode) : false };
+        await db.saveUser(uid, u);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data === "adm_extra_add") {
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        if (!ac.svc || !ac.countryBase) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+        const entry = getCountryEntryLabel(ac.countryBase, walletConfig);
+        u.pending_action = { action: "adm_extra_add", mode: "add_numbers", service: ac.svc, provider: ac.prov || "", countryBase: ac.countryBase };
+        await db.saveUser(uid, u);
+        await tg.sendMessage(chatId, `🏷️ <b>${escapeHtml(entry.display)}</b>-এর জন্য নতুন Extra নাম লিখুন (যেমন <code>High</code>, <code>Low</code> বা কমা দিয়ে <code>High, Medium</code>):\n\n<i>এটি শুধু ${escapeHtml(entry.label)}-এর জন্য সেভ হয়ে থাকবে এবং পরেরবার সরাসরি বাটনে পাবেন।</i>\n\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_extra_pick|")) {
+        const pickKey = data.split("|")[1];
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const ac = u.add_num_ctx || {};
+        if (!ac.svc || !ac.countryBase) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired.", ikb([[btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" })]])); return new Response("OK"); }
+        const chosenExtra = pickKey === "NONE" ? "" : String(ac.extraList?.[parseInt(pickKey, 10)] || "").trim();
+        const finalCountry = chosenExtra ? makeCountryProviderKey(ac.countryBase, chosenExtra) : ac.countryBase;
+        const finalProv = chosenExtra ? "" : (ac.prov || "");
+        u.pending_action = { action: "add_numbers_upload", service: ac.svc, provider: finalProv, country: finalCountry };
+        await db.saveUser(uid, u);
+        const cLabel = getCountryButtonLabel(makeCountryProviderKey(finalCountry, finalProv));
+        const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
+        await tg.sendMessage(chatId, `📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(ac.svc)}</b> [${escapeHtml(cLabel)}]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`, { reply_markup: ikb([[btn("🏷️ Change Extra", { callback_data: "adm_extra_back", style: "primary" })]]) });
       } else if (data.startsWith("adm_add_cty_type|")) {
         const [, svc, prov] = data.split("|"), u = await ensureAdminUserRecord(db, uid, call.from);
         u.pending_action = { action: "adm_add_cty_type", service: svc, provider: prov || "" }; await db.saveUser(uid, u);
@@ -6978,6 +7182,39 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await processUploadedNumbers(db, tg, chatId, uid, u, walletConfig, platforms, pa, parsed, ctx);
     } catch (err) {
       await tg.sendMessage(chatId, `❌ <b>Add Numbers Failed:</b> <code>${escapeHtml(err?.message || String(err))}</code>`);
+    }
+  } else if (pa.action === "adm_extra_add" && isAdminUser(uid, env, walletConfig)) {
+    const parts = text.split(/[,\r\n]+/).map((s) => s.trim()).filter(Boolean);
+    const added = [];
+    for (const p of parts) {
+      const clean = addCountryExtraConfig(walletConfig, pa.countryBase, p);
+      if (clean) added.push(clean);
+    }
+    if (!added.length) {
+      await tg.sendMessage(chatId, "❌ সঠিক Extra নাম লিখুন (যেমন <code>High</code>) বা /cancel দিন।");
+      return new Response("OK");
+    }
+    await db.saveWalletConfig(walletConfig);
+    if (pa.mode === "add_numbers" && pa.service && added.length === 1) {
+      const finalCountry = makeCountryProviderKey(pa.countryBase, added[0]);
+      u.pending_action = { action: "add_numbers_upload", service: pa.service, provider: "", country: finalCountry };
+      u.add_num_ctx = { ...(u.add_num_ctx || {}), countryBase: pa.countryBase, extraList: getCountryExtrasList(walletConfig, pa.countryBase) };
+      await db.saveUser(uid, u);
+      const cLabel = getCountryButtonLabel(finalCountry);
+      const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
+      await tg.sendMessage(chatId, `✅ Extra <b>${escapeHtml(added[0])}</b> সেভ করা হয়েছে!\n\n📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(pa.service)}</b> [${escapeHtml(cLabel)}]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`, { reply_markup: ikb([[btn("🏷️ Select Another Extra", { callback_data: "adm_extra_back", style: "primary" })]]) });
+    } else if (pa.mode === "add_numbers" && pa.service) {
+      u.pending_action = null;
+      const view = buildCountryExtraPickerView(pa.service, pa.provider || "", pa.countryBase, walletConfig, false);
+      u.add_num_ctx = { ...(u.add_num_ctx || {}), countryBase: pa.countryBase, extraList: view.extras, extraRemoveMode: false };
+      await db.saveUser(uid, u);
+      await tg.sendMessage(chatId, `✅ Saved <b>${added.length}</b> Extras!\n\n${view.text}`, { reply_markup: view.kb });
+    } else {
+      u.pending_action = null;
+      const view = buildManageCountryExtrasView(pa.countryBase, walletConfig);
+      u.add_num_ctx = { ...(u.add_num_ctx || {}), mode: "manage_extras", countryBase: pa.countryBase, extraList: view.extras };
+      await db.saveUser(uid, u);
+      await tg.sendMessage(chatId, `✅ Saved Extra(s): <b>${added.map(escapeHtml).join(", ")}</b>\n\n${view.text}`, { reply_markup: view.kb });
     }
   } else if (pa.action === "adm_add_country" && isAdminUser(uid, env, walletConfig)) {
     const { code, name, iconId } = parseTypedCountryInput(text, msg.entities);
@@ -7469,25 +7706,14 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   } else if (pa.action === "adm_lb_set_live_time" && isAdminUser(uid, env, walletConfig)) {
     const norm = parseLiveTime(text.trim());
     if (!norm) {
-      await tg.sendMessage(chatId, "❌ Invalid time format! Send like <code>5 PM</code>, <code>8 PM</code>, <code>17:00</code>, or <code>20:30</code> (BD Time), or /cancel.");
+      await tg.sendMessage(chatId, "❌ Invalid time format! Send like <code>12 PM</code>, <code>12:30 PM</code>, <code>5 PM</code>, or <code>20:00</code> (BD Time), or /cancel.");
       return new Response("OK");
     }
-    const lb = await db.getFreshLeaderboard();
-    const now = nowTs();
-    const bdDate = new Date((now + 6 * 3600) * 1000);
-    const nowBdMins = bdDate.getUTCHours() * 60 + bdDate.getUTCMinutes();
-    const [nh, nm] = norm.split(":").map(Number);
-    lb.settings.auto_live_time = norm;
-    lb.settings.pool_set_day = "";
-    lb.settings.auto_live_day = "";
-    if (nowBdMins < nh * 60 + nm) lb.settings.bonus_pool = 0;
-    await db.saveLeaderboard(lb);
-    if (nowBdMins >= nh * 60 + nm) await ensureTodayAutoLivePool(db, lb, walletConfig, now);
+    const { lb, disp, startedNow } = await applyLeaderboardLiveTime(db, walletConfig, norm);
     u.pending_action = null; await db.saveUser(uid, u);
-    const disp = formatLiveTime12h(norm);
     await tg.sendMessage(
       chatId,
-      `✅ Daily Auto Live Time updated to <b>${disp} BD</b>!\n\n${nowBdMins < nh * 60 + nm ? `⏳ এখন ইউজাররা পেন্ডিং মেসেজ দেখবে এবং ঠিক <b>${disp}</b>-এ বোনাস লাইভ হবে।` : `🟢 আজকের বোনাস পুল (${fmtDualCurrency(lb.settings.bonus_pool || 0, "BDT", walletConfig)}) লাইভ হয়েছে।`}`,
+      `✅ Daily Auto Live Time updated to <b>${disp} BD</b>!\n\n${!startedNow ? `⏳ এখন ইউজাররা পেন্ডিং মেসেজ দেখবে এবং ঠিক <b>${disp}</b>-এ বোনাস লাইভ হবে।` : `🟢 আজকের বোনাস পুল (${fmtDualCurrency(lb.settings.bonus_pool || 0, "BDT", walletConfig)}) লাইভ হয়েছে।`}`,
       { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) }
     );
   } else if (pa.action === "adm_u_rate_svc" && isAdminUser(uid, env, walletConfig)) {
