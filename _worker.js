@@ -348,6 +348,7 @@ const DEFAULT_LEADERBOARD = {
     rates: { diamond: 0.3, gold: 0.25, silver: 0.15, none: 0.1 },
     requirements: { diamond_min: 31, gold_min: 10, silver_min: 5, streak_days: 7 },
     top_display_count: 10, top_winners_count: 5, claim_duration_hours: 24,
+    min_otps_for_bonus: 50,
   },
 };
 
@@ -391,7 +392,7 @@ function getCountryFlagUnicode(key) {
   const [ccode] = splitCountryProvider(key);
   const ck = String(ccode || "");
   if (_flagUnicodeCache.has(ck)) return _flagUnicodeCache.get(ck);
-  const cname = COUNTRY_MAP[ck] || "";
+  const cname = COUNTRY_MAP[ck] || ck;
   const m = cname.match(/^([^\x00-\x7F]+(?:\u200d[^\x00-\x7F]+)*)/);
   let res = m ? m[1] : "";
   if (!res && cname) {
@@ -1077,8 +1078,16 @@ class TelegramAPI {
   constructor(token) { this.token = token; this.baseUrl = `https://api.telegram.org/bot${token}`; }
   async call(method, payload = {}) {
     const post = async (bodyObj) => {
-      const res = await fetch(`${this.baseUrl}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bodyObj) });
-      return res.json().catch(() => ({ ok: false }));
+      const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const tmr = ac ? setTimeout(() => ac.abort(), 8000) : null;
+      try {
+        const res = await fetch(`${this.baseUrl}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bodyObj), ...(ac ? { signal: ac.signal } : {}) });
+        return await res.json().catch(() => ({ ok: false }));
+      } catch {
+        return { ok: false };
+      } finally {
+        if (tmr) clearTimeout(tmr);
+      }
     };
     const stripTgEmojiTags = (s) => String(s || "").replace(/<tg-emoji[^>]*>([\s\S]*?)<\/tg-emoji>/gi, "$1");
     const stripKb = (rm, dropStyle = false, dropAllEmojis = true) => {
@@ -1131,28 +1140,28 @@ class TelegramAPI {
       }
       if (cleanPayload?.reply_markup && (desc.includes("emoji") || desc.includes("button") || desc.includes("style") || desc.includes("document") || desc.includes("bad request"))) {
         const dropStyle = desc.includes("style");
-        r = await post({ ...cleanPayload, reply_markup: stripKb(cleanPayload.reply_markup, dropStyle, true) });
+        const hasTgEmoji = typeof cleanPayload.text === "string" && /<tg-emoji/i.test(cleanPayload.text);
+        const stripTextOnFirst = hasTgEmoji && desc.includes("emoji") && !desc.includes("button");
+        r = await post({
+          ...cleanPayload,
+          ...(stripTextOnFirst ? { text: stripTgEmojiTags(cleanPayload.text) } : {}),
+          reply_markup: stripKb(cleanPayload.reply_markup, dropStyle, true),
+        });
         if (r?.ok) {
           if (dropStyle) globalThis._disableBtnStyle = true;
+          if (stripTextOnFirst) globalThis._disableTgEmojiTags = true;
           if (kbEmojiIds.length && (desc.includes("emoji") || desc.includes("document") || desc.includes("bad request"))) {
             const badSet = globalThis._badBtnEmojiIds || (globalThis._badBtnEmojiIds = new Set());
             for (const eid of kbEmojiIds) badSet.add(eid);
           }
         } else {
-          // Try stripping <tg-emoji> tags and custom button emojis FIRST while preserving button colors (style)!
-          r = await post({ ...cleanPayload, text: stripTgEmojiTags(cleanPayload.text), reply_markup: stripKb(cleanPayload.reply_markup, dropStyle, true) });
+          r = await post({ ...cleanPayload, text: stripTgEmojiTags(cleanPayload.text), reply_markup: stripKb(cleanPayload.reply_markup, true, true) });
           if (r?.ok) {
-            if (dropStyle) globalThis._disableBtnStyle = true;
-            if (typeof cleanPayload.text === "string" && /<tg-emoji/i.test(cleanPayload.text)) globalThis._disableTgEmojiTags = true;
+            if (dropStyle || desc.includes("style")) globalThis._disableBtnStyle = true;
+            if (hasTgEmoji) globalThis._disableTgEmojiTags = true;
             if (kbEmojiIds.length) {
               const badSet = globalThis._badBtnEmojiIds || (globalThis._badBtnEmojiIds = new Set());
               for (const eid of kbEmojiIds) badSet.add(eid);
-            }
-          } else {
-            r = await post({ ...cleanPayload, text: stripTgEmojiTags(cleanPayload.text), reply_markup: stripKb(cleanPayload.reply_markup, true, true) });
-            if (r?.ok) {
-              if (desc.includes("style")) globalThis._disableBtnStyle = true;
-              if (typeof cleanPayload.text === "string" && /<tg-emoji/i.test(cleanPayload.text)) globalThis._disableTgEmojiTags = true;
             }
           }
         }
@@ -1274,13 +1283,13 @@ class BotDB {
     const sumValid = !needSummary || (globalThis._numSummaryCache && (now - globalThis._numSummaryCache.ts < 10000));
     if (memValid) {
       for (const [k, v] of Object.entries(mem.data)) {
-        if (k !== "numbers_summary" || sumValid) this._cache.set(k, v);
+        if (k !== "numbers_summary_v2" || sumValid) this._cache.set(k, v);
       }
       const ops = [];
       if (uKey && !uValid) ops.push(this.d1.prepare("SELECT * FROM users WHERE uid = ?").bind(uKey).first());
       else if (uKey) this._userCache.set(uKey, uCached.u);
       if (!sumValid) {
-        ops.push(this.d1.prepare("SELECT value FROM kv_store WHERE key = 'numbers_summary'").first());
+        ops.push(this.d1.prepare("SELECT value FROM kv_store WHERE key = 'numbers_summary_v2'").first());
       }
       if (!ops.length) return;
       const resArr = await Promise.all(ops);
@@ -1296,8 +1305,8 @@ class BotDB {
           try {
             const parsed = JSON.parse(kvRow.value);
             if (parsed && typeof parsed === "object") {
-              this._cache.set("numbers_summary", parsed);
-              mem.data.numbers_summary = parsed;
+              this._cache.set("numbers_summary_v2", parsed);
+              mem.data.numbers_summary_v2 = parsed;
               globalThis._numSummaryCache = { ts: now, data: parsed };
             }
           } catch {}
@@ -1306,7 +1315,7 @@ class BotDB {
       }
       return;
     }
-    const kvPromise = this.d1.prepare("SELECT key, value FROM kv_store WHERE key IN ('wallet_config', 'platforms', 'providers', 'numbers_summary')").all();
+    const kvPromise = this.d1.prepare("SELECT key, value FROM kv_store WHERE key IN ('wallet_config', 'platforms', 'providers', 'numbers_summary_v2')").all();
     const userPromise = (uKey && !uValid) ? this.d1.prepare("SELECT * FROM users WHERE uid = ?").bind(uKey).first() : Promise.resolve(null);
     const [kvRes, uRow] = await Promise.all([kvPromise, userPromise]);
     const memData = {};
@@ -1317,8 +1326,8 @@ class BotDB {
     if (!this._cache.has("platforms")) { const d = _cloneFast(DEFAULT_PLATFORMS); this._cache.set("platforms", d); memData.platforms = d; }
     if (!this._cache.has("providers")) { this._cache.set("providers", ["RX SMS"]); memData.providers = ["RX SMS"]; }
     globalThis._kvMemCache = { ts: now, data: memData };
-    if (memData.numbers_summary && typeof memData.numbers_summary === "object") {
-      globalThis._numSummaryCache = { ts: now, data: memData.numbers_summary };
+    if (memData.numbers_summary_v2 && typeof memData.numbers_summary_v2 === "object") {
+      globalThis._numSummaryCache = { ts: now, data: memData.numbers_summary_v2 };
     } else if (needSummary) {
       await this.getAllNumbersSummary(true);
     }
@@ -1425,6 +1434,12 @@ class BotDB {
       auto_withdraw_history: JSON.parse(row.auto_withdraw_history || "{}"),
     };
   }
+  async getFreshUser(uid) {
+    const k = String(uid);
+    this._userCache.delete(k);
+    if (globalThis._userMemCache) globalThis._userMemCache.delete(k);
+    return this.getUser(k);
+  }
   async getUser(uid) {
     const k = String(uid);
     if (this._userCache.has(k)) return this._userCache.get(k);
@@ -1513,34 +1528,52 @@ class BotDB {
     const now = Date.now(), c = globalThis._numSummaryCache;
     if (!forceFresh && c && now - c.ts < 10000) return c.data;
     if (!forceFresh) {
-      this._cache.delete("numbers_summary");
-      const kvSum = await this.getKV("numbers_summary", null);
+      this._cache.delete("numbers_summary_v2");
+      const kvSum = await this.getKV("numbers_summary_v2", null);
       if (kvSum && typeof kvSum === "object" && !Array.isArray(kvSum)) {
         globalThis._numSummaryCache = { ts: now, data: kvSum };
         return kvSum;
       }
     }
     const { results } = await this.d1.prepare("SELECT service, country_key, COUNT(*) as cnt FROM numbers GROUP BY service, country_key").all();
-    const out = {}; for (const r of results || []) { if (!out[r.service]) out[r.service] = {}; out[r.service][r.country_key] = r.cnt; }
+    const out = {};
+    for (const r of results || []) {
+      if (Number(r.cnt || 0) <= 0) continue;
+      if (!out[r.service]) out[r.service] = {};
+      out[r.service][r.country_key] = r.cnt;
+    }
     globalThis._numSummaryCache = { ts: now, data: out };
-    if (globalThis._kvMemCache?.data) globalThis._kvMemCache.data.numbers_summary = out;
-    await this.setKV("numbers_summary", out).catch(() => {});
+    if (globalThis._kvMemCache?.data) globalThis._kvMemCache.data.numbers_summary_v2 = out;
+    await this.setKV("numbers_summary_v2", out).catch(() => {});
     return out;
   }
-  async _updateNumSummary(mutatorFn) {
+  async _updateNumSummary(mutatorFn, ctx = null) {
     const sum = _cloneFast(await this.getAllNumbersSummary(false));
     mutatorFn(sum);
+    for (const [s, cmap] of Object.entries(sum)) {
+      if (!cmap || typeof cmap !== "object") { delete sum[s]; continue; }
+      for (const [c, cnt] of Object.entries(cmap)) {
+        if (Number(cnt || 0) <= 0) delete cmap[c];
+      }
+      if (!Object.keys(cmap).length) delete sum[s];
+    }
     globalThis._numSummaryCache = { ts: Date.now(), data: sum };
-    if (globalThis._kvMemCache?.data) globalThis._kvMemCache.data.numbers_summary = sum;
+    if (globalThis._kvMemCache?.data) globalThis._kvMemCache.data.numbers_summary_v2 = sum;
     globalThis._trafficApiCache = null;
-    await this.setKV("numbers_summary", sum).catch(() => {});
+    const kvP = this.setKV("numbers_summary_v2", sum).catch(() => {});
+    if (ctx?.waitUntil) ctx.waitUntil(kvP);
+    else await kvP;
     return sum;
+  }
+  async countCountryStock(svc, cKey, cap = 101) {
+    const r = await this.d1.prepare("SELECT COUNT(*) as cnt FROM (SELECT 1 FROM numbers WHERE service = ? AND country_key = ? LIMIT ?)").bind(svc, cKey, cap).first();
+    return Number(r?.cnt || 0);
   }
   async getNumbersList(svc, cKey, limit = 1) {
     const { results } = await this.d1.prepare("SELECT number FROM numbers WHERE service = ? AND country_key = ? ORDER BY id ASC LIMIT ?").bind(svc, cKey, limit).all();
     return (results || []).map((r) => r.number);
   }
-  async popNumbers(svc, cKey, count) {
+  async popNumbers(svc, cKey, count, ctx = null) {
     let poppedNums = null;
     try {
       const r = await this.d1.prepare("DELETE FROM numbers WHERE id IN (SELECT id FROM numbers WHERE service = ? AND country_key = ? ORDER BY id ASC LIMIT ?) RETURNING number").bind(svc, cKey, count).all();
@@ -1548,25 +1581,38 @@ class BotDB {
     } catch {}
     if (poppedNums === null) {
       const { results } = await this.d1.prepare("SELECT id, number FROM numbers WHERE service = ? AND country_key = ? ORDER BY id ASC LIMIT ?").bind(svc, cKey, count).all();
-      if (!results || !results.length) return [];
-      const ids = results.map((r) => r.id);
-      const delStmts = [];
-      for (let i = 0; i < ids.length; i += 90) {
-        const ch = ids.slice(i, i + 90);
-        delStmts.push(this.d1.prepare(`DELETE FROM numbers WHERE id IN (${ch.map(() => "?").join(",")})`).bind(...ch));
+      if (!results || !results.length) {
+        poppedNums = [];
+      } else {
+        const ids = results.map((r) => r.id);
+        const delStmts = [];
+        for (let i = 0; i < ids.length; i += 90) {
+          const ch = ids.slice(i, i + 90);
+          delStmts.push(this.d1.prepare(`DELETE FROM numbers WHERE id IN (${ch.map(() => "?").join(",")})`).bind(...ch));
+        }
+        if (delStmts.length === 1) await delStmts[0].run();
+        else await this.d1.batch(delStmts);
+        poppedNums = results.map((r) => r.number);
       }
-      if (delStmts.length === 1) await delStmts[0].run();
-      else await this.d1.batch(delStmts);
-      poppedNums = results.map((r) => r.number);
     }
-    if (!poppedNums.length) return [];
+    if (!poppedNums.length || poppedNums.length < count) {
+      await this._updateNumSummary((sum) => { if (sum?.[svc]) delete sum[svc][cKey]; }, ctx);
+      return poppedNums;
+    }
+    const remExact = await this.countCountryStock(svc, cKey, 101);
     await this._updateNumSummary((sum) => {
-      if (sum?.[svc]?.[cKey] !== undefined) {
-        const remCnt = Math.max(0, Number(sum[svc][cKey]) - poppedNums.length);
-        if (remCnt > 0) sum[svc][cKey] = remCnt;
-        else delete sum[svc][cKey];
+      if (remExact <= 0) {
+        if (sum?.[svc]) delete sum[svc][cKey];
+      } else if (remExact < 101) {
+        if (!sum[svc]) sum[svc] = {};
+        sum[svc][cKey] = remExact;
+      } else if (sum?.[svc]?.[cKey] !== undefined) {
+        sum[svc][cKey] = Math.max(101, Number(sum[svc][cKey]) - poppedNums.length);
+      } else {
+        if (!sum[svc]) sum[svc] = {};
+        sum[svc][cKey] = remExact;
       }
-    });
+    }, ctx);
     return poppedNums;
   }
   async getTrafficHistory() {
@@ -1608,17 +1654,80 @@ class BotDB {
     ]);
     return list.length;
   }
-  async removeNumbersByCountry(svc, cKey) {
+  async removeNumbersByCountry(svc, cKey, ctx = null) {
     const r = await this.d1.prepare("DELETE FROM numbers WHERE service = ? AND country_key = ?").bind(svc, cKey).run();
     const chg = r.meta?.changes || 0;
-    if (chg) await this._updateNumSummary((sum) => { if (sum?.[svc]) delete sum[svc][cKey]; });
+    await this._updateNumSummary((sum) => { if (sum?.[svc]) delete sum[svc][cKey]; }, ctx);
     return chg;
   }
-  async removeNumbersByService(svc) {
+  async removeNumbersByCountries(svc, cKeys = [], ctx = null) {
+    const uniq = [...new Set((cKeys || []).map((x) => String(x || "")).filter(Boolean))];
+    if (!uniq.length) return 0;
+    let totalChg = 0;
+    for (let i = 0; i < uniq.length; i += 80) {
+      const ch = uniq.slice(i, i + 80);
+      const r = await this.d1.prepare(`DELETE FROM numbers WHERE service = ? AND country_key IN (${ch.map(() => "?").join(",")})`).bind(svc, ...ch).run();
+      totalChg += Number(r?.meta?.changes || 0);
+    }
+    await this._updateNumSummary((sum) => {
+      if (sum?.[svc]) for (const ck of uniq) delete sum[svc][ck];
+    }, ctx);
+    return totalChg;
+  }
+  async removeNumbersByService(svc, ctx = null) {
     const r = await this.d1.prepare("DELETE FROM numbers WHERE service = ?").bind(svc).run();
     const chg = r.meta?.changes || 0;
-    if (chg) await this._updateNumSummary((sum) => { delete sum[svc]; });
+    await this._updateNumSummary((sum) => { delete sum[svc]; }, ctx);
     return chg;
+  }
+  async getNumbersPage(svc, cKey, limit = 12, offset = 0) {
+    const [rowsRes, cntRow] = await Promise.all([
+      this.d1.prepare("SELECT id, number FROM numbers WHERE service = ? AND country_key = ? ORDER BY id ASC LIMIT ? OFFSET ?").bind(svc, cKey, limit, Math.max(0, offset)).all(),
+      this.d1.prepare("SELECT COUNT(*) as cnt FROM numbers WHERE service = ? AND country_key = ?").bind(svc, cKey).first(),
+    ]);
+    return { rows: rowsRes?.results || [], total: Number(cntRow?.cnt || 0) };
+  }
+  async removeNumberById(id, svc = null, cKey = null, ctx = null) {
+    const numId = parseInt(id, 10);
+    if (isNaN(numId)) return 0;
+    let metaSvc = svc, metaCty = cKey;
+    if (!metaSvc || !metaCty) {
+      const row = await this.d1.prepare("SELECT service, country_key FROM numbers WHERE id = ?").bind(numId).first();
+      if (!row) return 0;
+      metaSvc = row.service; metaCty = row.country_key;
+    }
+    const r = await this.d1.prepare("DELETE FROM numbers WHERE id = ?").bind(numId).run();
+    const chg = r.meta?.changes || 0;
+    if (chg && metaSvc && metaCty) {
+      await this._updateNumSummary((sum) => {
+        if (sum?.[metaSvc]?.[metaCty] !== undefined) {
+          const left = Number(sum[metaSvc][metaCty]) - chg;
+          if (left > 0) sum[metaSvc][metaCty] = left;
+          else delete sum[metaSvc][metaCty];
+        }
+      }, ctx);
+    }
+    return chg;
+  }
+  async removeNumbersByIds(ids, svc, cKey, ctx = null) {
+    if (!ids?.length) return 0;
+    const cleanIds = ids.map((x) => parseInt(x, 10)).filter((x) => !isNaN(x));
+    if (!cleanIds.length) return 0;
+    let deleted = 0;
+    for (let i = 0; i < cleanIds.length; i += 80) {
+      const ch = cleanIds.slice(i, i + 80);
+      const r = await this.d1.prepare(`DELETE FROM numbers WHERE id IN (${ch.map(() => "?").join(",")})`).bind(...ch).run();
+      deleted += Number(r?.meta?.changes || 0);
+    }
+    if (deleted > 0 && svc && cKey) {
+      const remExact = await this.countCountryStock(svc, cKey, 101);
+      await this._updateNumSummary((sum) => {
+        if (remExact <= 0) { if (sum?.[svc]) delete sum[svc][cKey]; }
+        else if (remExact < 101) { if (!sum[svc]) sum[svc] = {}; sum[svc][cKey] = remExact; }
+        else if (sum?.[svc]?.[cKey] !== undefined) { sum[svc][cKey] = Math.max(101, Number(sum[svc][cKey]) - deleted); }
+      }, ctx);
+    }
+    return deleted;
   }
   async removeNumbersByCleanList(cleanSet) {
     if (!cleanSet?.size) return 0;
@@ -1643,12 +1752,18 @@ class BotDB {
     if (!matchedRows.length) return 0;
     const del = matchedRows.map((r) => r.id);
     for (let i = 0; i < del.length; i += 80) { const c = del.slice(i, i + 80); await this.d1.prepare(`DELETE FROM numbers WHERE id IN (${c.map(() => "?").join(",")})`).bind(...c).run(); }
+    const touchedPairs = new Map();
+    for (const r of matchedRows) touchedPairs.set(`${r.service}|${r.country_key}`, [r.service, r.country_key]);
+    const pairCounts = await Promise.all([...touchedPairs.values()].map(async ([s, ck]) => [s, ck, await this.countCountryStock(s, ck, 101)]));
     await this._updateNumSummary((sum) => {
-      for (const r of matchedRows) {
-        if (sum?.[r.service]?.[r.country_key] !== undefined) {
-          const left = Number(sum[r.service][r.country_key]) - 1;
-          if (left > 0) sum[r.service][r.country_key] = left;
-          else delete sum[r.service][r.country_key];
+      for (const [s, ck, remExact] of pairCounts) {
+        if (remExact <= 0) {
+          if (sum?.[s]) delete sum[s][ck];
+        } else if (remExact < 101) {
+          if (!sum[s]) sum[s] = {};
+          sum[s][ck] = remExact;
+        } else if (sum?.[s]?.[ck] !== undefined) {
+          sum[s][ck] = Math.max(101, Number(sum[s][ck]) - matchedRows.filter((r) => r.service === s && r.country_key === ck).length);
         }
       }
     });
@@ -1835,9 +1950,9 @@ class BotDB {
     }
     await Promise.all(batches);
   }
-  async getActiveSoldLast4Set(now) {
+  async getActiveSoldLast4Set(now, bypassCache = false) {
     const nowMs = Date.now(), cached = globalThis._activeLast4Cache;
-    if (cached && (nowMs - cached.ts < 10000)) return cached.set;
+    if (!bypassCache && cached && (nowMs - cached.ts < 2000)) return cached.set;
     const { results } = await this.d1.prepare("SELECT last_4 FROM sold WHERE expires_at > ?").bind(now).all();
     const out = new Set();
     for (const r of results || []) if (r.last_4) out.add(String(r.last_4));
@@ -1848,6 +1963,10 @@ class BotDB {
 
   setSupportMap(msgId, uid) { return this.d1.prepare("INSERT INTO support_map (msg_id, user_id, ts) VALUES (?, ?, ?) ON CONFLICT(msg_id) DO UPDATE SET user_id=excluded.user_id, ts=excluded.ts").bind(String(msgId), String(uid), nowTs()).run(); }
   async getSupportMap(msgId) { const r = await this.d1.prepare("SELECT user_id FROM support_map WHERE msg_id = ?").bind(String(msgId)).first(); return r ? r.user_id : null; }
+  async getUserTotalOtps(uid) {
+    const r = await this.d1.prepare("SELECT COUNT(*) as cnt FROM otp_events WHERE user_id = ? AND inbox = 1").bind(String(uid)).first();
+    return Number(r?.cnt || 0);
+  }
   async getUserProfileStats(uid) {
     const sUid = String(uid), now = nowTs();
     const [soldRow, otpRow, wdRow] = await Promise.all([
@@ -2234,6 +2353,190 @@ async function buildUserWithdrawHistoryView(db, walletConfig, uid, page = 0, src
   const text = `📜 <b>My Withdraw History (${total})</b>\n\n${list.length ? `Page ${curPage + 1}/${totalPages} • <i>যেকোনো রো-তে ক্লিক করে বিস্তারিত দেখুন:</i>` : "<i>আপনি এখনো কোনো উইথড্র করেননি।</i>"}`;
   return { text, kb: ikb(rows) };
 }
+async function buildRemoveNumbersHomeView(db, platforms, statusNote = "") {
+  const sum = await db.getAllNumbersSummary();
+  const activeSvcs = [];
+  let grandTotal = 0;
+  for (const s of Object.keys(sum || {}).sort()) {
+    const cnt = Object.values(sum[s] || {}).reduce((a, b) => a + Number(b || 0), 0);
+    if (cnt > 0) { activeSvcs.push([s, cnt]); grandTotal += cnt; }
+  }
+  const btns = activeSvcs.map(([s, cnt]) => {
+    const [bText, bOpts] = serviceBtnProps(s, platforms, { callback_data: `adm_rem_svc|${s}|0|0`, style: "primary" }, ` (${cnt})`);
+    return btn(bText, bOpts);
+  });
+  const rows = [];
+  for (let i = 0; i < btns.length; i += 2) rows.push(btns.slice(i, i + 2));
+  if (grandTotal > 0) {
+    rows.push([btn(`🧹 Clear ALL Services (${grandTotal})`, { callback_data: "adm_allremove", style: "danger" })]);
+  }
+  rows.push([btn("🔙 Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  const text = (
+    `${statusNote ? `${statusNote}\n\n` : ""}🗑️ <b>Remove Numbers — Select Service</b>\n\n` +
+    `📦 <b>Total Stock:</b> <b>${grandTotal}</b> numbers\n\n` +
+    `${activeSvcs.length ? "<i>যেকোনো সার্ভিসে ট্যাপ করে একসাথে সব দেশের নাম্বার অথবা দেশ/নাম্বার ধরে ১-ক্লিকে ডিলিট করুন:</i>" : "<i>স্টকে কোনো নাম্বার নেই।</i>"}`
+  );
+  return { text, kb: ikb(rows) };
+}
+function getBaseCountryGroupInfo(cKey) {
+  const [rawBase] = splitCountryProvider(cKey);
+  const baseTrim = String(rawBase || "").trim();
+  const iso = resolveCountryIso(cKey);
+  let gid = baseTrim.toLowerCase();
+  let gLabel = getCountryButtonLabel(baseTrim);
+  let gEid = resolveCountryFlagEid(baseTrim);
+  if (iso) {
+    const rawLow = baseTrim.replace(/[_-]+/g, " ").toLowerCase();
+    let bestDial = /^\d+$/.test(baseTrim) && DIAL_TO_ISO[baseTrim] ? baseTrim : "";
+    if (!bestDial) {
+      for (const [d, codeIso] of Object.entries(DIAL_TO_ISO)) {
+        if (codeIso.toLowerCase() !== iso) continue;
+        const mn = (COUNTRY_MAP[d] || "").replace(/[^\x00-\x7F]/g, "").split("/")[0].trim().toLowerCase();
+        if (mn && (rawLow.startsWith(mn) || rawLow.includes(mn))) { bestDial = d; break; }
+        if (!bestDial) bestDial = d;
+      }
+    }
+    gid = `iso:${iso}`;
+    const dispKey = bestDial || baseTrim;
+    gLabel = getCountryButtonLabel(dispKey);
+    gEid = resolveCountryFlagEid(dispKey);
+  }
+  return { gid, gLabel, gEid };
+}
+function getServiceCountryGroups(cmap = {}) {
+  const gMap = new Map();
+  for (const [cKey, cntRaw] of Object.entries(cmap || {})) {
+    const cnt = Number(cntRaw || 0);
+    if (cnt <= 0) continue;
+    const { gid, gLabel, gEid } = getBaseCountryGroupInfo(cKey);
+    let grp = gMap.get(gid);
+    if (!grp) {
+      grp = { gid, label: gLabel, eid: gEid, total: 0, items: [] };
+      gMap.set(gid, grp);
+    }
+    grp.total += cnt;
+    grp.items.push([cKey, cnt]);
+  }
+  const groups = [...gMap.values()].sort((a, b) => a.label.localeCompare(b.label));
+  for (const g of groups) g.items.sort((a, b) => a[0].localeCompare(b[0]));
+  return groups;
+}
+async function buildRemoveServiceCountriesView(db, svc, platforms, mode = 0, page = 0, statusNote = "") {
+  const cmap = await db.getCountryCounts(svc);
+  const groups = getServiceCountryGroups(cmap);
+  if (!groups.length) {
+    return buildRemoveNumbersHomeView(db, platforms, statusNote || `ℹ️ <b>${escapeHtml(svc)}</b>-এ আর কোনো নাম্বার বাকি নেই।`);
+  }
+  const totalInSvc = groups.reduce((a, g) => a + g.total, 0);
+  const perPage = 16;
+  const totalPages = Math.max(1, Math.ceil(groups.length / perPage));
+  const curPage = Math.max(0, Math.min(Number(page || 0), totalPages - 1));
+  const slice = groups.slice(curPage * perPage, (curPage + 1) * perPage);
+  const isOpenExtras = Number(mode) === 1;
+  const rows = [
+    [btn(`🔥 Delete ALL ${svc} (${totalInSvc})`, { callback_data: `adm_rem_sall|${svc}`, style: "danger" })],
+    [
+      btn(isOpenExtras ? "⚡ Delete Country" : "⚡ Delete Country ✓", { callback_data: `adm_rem_svc|${svc}|0|${curPage}`, style: isOpenExtras ? "primary" : "success" }),
+      btn(isOpenExtras ? "📂 Open Extras ✓" : "📂 Open Extras", { callback_data: `adm_rem_svc|${svc}|1|${curPage}`, style: isOpenExtras ? "success" : "primary" }),
+    ],
+  ];
+  const cBtns = slice.map((g, i) => {
+    const gIdx = curPage * perPage + i;
+    const exTag = g.items.length > 1 ? ` • ${g.items.length}` : "";
+    return btn(`${g.label} (${g.total}${exTag})`, {
+      callback_data: isOpenExtras ? `adm_rem_grp|${svc}|${gIdx}|0|0` : `adm_rem_gdel|${svc}|${gIdx}|${curPage}`,
+      ...(g.eid ? { icon_custom_emoji_id: g.eid } : {}),
+      style: isOpenExtras ? "primary" : "danger",
+    });
+  });
+  for (let i = 0; i < cBtns.length; i += 2) rows.push(cBtns.slice(i, i + 2));
+  if (totalPages > 1) {
+    const nav = [];
+    if (curPage > 0) nav.push(btn("⬅️ Prev", { callback_data: `adm_rem_svc|${svc}|${isOpenExtras ? 1 : 0}|${curPage - 1}`, style: "primary" }));
+    if (curPage < totalPages - 1) nav.push(btn("Next ➡️", { callback_data: `adm_rem_svc|${svc}|${isOpenExtras ? 1 : 0}|${curPage + 1}`, style: "primary" }));
+    if (nav.length) rows.push(nav);
+  }
+  rows.push([btn("🔙 Services", { callback_data: "adm_remove", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  const tip = isOpenExtras
+    ? "<i>যেকোনো দেশে ট্যাপ করলে ওই দেশের ভেতরের সব Extra দেখাবে (এবং Extra ধরে বা ১টা ১টা নাম্বার ডিলিট করতে পারবেন)।</i>"
+    : "<i>যেকোনো দেশে ট্যাপ করলেই ওই দেশের সব Extra-সহ পুরো দেশ ডিলিট হয়ে যাবে এবং এই পেজেই থাকবেন। (Extra ধরে ডিলিট করতে উপরে <b>📂 Open Extras</b> চাপুন)</i>";
+  const text = `${statusNote ? `${statusNote}\n\n` : ""}🗑️ <b>Remove Numbers — ${escapeHtml(svc)}</b>\n📦 <b>Total:</b> <b>${totalInSvc}</b> numbers (${groups.length} countries)\n\n${tip}`;
+  return { text, kb: ikb(rows) };
+}
+async function buildRemoveCountryExtrasView(db, svc, gIdx, platforms, subMode = 0, page = 0, statusNote = "") {
+  const cmap = await db.getCountryCounts(svc);
+  const groups = getServiceCountryGroups(cmap);
+  const grp = groups[gIdx];
+  if (!grp || !grp.items.length) {
+    return buildRemoveServiceCountriesView(db, svc, platforms, 1, 0, statusNote);
+  }
+  const perPage = 16;
+  const totalPages = Math.max(1, Math.ceil(grp.items.length / perPage));
+  const curPage = Math.max(0, Math.min(Number(page || 0), totalPages - 1));
+  const slice = grp.items.slice(curPage * perPage, (curPage + 1) * perPage);
+  const isNumMode = Number(subMode) === 1;
+  const rows = [
+    [btn(`🔥 Delete ALL ${grp.label} Extras (${grp.total})`, { callback_data: `adm_rem_gall|${svc}|${gIdx}`, ...(grp.eid ? { icon_custom_emoji_id: grp.eid } : {}), style: "danger" })],
+    [
+      btn(isNumMode ? "⚡ Delete Extra" : "⚡ Delete Extra ✓", { callback_data: `adm_rem_grp|${svc}|${gIdx}|0|${curPage}`, style: isNumMode ? "primary" : "success" }),
+      btn(isNumMode ? "🔢 Pick 1-by-1 ✓" : "🔢 Pick 1-by-1", { callback_data: `adm_rem_grp|${svc}|${gIdx}|1|${curPage}`, style: isNumMode ? "success" : "primary" }),
+    ],
+  ];
+  const eBtns = slice.map(([cKey, cnt], i) => {
+    const eIdx = curPage * perPage + i;
+    const flagEid = resolveCountryFlagEid(cKey);
+    return btn(`${getCountryButtonLabel(cKey)} (${cnt})`, {
+      callback_data: isNumMode ? `adm_rem_e1|${svc}|${gIdx}|${eIdx}|0` : `adm_rem_e0|${svc}|${gIdx}|${eIdx}|${curPage}`,
+      ...(flagEid ? { icon_custom_emoji_id: flagEid } : {}),
+      style: isNumMode ? "primary" : "danger",
+    });
+  });
+  for (let i = 0; i < eBtns.length; i += 2) rows.push(eBtns.slice(i, i + 2));
+  if (totalPages > 1) {
+    const nav = [];
+    if (curPage > 0) nav.push(btn("⬅️ Prev", { callback_data: `adm_rem_grp|${svc}|${gIdx}|${isNumMode ? 1 : 0}|${curPage - 1}`, style: "primary" }));
+    if (curPage < totalPages - 1) nav.push(btn("Next ➡️", { callback_data: `adm_rem_grp|${svc}|${gIdx}|${isNumMode ? 1 : 0}|${curPage + 1}`, style: "primary" }));
+    if (nav.length) rows.push(nav);
+  }
+  rows.push([btn("🔙 Back to Countries", { callback_data: `adm_rem_svc|${svc}|1|0`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  const tip = isNumMode
+    ? "<i>যেকোনো Extra-তে ট্যাপ করলে ভেতরের নাম্বারগুলো দেখাবে — ক্লিক করে ১টা ১টা নাম্বার ডিলিট করতে পারবেন।</i>"
+    : "<i>যেকোনো Extra-তে ক্লিক করলেই সেটি ডিলিট হয়ে যাবে এবং এই পেজেই থাকবেন।</i>";
+  const text = `${statusNote ? `${statusNote}\n\n` : ""}🗑️ <b>${escapeHtml(svc)} • ${escapeHtml(grp.label)}</b>\n📦 <b>Stock:</b> <b>${grp.total}</b> numbers (${grp.items.length} Extras)\n\n${tip}`;
+  return { text, kb: ikb(rows) };
+}
+async function buildRemoveCountryNumbersView(db, svc, cKey, gIdx, eIdx, page = 0, statusNote = "") {
+  const perPage = 12;
+  let curPage = Math.max(0, Number(page || 0));
+  let res = await db.getNumbersPage(svc, cKey, perPage, curPage * perPage);
+  if (res.total > 0 && !res.rows.length && curPage > 0) {
+    curPage = Math.max(0, Math.ceil(res.total / perPage) - 1);
+    res = await db.getNumbersPage(svc, cKey, perPage, curPage * perPage);
+  }
+  const totalPages = Math.max(1, Math.ceil(res.total / perPage));
+  const nBtns = res.rows.map((r) => btn(`🗑️ ${r.number}`, { callback_data: `adm_rem_id|${r.id}|${svc}|${gIdx}|${eIdx}|${curPage}`, style: "danger" }));
+  const rows = [];
+  for (let i = 0; i < nBtns.length; i += 2) rows.push(nBtns.slice(i, i + 2));
+  if (totalPages > 1) {
+    const nav = [];
+    if (curPage > 0) nav.push(btn("⬅️ Prev", { callback_data: `adm_rem_e1|${svc}|${gIdx}|${eIdx}|${curPage - 1}`, style: "primary" }));
+    if (curPage < totalPages - 1) nav.push(btn("Next ➡️", { callback_data: `adm_rem_e1|${svc}|${gIdx}|${eIdx}|${curPage + 1}`, style: "primary" }));
+    if (nav.length) rows.push(nav);
+  }
+  if (res.rows.length) {
+    rows.push([
+      btn(`🗑️ Delete Page (${res.rows.length})`, { callback_data: `adm_rem_pg|${svc}|${gIdx}|${eIdx}|${curPage}`, style: "danger" }),
+      btn(`🔥 Delete ALL (${res.total})`, { callback_data: `adm_rem_e0|${svc}|${gIdx}|${eIdx}|0`, style: "danger" }),
+    ]);
+  }
+  rows.push([btn("🔙 Back to Extras", { callback_data: `adm_rem_grp|${svc}|${gIdx}|1|0`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  const text = (
+    `${statusNote ? `${statusNote}\n\n` : ""}🗑️ <b>${escapeHtml(svc)} • ${escapeHtml(getCountryButtonLabel(cKey))}</b>\n` +
+    `📦 <b>Remaining:</b> <b>${res.total}</b> numbers (Page ${curPage + 1}/${totalPages})\n\n` +
+    `${res.rows.length ? "<i>যেকোনো নাম্বারে ক্লিক করলেই সেটি ডিলিট হয়ে যাবে এবং এই পেজেই থাকবেন:</i>" : "<i>এই Extra-তে আর কোনো নাম্বার নেই।</i>"}`
+  );
+  return { text, kb: ikb(rows), total: res.total };
+}
 async function sendWithdrawAmountPrompt(tg, chatId, msgId, u, m, walletConfig, edit = false) {
   const cur = getUserCurrency(u, walletConfig), rate = getUsdRate(walletConfig);
   const balBdt = Number(u?.balance || 0);
@@ -2508,7 +2811,7 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
   }
   const reqLimit = getCountryNumberLimit(walletConfig, ccode);
   const [popped, user] = await Promise.all([
-    db.popNumbers(svc, ccode, reqLimit),
+    db.popNumbers(svc, ccode, reqLimit, ctx),
     db.getUser(uid),
   ]);
   if (!popped.length) {
@@ -2525,7 +2828,7 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
     soldItems.push({ number: fmt, clean_number: fmt.replace(/[^\d]/g, ""), service: svc, country: ccode, user_id: String(uid), ts: now, expires_at: exp });
   }
   const cachedCnt = globalThis._numSummaryCache?.data?.[svc]?.[ccode];
-  let hasMore = cachedCnt !== undefined ? Number(cachedCnt) > 0 : (popped.length < reqLimit ? false : null);
+  let hasMore = Number(cachedCnt || 0) > 0;
   const bgSaveOps = [db.addSoldBatch(soldItems)];
   if (user && (user.service !== svc || user.country !== ccode || (now - Number(user.last_seen || 0)) >= 180)) {
     user.service = svc; user.country = ccode; user.last_seen = now;
@@ -2568,6 +2871,7 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
   }
   const sendP = msgId ? tg.safeEditMessage(chatId, msgId, msgHtml, ikb(rows)) : tg.sendMessage(chatId, msgHtml, { reply_markup: ikb(rows) });
   await Promise.all([...bgSaveOps, sendP]);
+  triggerOtpWatchWindow(db, tg, walletConfig, platforms, ctx, 25000, 2500);
 }
 
 function getBulkCooldownRemaining(user) {
@@ -2664,7 +2968,7 @@ async function deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, qty, wa
     await tg.sendMessage(chatId, `🚫 Numbers for <b>${escapeHtml(svc)}</b> (${escapeHtml(getCountryDisplayName(ccode))}) are temporarily unavailable.`);
     return;
   }
-  const popped = await db.popNumbers(svc, ccode, reqQty);
+  const popped = await db.popNumbers(svc, ccode, reqQty, ctx);
   if (!popped.length) {
     await tg.sendMessage(chatId, `❌ No numbers left in stock for <b>${escapeHtml(svc)}</b> (${escapeHtml(getCountryDisplayName(ccode))}).`, {
       reply_markup: ikb([[btn("🔙 Back to Countries", { callback_data: `bulk_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]),
@@ -2696,6 +3000,7 @@ async function deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, qty, wa
     bulkBtns.push([btn("👥 OTP Group", { url: otpGroupUrl, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group })]);
   }
   await tg.sendDocument(chatId, bytes, `${svc}_${ccode}_bulk_${fullNums.length}.txt`, caption, bulkBtns.length ? ikb(bulkBtns) : null);
+  triggerOtpWatchWindow(db, tg, walletConfig, platforms, ctx, 25000, 2500);
 }
 
 function getCycleInfo(ts = null, st = {}) {
@@ -2763,12 +3068,14 @@ async function checkAndAutoPayoutLeaderboard(db, tg = null, outCtx = null) {
       if (yPool > pool) pool = yPool;
     }
     const yStats = lb.daily_stats?.[targetDay] || {};
+    const minOtps = Number(cfg.min_otps_for_bonus || 0);
     const top5 = Object.entries(yStats).filter(([, c]) => Number(c) > 0).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 5);
     const winners = [];
     if (pool > 0 && top5.length > 0 && !lb.history?.[targetDay]) {
       const winMap = await db.getUsersBatch(top5.map(([wUid]) => wUid));
       for (let i = 0; i < top5.length; i++) {
         const [winUid, winOtps] = top5[i];
+        if (minOtps > 0 && Number(winOtps || 0) < minOtps) continue;
         const pct = Number(cfg.rank_percents[i] || 0);
         const reward = Number(((pool * pct) / 100).toFixed(4));
         if (reward <= 0) continue;
@@ -2918,6 +3225,7 @@ function getLeaderboardConfig(lb) {
     counting_text: countingText,
     top_display_count: 10,
     top_winners_count: 5,
+    min_otps_for_bonus: st.min_otps_for_bonus !== undefined ? Math.max(0, Math.floor(Number(st.min_otps_for_bonus || 0))) : 50,
     reward_text: st.reward_text || "",
     requirements: st.requirements || DEFAULT_LEADERBOARD.settings.requirements,
   };
@@ -3020,16 +3328,19 @@ async function getLeaderboardAppData(db, uid, tg = null) {
   const fetchUids = topSlice.map(([uId]) => uId);
   if (uid) fetchUids.push(uid);
   const userMap = await db.getUsersBatch(fetchUids);
+  const minReq = Number(cfg.min_otps_for_bonus || 0);
   const top10 = topSlice.map(([uId, cnt], i) => {
     const u = userMap.get(String(uId));
     const pct = i < 5 ? Number(cfg.rank_percents[i] || 0) : 0;
-    const bonus = Number(((effectiveBonusPool * pct) / 100).toFixed(4));
+    const eligible = minReq <= 0 || Number(cnt || 0) >= minReq;
+    const bonus = (i < 5 && eligible) ? Number(((effectiveBonusPool * pct) / 100).toFixed(4)) : 0;
     return {
       rank: i + 1,
       uid: String(uId),
       name: u?.name || `User_${String(uId).slice(-4)}`,
       otps: cnt,
       pct,
+      eligible,
       bonus,
       balance: Number(u?.balance || 0),
       tier: calculateUserLevel(lb, uId, ci.cycle_key),
@@ -3041,6 +3352,7 @@ async function getLeaderboardAppData(db, uid, tg = null) {
     dual_currency_enabled: isDualCurrencyEnabled(walletConfig),
     usd_rate: usdRate,
     bonus_pool: effectiveBonusPool,
+    min_otps_for_bonus: minReq,
     auto_pool_enabled: cfg.auto_pool_enabled,
     auto_pool_percent: cfg.auto_pool_percent,
     auto_live_time: cfg.auto_live_time,
@@ -3098,23 +3410,32 @@ async function formatLeaderboardMessage(db, uid, tg = null) {
   const liveHint = (data.auto_pool_enabled && data.auto_pool_percent > 0 && !data.live_started)
     ? `\n⏰ <i>বোনাস লাইভ: <b>${escapeHtml(data.auto_live_time_12h || "5:00 PM")} BD</b> (${liveStr} বাকি)</i>`
     : "";
+  const minReq = Number(data.min_otps_for_bonus || 0);
+  const minRuleLine = minReq > 0 ? `\n🎯 <b>বোনাসের শর্ত:</b> মিনিমাম <b>${minReq} OTP</b> থাকতে হবে` : "";
   const bonusHeader = hasPool
-    ? `<blockquote>🎁 <b>TODAY BONUS POOL: ${fmtCurrency(data.bonus_pool, cur, wc, { code: true })}</b>\n<i>⏳ ${escapeHtml(data.counting_text || DEFAULT_LB_COUNTING_TEXT)}</i>\n\n`
+    ? `<blockquote>🎁 <b>TODAY BONUS POOL: ${fmtCurrency(data.bonus_pool, cur, wc, { code: true })}</b>\n<i>⏳ ${escapeHtml(data.counting_text || DEFAULT_LB_COUNTING_TEXT)}</i>${minRuleLine}\n\n`
       + data.rank_percents.map((pct, i) => `${medals[i]} <b>#${i + 1}:</b> ${fmtCurrency((data.bonus_pool * pct) / 100, cur, wc)} (${pct}%)`).join("\n")
       + `</blockquote>\n`
-    : `<blockquote>🎁 <b>TODAY BONUS</b>\n📊 <i>${escapeHtml(data.pending_text || DEFAULT_LB_PENDING_TEXT)}</i>${liveHint}\n🏅 <i>Top 5 Split: ${data.rank_percents.join("% / ")}% (Auto credit 12:00 AM BD)</i></blockquote>\n`;
+    : `<blockquote>🎁 <b>TODAY BONUS</b>\n📊 <i>${escapeHtml(data.pending_text || DEFAULT_LB_PENDING_TEXT)}</i>${liveHint}${minRuleLine}\n🏅 <i>Top 5 Split: ${data.rank_percents.join("% / ")}% (Auto credit 12:00 AM BD)</i></blockquote>\n`;
   const lines = [
     bonusHeader,
     `<blockquote>🏆 <b>TOP 10 OTP LEADERBOARD</b>\n⏳ <b>Resets In:</b> <code>${resetStr}</code> • <i>${ci.label}</i></blockquote>\n`,
   ];
   for (const row of data.top10) {
-    const bTag = row.bonus > 0 ? ` • 🎁 ${fmtCurrency(row.bonus, cur, wc)}` : "";
+    const bTag = row.bonus > 0
+      ? ` • 🎁 ${fmtCurrency(row.bonus, cur, wc)}`
+      : (row.rank <= 5 && minReq > 0 && row.otps < minReq ? ` • 🔒 (${row.otps}/${minReq} OTP)` : "");
     lines.push(`${medals[row.rank - 1] || `#${row.rank}`} <b>#${row.rank} ${escapeHtml(row.name)}</b> — <b>${row.otps} OTPs</b>${bTag}`);
   }
   if (!data.top10.length) lines.push("<i>No OTP activity today yet.</i>");
   const myOtps = data.me?.otps || 0;
   const rankStr = data.me?.rank ? `#${data.me.rank}` : "Unranked";
-  lines.push(`\n<blockquote>👤 <b>YOUR STATS (${rankStr}):</b> <b>${myOtps} OTPs</b>\n<i>Tap "🏆 Leaderboard" below to view the live dashboard!</i></blockquote>`);
+  const myEligTxt = minReq > 0
+    ? (myOtps >= minReq
+      ? `\n✅ <i>বোনাসের জন্য উপযোগী (${myOtps}/${minReq}+ OTP)</i>`
+      : `\n🔒 <i>বোনাস পেতে আরও <b>${minReq - myOtps}</b>টি OTP লাগবে (মিনিমাম ${minReq})</i>`)
+    : "";
+  lines.push(`\n<blockquote>👤 <b>YOUR STATS (${rankStr}):</b> <b>${myOtps} OTPs</b>${myEligTxt}\n<i>Tap "🏆 Leaderboard" below to view the live dashboard!</i></blockquote>`);
   return [premiumizeText(lines.join("\n")), []];
 }
 function leaderboardViewKb(appOrigin = "", plain = false, uid = "") {
@@ -3391,6 +3712,7 @@ function renderBoard(data){
     weekEndTs = data.cycle ? data.cycle.week_end_ts : 0;
     tickCd();
     if (!cdTimer) cdTimer = setInterval(tickCd, 1000);
+    const minReq = Number(data.min_otps_for_bonus || 0);
     if (data.me){
       document.getElementById("meAv").textContent = ini(data.me.name);
       document.getElementById("meName").textContent = data.me.name;
@@ -3400,7 +3722,11 @@ function renderBoard(data){
       document.getElementById("stName").textContent = data.me.name;
       document.getElementById("stRank").textContent = data.me.rank ? ("#"+data.me.rank) : "—";
       document.getElementById("stOtp").textContent = data.me.otps || 0;
-      document.getElementById("stHint").textContent = data.me.rank ? ("Today's Rank #"+data.me.rank+" • "+(data.me.otps||0)+" OTP today") : "0 OTP today • Get 1 OTP to join";
+      const myOtpVal = Number(data.me.otps || 0);
+      const myNeed = minReq > 0 ? Math.max(0, minReq - myOtpVal) : 0;
+      document.getElementById("stHint").textContent = data.me.rank
+        ? ("Rank #"+data.me.rank+" • "+myOtpVal+" OTP" + (myNeed > 0 ? (" • 🔒 Need "+myNeed+" more for bonus") : (minReq > 0 ? " • ✅ Bonus Eligible" : "")))
+        : (minReq > 0 ? ("Need "+minReq+"+ OTPs today for bonus") : "0 OTP today • Get 1 OTP to join");
     }
     const top10 = data.top10 || [];
     const podEl = document.getElementById("podium");
@@ -3414,19 +3740,22 @@ function renderBoard(data){
       const crowns = ["🥈","👑","🥉"];
       podEl.innerHTML = order.map((u, idx) => {
         if (!u) return '<div class="pod '+cls[idx]+'" style="opacity:.35"><div class="pod-crown">'+crowns[idx]+'</div><div class="av">—</div><div class="rk-badge">#'+(idx===1?1:(idx===0?2:3))+'</div><div class="pod-name">Empty</div><div class="pod-otp">⚡ 0 OTP</div></div>';
+        const lockNote = (u.bonus<=0 && minReq>0 && u.otps<minReq) ? '<div class="pod-bonus" style="background:rgba(245,158,11,.16);color:#fcd34d;border-color:rgba(245,158,11,.3)">🔒 '+u.otps+'/'+minReq+'</div>' : '';
         return '<div class="pod '+cls[idx]+'">'
           +'<div class="pod-crown">'+crowns[idx]+'</div>'
           +'<div class="av">'+esc(ini(u.name))+'</div>'
           +'<div class="rk-badge">#'+u.rank+'</div>'
           +'<div class="pod-name">'+esc(u.name)+'</div>'
           +'<div class="pod-otp">⚡ '+u.otps+' OTP</div>'
-          +(u.bonus>0 ? '<div class="pod-bonus">🎁 '+fmtMoney(u.bonus)+'</div>' : '')
+          +(u.bonus>0 ? '<div class="pod-bonus">🎁 '+fmtMoney(u.bonus)+'</div>' : lockNote)
           +'<div class="pod-bal">💰 '+fmtMoney(u.balance)+'</div>'
           +'</div>';
       }).join("");
       const rest = top10.slice(3);
       listEl.innerHTML = rest.map((u) => {
-        const bonusTxt = u.bonus > 0 ? '<span class="b-amt">🎁 '+fmtMoney(u.bonus)+'</span> • ' : '';
+        const bonusTxt = u.bonus > 0
+          ? '<span class="b-amt">🎁 '+fmtMoney(u.bonus)+'</span> • '
+          : ((u.rank <= 5 && minReq > 0 && u.otps < minReq) ? '<span style="color:#fbbf24">🔒 Need '+minReq+'+ OTP</span> • ' : '');
         return '<div class="item">'
           +'<div class="item-l"><div class="rk-pill">#'+u.rank+'</div><div class="av" style="background:'+col(u.name)+'">'+esc(ini(u.name))+'</div>'
           +'<div class="item-info"><div class="item-name">'+esc(u.name)+'</div><div class="item-tier">'+(tierLabels[u.tier]||"Regular")+'</div></div></div>'
@@ -3436,14 +3765,18 @@ function renderBoard(data){
     }
     const pcts = data.rank_percents || [40,30,20,6,4];
     const reqs = data.requirements || {};
+    const minEligBox = minReq > 0
+      ? '<div style="background:rgba(239,68,68,.12);border:1px solid rgba(248,113,113,.35);border-radius:10px;padding:10px;color:#fecaca;font-size:12.5px;margin-bottom:8px;line-height:1.45">🎯 <b>বোনাস পাওয়ার শর্ত (Eligibility Rule):</b><br>লিডারবোর্ডের বোনাসের জন্য উপযোগী হতে হলে প্রতিদিন মিনিমাম <b>'+minReq+'টি OTP</b> নিয়ে আসতে হবে। '+minReq+'টির কম OTP থাকলে Top 5-এ থাকলেও বোনাস পাবেন না।</div>'
+      : '';
     const rulesHeader = showLivePool
-      ? '<h3>🏆 Today Top 5 Bonus Split (Pool: '+fmtMoney(pool)+' '+curCode+')</h3>'
-      : '<h3>🏆 আজকের বোনাস</h3><div style="background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);border-radius:10px;padding:10px;color:#fde68a;font-size:12.5px;margin-bottom:8px">📊 ' + esc(pendingMsg) + '</div>';
+      ? '<h3>🏆 Today Top 5 Bonus Split (Pool: '+fmtMoney(pool)+' '+curCode+')</h3>' + minEligBox
+      : '<h3>🏆 আজকের বোনাস</h3><div style="background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);border-radius:10px;padding:10px;color:#fde68a;font-size:12.5px;margin-bottom:8px">📊 ' + esc(pendingMsg) + '</div>' + minEligBox;
     document.getElementById("viewRules").innerHTML =
       '<div class="rules-card">' + rulesHeader
       + pcts.map((p, i) => '<div class="rule-row"><span>Rank #'+(i+1)+' ('+p+'%)</span><b style="color:#34d399">'+(showLivePool ? (fmtMoney((pool*p)/100)+' '+curCode) : (p+'% of Today Pool'))+'</b></div>').join("")
       + '<div class="rule-row"><span>Ranks #6 - #10</span><span style="color:#94a3b8">Displayed on Board</span></div></div>'
-      + '<div class="rules-card"><h3>⏰ Auto Payout &amp; Tier Info</h3>'
+      + '<div class="rules-card"><h3>⏰ Auto Payout &amp; Eligibility Rules</h3>'
+      + '<div class="rule-row"><span>🎯 Min OTP for Bonus</span><b style="color:#fbbf24">'+(minReq > 0 ? (minReq+'+ OTPs / day') : 'No Minimum')+'</b></div>'
       + '<div class="rule-row"><span>Exchange Rate</span><b style="color:#38bdf8">$1 USD = ৳'+usdRate.toFixed(2)+' BDT</b></div>'
       + '<div class="rule-row"><span>Auto Wallet Credit</span><b style="color:#34d399">Daily 12:00 AM BD Time</b></div>'
       + '<div class="rule-row"><span>💎 Diamond</span><b>'+(reqs.diamond_min||31)+'+ OTPs/day</b></div>'
@@ -3460,7 +3793,10 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) load
 
 async function getTrafficStats(db, walletConfig) {
   const mins = Number(walletConfig.live_traffic_minutes || 60);
-  const [events, summary] = await Promise.all([db.getOtpEventsSince(nowTs() - mins * 60, 1000), db.getAllNumbersSummary(false)]);
+  const [evRes, summary] = await Promise.all([
+    db.d1.prepare("SELECT country, service, COUNT(*) as cnt FROM otp_events WHERE inbox = 1 AND ts >= ? GROUP BY country, service").bind(nowTs() - mins * 60).all().catch(() => ({ results: [] })),
+    db.getAllNumbersSummary(false),
+  ]);
   const stockedPairs = new Set();
   for (const [sName, cmap] of Object.entries(summary || {})) {
     const ns = normalizeServiceName(sName);
@@ -3472,13 +3808,12 @@ async function getTrafficStats(db, walletConfig) {
     }
   }
   const cCnt = {}, sCnt = {};
-  for (const ev of events) {
-    if (!ev.inbox) continue;
-    const c = String(ev.country || "unknown"), s = normalizeServiceName(ev.service || "Unknown");
-    if (isServiceCountryHidden(walletConfig, s, c)) continue;
+  for (const ev of evRes?.results || []) {
+    const c = String(ev.country || "unknown"), s = normalizeServiceName(ev.service || "Unknown"), n = Number(ev.cnt || 0);
+    if (n <= 0 || isServiceCountryHidden(walletConfig, s, c)) continue;
     const baseC = (splitCountryProvider(c)[0] || c).replace(/^\+/, "");
     if (!stockedPairs.has(`${baseC}|${s}`)) continue;
-    cCnt[c] = (cCnt[c] || 0) + 1; sCnt[s] = (sCnt[s] || 0) + 1;
+    cCnt[c] = (cCnt[c] || 0) + n; sCnt[s] = (sCnt[s] || 0) + n;
   }
   const total = Object.values(cCnt).reduce((a, b) => a + b, 0);
   if (!total) return `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.live_system, "🟢")} Live Traffic Stats (${mins}m)</b>\n<i>No OTP activity currently.</i></blockquote>`;
@@ -4368,9 +4703,9 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) load
 }
 
 async function formatWalletMessage(db, uid, walletConfig) {
-  const user = (await db.getUser(uid)) || {}, bal = Number(user.balance || 0), cur = getUserCurrency(user, walletConfig), usdRate = getUsdRate(walletConfig);
+  const [rawUser, recent] = await Promise.all([db.getUser(uid), db.getWithdrawals(null, uid, 5)]);
+  const user = rawUser || {}, bal = Number(user.balance || 0), cur = getUserCurrency(user, walletConfig), usdRate = getUsdRate(walletConfig);
   const wList = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => `${tgEmoji(d.emoji_id || CUSTOM_EMOJIS.set_wallet, "📱")} <b>${escapeHtml(m)}:</b> ${user.wallets?.[m] ? `<code>${escapeHtml(user.wallets[m])}</code> ✅` : "<i>Not Set</i> ⚠️"}`);
-  const recent = await db.getWithdrawals(null, uid, 5);
   const hLines = recent.map((w) => `• <b>${fmtCurrency(w.amount, cur, walletConfig)}</b> via ${escapeHtml(w.method)} (${w.account ? `<code>${escapeHtml(w.account)}</code>` : "N/A"}) — <b>${formatWdStatusBadge(w.status)}</b>`);
   const curBadge = cur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)";
   const wdBadge = walletConfig?.withdraw_enabled !== false ? "🟢 Open" : "🔴 Closed by Admin";
@@ -4507,14 +4842,14 @@ async function formatClaimBonusMessage(db, uid, walletConfig) {
   if (!cfg.enabled) {
     return "💎 <b>Claim Bonus</b>\n\n🔴 <i>Claim Bonus is currently disabled by Admin.</i>";
   }
-  const [user, stats] = await Promise.all([db.getUser(uid), db.getUserProfileStats(uid)]);
+  const [user, totalOtpsRaw] = await Promise.all([db.getUser(uid), db.getUserTotalOtps(uid)]);
   const totalTiers = cfg.tiers.length;
   const tierIdx = getUserBonusTier(user);
   if (tierIdx >= totalTiers) {
     return "🏆 <b>বর্তমান সব বোনাস টার্গেট সম্পন্ন!</b>\n\nআপনার সব বোনাস ক্লেইম হয়ে গেছে। নতুন টার্গেট যুক্ত হলে আবার এখানেই দেখতে পাবেন!";
   }
   const cur = cfg.tiers[tierIdx];
-  const totalOtps = Math.max(0, Number(stats?.totalOtps || 0));
+  const totalOtps = Math.max(0, Number(totalOtpsRaw || 0));
   const pct = Math.min(100, Math.floor((totalOtps / cur.required_otps) * 100));
   const filled = Math.floor(pct / 10);
   const bar = "🟩".repeat(filled) + "⬜".repeat(10 - filled);
@@ -4653,7 +4988,64 @@ async function sendOtpGroupFeed(tg, walletConfig, platforms, countryCode, svcNam
   }
 }
 
-async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, service, otpCode, smsBody = "", eventTag = "") {
+const _keyLocks = globalThis._keyLocks || (globalThis._keyLocks = new Map());
+async function withKeyLock(key, fn) {
+  const prev = _keyLocks.get(key) || Promise.resolve();
+  let release;
+  const next = new Promise((res) => { release = res; });
+  const tail = prev.then(() => next).catch(() => {});
+  _keyLocks.set(key, tail);
+  try {
+    await prev.catch(() => {});
+    return await fn();
+  } finally {
+    release();
+    if (_keyLocks.get(key) === tail) _keyLocks.delete(key);
+  }
+}
+
+function triggerOtpWatchWindow(db, tg, walletConfig, platforms, ctx = null, durationMs = 25000, intervalMs = 2500) {
+  if (!ctx?.waitUntil || !db?.d1 || !tg) return;
+  const cfg = walletConfig?.otp_inbox_api || {};
+  if (!cfg.enabled) return;
+  const hasEnabledApi = (cfg.apis || []).some((a) => a && a.enabled && a.url);
+  if (!hasEnabledApi) return;
+
+  const st = globalThis._otpWatchState || (globalThis._otpWatchState = { running: false, until: 0 });
+  const targetUntil = Date.now() + Math.max(5000, Math.min(27000, Number(durationMs || 25000)));
+  if (targetUntil > st.until) st.until = targetUntil;
+  if (st.running) return;
+
+  st.running = true;
+  const cfgMs = Number(cfg.poll_seconds || 0) > 0 ? Number(cfg.poll_seconds) * 1000 : intervalMs;
+  const stepMs = Math.max(1800, Math.min(8000, cfgMs || 2500));
+  ctx.waitUntil((async () => {
+    try {
+      const watchDb = new BotDB(db.d1);
+      watchDb._cache.set("wallet_config", walletConfig);
+      watchDb._cache.set("platforms", platforms);
+      while (Date.now() + 500 < st.until) {
+        await new Promise((r) => setTimeout(r, stepMs));
+        if (Date.now() >= st.until) break;
+        const active = await watchDb.getActiveSoldLast4Set(nowTs(), true).catch(() => null);
+        if (!active || active.size === 0) break;
+        const nowSec = nowTs();
+        const stateMem = globalThis._apiStateMem;
+        const anyReady = (cfg.apis || []).some((a) => {
+          if (!a?.enabled || !a?.url) return false;
+          const cached = stateMem?.get(a.id);
+          return !cached || (cached.cdUntil || 0) <= nowSec;
+        });
+        if (!anyReady) break;
+        await pollOtpInboxApis(watchDb, tg, walletConfig, platforms, false, null, ctx).catch(() => 0);
+      }
+    } finally {
+      st.running = false;
+    }
+  })());
+}
+
+async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, service, otpCode, smsBody = "", eventTag = "", ctx = null) {
   const rawInput = String(number || "").trim();
   const cleanNum = rawInput.replace(/[^\d]/g, "");
   if (!cleanNum) return false;
@@ -4674,7 +5066,8 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
       missOps.push(db.addFilteredNumber({ clean: cleanNum, number: cleanNum, ts: now, service, country: "", code: codeStr }));
       missOps.push(db.removeNumbersByCleanList(new Set([cleanNum])));
     }
-    await Promise.all(missOps);
+    const missP = Promise.all(missOps).catch(() => {});
+    if (ctx?.waitUntil) ctx.waitUntil(missP); else await missP;
     return false;
   }
 
@@ -4687,126 +5080,158 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
 
   const countryCode = matched.country && matched.country !== "unknown" ? matched.country : extractCountryCode(displayNum)[0];
   const svcName = matched.service && matched.service !== "Unknown" ? matched.service : service;
-  let [userData, lb] = await Promise.all([db.getUser(buyerId), db.getFreshLeaderboard()]);
-  if (userData) {
-    if (!userData.otps || Array.isArray(userData.otps)) userData.otps = {};
-    const ex = userData.otps[displayNum];
-    const prevEvents = Array.isArray(ex?.events) ? [...ex.events] : [];
-    if (prevEvents.includes(rowSig)) return false;
-    if (ex && ex.code === codeStr && ex.sms === smsBody && (!cleanTag || (now - Number(ex.time || 0)) < 90)) return false;
 
-    const ck = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
-    const yKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
-    if (lb.settings?.enabled !== false && lb.last_payout_day !== yKey) {
-      await checkAndAutoPayoutLeaderboard(db, tg).catch(() => false);
-      lb = await db.getFreshLeaderboard();
-    }
-
-    const prevCodes = Array.isArray(ex?.codes) ? [...ex.codes] : (ex?.code && ex.code !== "N/A" ? [ex.code] : []);
-    if (codeStr !== "N/A" && !prevCodes.includes(codeStr)) prevCodes.push(codeStr);
-    prevEvents.push(rowSig);
-    userData.otps[displayNum] = {
-      code: codeStr,
-      sms: smsBody,
-      time: now,
-      codes: prevCodes.slice(-30),
-      events: prevEvents.slice(-40),
-    };
+  const lockOut = await withKeyLock(`u:${buyerId}`, async () => {
+    const userData = await db.getFreshUser(buyerId);
     const rate = getRewardRate(walletConfig, svcName, countryCode, userData);
-    userData.balance = Number(((userData.balance || 0) + rate).toFixed(2));
-    if (!lb.daily_stats[ck]) lb.daily_stats[ck] = {};
-    lb.daily_stats[ck][String(buyerId)] = (lb.daily_stats[ck][String(buyerId)] || 0) + 1;
-    if (!lb.daily_payouts) lb.daily_payouts = {};
-    lb.daily_payouts[ck] = Number((Number(lb.daily_payouts[ck] || 0) + rate).toFixed(4));
-    if (!lb.daily_service_payouts) lb.daily_service_payouts = {};
-    if (!lb.daily_service_payouts[ck]) lb.daily_service_payouts[ck] = {};
-    const prevSvc = lb.daily_service_payouts[ck][svcName] || { otps: 0, payout: 0 };
-    lb.daily_service_payouts[ck][svcName] = { otps: Number(prevSvc.otps || 0) + 1, payout: Number((Number(prevSvc.payout || 0) + rate).toFixed(4)) };
-    const lbCfg = getLeaderboardConfig(lb);
-    const isManualPoolToday = String(lb.settings?.pool_set_day || "") === ck && Number(lb.settings?.bonus_pool || 0) > 0 && lb.settings?.pool_source === "manual";
-    if (!isManualPoolToday) {
-      if ((lb.settings?.pool_set_day && lb.settings.pool_set_day !== ck) || (lb.settings?.pool_set_day === ck && lb.settings?.pool_source !== "manual") || (lb.settings?.auto_live_day && lb.settings.auto_live_day !== ck)) {
-        lb.settings.bonus_pool = 0;
-        lb.settings.pool_set_day = "";
-        lb.settings.auto_live_day = "";
-        delete lb.settings.pool_source;
-      }
-      if (lbCfg.enabled && lbCfg.auto_pool_enabled && lbCfg.auto_pool_percent > 0) {
-        const bdDt = new Date((now + 6 * 3600) * 1000);
-        const nowBdMins = bdDt.getUTCHours() * 60 + bdDt.getUTCMinutes();
-        const [lh, lm] = lbCfg.auto_live_time.split(":").map(Number);
-        if (nowBdMins >= (lh * 60 + lm)) {
-          lb.settings.bonus_pool = calcAutoPoolShare(lb.daily_payouts[ck], lbCfg.auto_pool_percent);
-          lb.settings.auto_live_day = ck;
-        } else {
-          lb.settings.bonus_pool = 0;
-          lb.settings.auto_live_day = "";
+    if (userData) {
+      if (!userData.otps || Array.isArray(userData.otps)) userData.otps = {};
+      const ex = userData.otps[displayNum];
+      const prevEvents = Array.isArray(ex?.events) ? [...ex.events] : [];
+      if (prevEvents.includes(rowSig)) return { dup: true };
+      if (ex && ex.code === codeStr && ex.sms === smsBody && (!cleanTag || (now - Number(ex.time || 0)) < 90)) return { dup: true };
+
+      const prevCodes = Array.isArray(ex?.codes) ? [...ex.codes] : (ex?.code && ex.code !== "N/A" ? [ex.code] : []);
+      if (codeStr !== "N/A" && !prevCodes.includes(codeStr)) prevCodes.push(codeStr);
+      prevEvents.push(rowSig);
+      userData.otps[displayNum] = {
+        code: codeStr,
+        sms: smsBody,
+        time: now,
+        codes: prevCodes.slice(-30),
+        events: prevEvents.slice(-40),
+      };
+      userData.balance = Number(((userData.balance || 0) + rate).toFixed(2));
+    }
+
+    const [dial] = splitCountryProvider(countryCode);
+    const buyerCur = getUserCurrency(userData, walletConfig);
+    const otpMsg = `${getCountryFlagEmoji(dial)} <b>${getCountryDisplayName(countryCode)} - ${escapeHtml(svcName)}</b>\n📱 <code>${displayNum}</code>\n${tgEmoji(CUSTOM_EMOJIS.money, "💰")} <b>Earned:</b> +${fmtDualCurrency(rate, buyerCur, walletConfig)}`;
+    const btns = [];
+    if (codeStr !== "N/A") btns.push(btn(codeStr, { copy_text: codeStr, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_copy }));
+    if (smsBody) btns.push(btn("📋 Full SMS", { copy_text: smsBody.slice(0, 256), icon_custom_emoji_id: CUSTOM_EMOJIS.clipboard }));
+
+    const immediateOps = [tg.sendMessage(buyerId, otpMsg, { reply_markup: btns.length ? ikb([btns]) : null }).catch(() => {})];
+    if (userData) immediateOps.push(db.saveUser(buyerId, userData));
+    await Promise.all(immediateOps);
+    return { dup: false, rate, hasUser: Boolean(userData), referredBy: userData?.referred_by || null };
+  });
+
+  if (lockOut?.dup) return false;
+  const rate = lockOut.rate, referredBy = lockOut.referredBy;
+
+  const bgWork = (async () => {
+    const bgTasks = [
+      db.addOtpEvent({ ts: now, country: countryCode, service: svcName, user_id: buyerId, inbox: 1, number: displayNum, code: codeStr, sms: smsBody, duplicate: false }),
+      sendOtpGroupFeed(tg, walletConfig, platforms, countryCode, svcName, displayNum, codeStr, smsBody, now),
+    ];
+    if (lockOut.hasUser) {
+      bgTasks.push(withKeyLock("leaderboard", async () => {
+        let lb = await db.getLeaderboard();
+        const ck = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+        const yKey = new Date((now + 6 * 3600 - 86400) * 1000).toISOString().slice(0, 10);
+        if (lb.settings?.enabled !== false && lb.last_payout_day !== yKey) {
+          await checkAndAutoPayoutLeaderboard(db, tg).catch(() => false);
+          lb = await db.getFreshLeaderboard();
         }
-      }
+        if (!lb.daily_stats[ck]) lb.daily_stats[ck] = {};
+        lb.daily_stats[ck][String(buyerId)] = (lb.daily_stats[ck][String(buyerId)] || 0) + 1;
+        if (!lb.daily_payouts) lb.daily_payouts = {};
+        lb.daily_payouts[ck] = Number((Number(lb.daily_payouts[ck] || 0) + rate).toFixed(4));
+        if (!lb.daily_service_payouts) lb.daily_service_payouts = {};
+        if (!lb.daily_service_payouts[ck]) lb.daily_service_payouts[ck] = {};
+        const prevSvc = lb.daily_service_payouts[ck][svcName] || { otps: 0, payout: 0 };
+        lb.daily_service_payouts[ck][svcName] = { otps: Number(prevSvc.otps || 0) + 1, payout: Number((Number(prevSvc.payout || 0) + rate).toFixed(4)) };
+        const lbCfg = getLeaderboardConfig(lb);
+        const isManualPoolToday = String(lb.settings?.pool_set_day || "") === ck && Number(lb.settings?.bonus_pool || 0) > 0 && lb.settings?.pool_source === "manual";
+        if (!isManualPoolToday) {
+          if ((lb.settings?.pool_set_day && lb.settings.pool_set_day !== ck) || (lb.settings?.pool_set_day === ck && lb.settings?.pool_source !== "manual") || (lb.settings?.auto_live_day && lb.settings.auto_live_day !== ck)) {
+            lb.settings.bonus_pool = 0;
+            lb.settings.pool_set_day = "";
+            lb.settings.auto_live_day = "";
+            delete lb.settings.pool_source;
+          }
+          if (lbCfg.enabled && lbCfg.auto_pool_enabled && lbCfg.auto_pool_percent > 0) {
+            const bdDt = new Date((now + 6 * 3600) * 1000);
+            const nowBdMins = bdDt.getUTCHours() * 60 + bdDt.getUTCMinutes();
+            const [lh, lm] = lbCfg.auto_live_time.split(":").map(Number);
+            if (nowBdMins >= (lh * 60 + lm)) {
+              lb.settings.bonus_pool = calcAutoPoolShare(lb.daily_payouts[ck], lbCfg.auto_pool_percent);
+              lb.settings.auto_live_day = ck;
+            } else {
+              lb.settings.bonus_pool = 0;
+              lb.settings.auto_live_day = "";
+            }
+          }
+        }
+        await db.saveLeaderboard(lb);
+      }).catch(() => {}));
     }
-    const bgOps = [db.saveUser(buyerId, userData), db.saveLeaderboard(lb)];
-    if (userData.referred_by && String(userData.referred_by) !== String(buyerId)) {
+    if (referredBy && String(referredBy) !== String(buyerId)) {
       const comm = Number((rate * (Number(walletConfig.referral_percent ?? 5) / 100)).toFixed(4));
-      const refU = await db.getUser(userData.referred_by);
-      if (refU && comm > 0) {
-        refU.balance = Number(((refU.balance || 0) + comm).toFixed(4));
-        refU.referral_earnings = Number(((refU.referral_earnings || 0) + comm).toFixed(4));
-        bgOps.push(db.saveUser(userData.referred_by, refU));
+      if (comm > 0) {
+        bgTasks.push(withKeyLock(`u:${referredBy}`, async () => {
+          const refU = await db.getFreshUser(referredBy);
+          if (refU) {
+            refU.balance = Number(((refU.balance || 0) + comm).toFixed(4));
+            refU.referral_earnings = Number(((refU.referral_earnings || 0) + comm).toFixed(4));
+            await db.saveUser(referredBy, refU);
+          }
+        }).catch(() => {}));
       }
     }
-    await Promise.all(bgOps);
-  }
-  const rate = getRewardRate(walletConfig, svcName, countryCode, userData), [dial] = splitCountryProvider(countryCode);
-  const buyerCur = getUserCurrency(userData, walletConfig);
-  const otpMsg = `${getCountryFlagEmoji(dial)} <b>${getCountryDisplayName(countryCode)} - ${escapeHtml(svcName)}</b>\n📱 <code>${displayNum}</code>\n${tgEmoji(CUSTOM_EMOJIS.money, "💰")} <b>Earned:</b> +${fmtDualCurrency(rate, buyerCur, walletConfig)}`;
-  const btns = [];
-  if (codeStr !== "N/A") btns.push(btn(codeStr, { copy_text: codeStr, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_copy }));
-  if (smsBody) btns.push(btn("📋 Full SMS", { copy_text: smsBody.slice(0, 256), icon_custom_emoji_id: CUSTOM_EMOJIS.clipboard }));
-  const postOps = [
-    db.addOtpEvent({ ts: now, country: countryCode, service: svcName, user_id: buyerId, inbox: 1, number: displayNum, code: codeStr, sms: smsBody, duplicate: false }),
-    tg.sendMessage(buyerId, otpMsg, { reply_markup: btns.length ? ikb([btns]) : null }).catch(() => {}),
-    sendOtpGroupFeed(tg, walletConfig, platforms, countryCode, svcName, displayNum, codeStr, smsBody, now),
-  ];
-  if (doFilter) {
-    postOps.push(db.addFilteredNumber({ clean: cleanNum, number: cleanNum, ts: now, service, country: matched?.country || "", code: codeStr }));
-    postOps.push(db.removeNumbersByCleanList(new Set([cleanNum])));
-  }
-  await Promise.all(postOps);
-  globalThis._trafficApiCache = null;
-  globalThis._lbBoardCache = null;
-  globalThis._lbApiCacheMap = null;
+    if (doFilter) {
+      bgTasks.push(db.addFilteredNumber({ clean: cleanNum, number: cleanNum, ts: now, service, country: matched?.country || "", code: codeStr }));
+      bgTasks.push(db.removeNumbersByCleanList(new Set([cleanNum])));
+    }
+    await Promise.all(bgTasks).catch(() => {});
+    globalThis._trafficApiCache = null;
+    globalThis._lbBoardCache = null;
+    globalThis._lbApiCacheMap = null;
+  })();
+
+  if (ctx?.waitUntil) ctx.waitUntil(bgWork);
+  else await bgWork;
   return true;
 }
 
-async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, debugLogs = null) {
+async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, debugLogs = null, ctx = null) {
   const cfg = walletConfig.otp_inbox_api || {};
   if (!force && !cfg.enabled) return 0;
   const apis = cfg.apis || [];
   if (!apis.length) return 0;
-  const now = nowTs();
-  const activeLast4 = await db.getActiveSoldLast4Set(now);
+  const now = nowTs(), nowMs = Date.now();
+  const activeLast4 = await db.getActiveSoldLast4Set(now, true);
   if (!force && !debugLogs && activeLast4.size === 0) return 0;
+  if (!globalThis._cachedBotUrl && tg) getBotUrl(tg).catch(() => {});
   let total = 0;
+  const lastMemMs = globalThis._apiLastPollMs || (globalThis._apiLastPollMs = new Map());
+  const stateMem = globalThis._apiStateMem || (globalThis._apiStateMem = new Map());
+
   await Promise.all(apis.map(async (api) => {
     if (!api.enabled || !api.url) {
       if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name || "API")}:</b> Disabled or missing URL`);
       return;
     }
     const cdKey = `api_cd|${api.id}`, slowKey = `api_slow|${api.id}`;
-    const lastMem = globalThis._apiLastPollMem || (globalThis._apiLastPollMem = new Map());
     try {
-      const memLastTs = lastMem.get(api.id) || 0;
-      if (!debugLogs && force && memLastTs && (now - memLastTs) < 8) return;
-      const { results: stateRows } = await db.d1.prepare("SELECT msg_key, ts FROM seen_api_msgs WHERE msg_key IN (?, ?)").bind(cdKey, slowKey).all();
-      const stMap = {};
-      for (const r of stateRows || []) stMap[r.msg_key] = Number(r.ts || 0);
-      const cdUntil = stMap[cdKey] || 0, slowUntil = stMap[slowKey] || 0;
+      const memLastMs = lastMemMs.get(api.id) || 0;
+      if (!debugLogs && force && memLastMs && (nowMs - memLastMs) < 1500) return;
+      let st = stateMem.get(api.id);
+      if (!st || (nowMs - st.fetchedAt > 15000)) {
+        const { results: stateRows } = await db.d1.prepare("SELECT msg_key, ts FROM seen_api_msgs WHERE msg_key IN (?, ?)").bind(cdKey, slowKey).all();
+        const stMap = {};
+        for (const r of stateRows || []) stMap[r.msg_key] = Number(r.ts || 0);
+        st = { cdUntil: stMap[cdKey] || 0, slowUntil: stMap[slowKey] || 0, fetchedAt: nowMs };
+        stateMem.set(api.id, st);
+      }
+      const cdUntil = st.cdUntil || 0, slowUntil = st.slowUntil || 0;
       if (cdUntil > now) {
         if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> ⏳ Cooldown active (${cdUntil - now}s left to clear HTTP 429)`);
         return;
       }
-      if (!debugLogs && !force && slowUntil > now && memLastTs && (now - memLastTs) < 40) return;
-      lastMem.set(api.id, now);
+      if (!debugLogs && !force && slowUntil > now && memLastMs && (nowMs - memLastMs) < 8000) return;
+      lastMemMs.set(api.id, nowMs);
 
       let url = api.url;
       const headers = {
@@ -4819,7 +5244,7 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
       else if (api.token && !url.includes("token=")) url += (url.includes("?") ? "&" : "?") + `token=${encodeURIComponent(api.token)}`;
       if (!url.includes("records=") && api.scheme !== "bearer") url += (url.includes("?") ? "&" : "?") + "records=150";
       const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
-      const timeoutMs = (force && !debugLogs) ? 2600 : 4500;
+      const timeoutMs = (force && !debugLogs) ? 4500 : 5000;
       const timer = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
       let res;
       try {
@@ -4829,17 +5254,21 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
       }
       if (res.status === 429) {
         const raRaw = parseInt(res.headers.get("retry-after") || "0", 10);
-        const waitSec = (!isNaN(raRaw) && raRaw > 0) ? Math.min(180, Math.max(30, raRaw)) : 65;
+        const waitSec = (!isNaN(raRaw) && raRaw > 0) ? Math.min(60, Math.max(10, raRaw)) : 25;
+        const nextCd = now + waitSec, nextSlow = now + 300;
+        stateMem.set(api.id, { cdUntil: nextCd, slowUntil: nextSlow, fetchedAt: nowMs });
         await db.d1.batch([
-          db.d1.prepare("INSERT INTO seen_api_msgs (msg_key, ts) VALUES (?, ?) ON CONFLICT(msg_key) DO UPDATE SET ts=excluded.ts").bind(cdKey, now + waitSec),
-          db.d1.prepare("INSERT INTO seen_api_msgs (msg_key, ts) VALUES (?, ?) ON CONFLICT(msg_key) DO UPDATE SET ts=excluded.ts").bind(slowKey, now + 21600),
+          db.d1.prepare("INSERT INTO seen_api_msgs (msg_key, ts) VALUES (?, ?) ON CONFLICT(msg_key) DO UPDATE SET ts=excluded.ts").bind(cdKey, nextCd),
+          db.d1.prepare("INSERT INTO seen_api_msgs (msg_key, ts) VALUES (?, ?) ON CONFLICT(msg_key) DO UPDATE SET ts=excluded.ts").bind(slowKey, nextSlow),
         ]);
-        if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> HTTP 429 (Auto-cooldown ${waitSec}s &amp; 40s pacing enabled)`);
+        if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> HTTP 429 (Auto-cooldown ${waitSec}s &amp; 8s pacing for 5m)`);
         return;
       }
       if (!res.ok) {
         if (!debugLogs && (res.status === 403 || res.status >= 500)) {
-          await db.d1.prepare("INSERT INTO seen_api_msgs (msg_key, ts) VALUES (?, ?) ON CONFLICT(msg_key) DO UPDATE SET ts=excluded.ts").bind(cdKey, now + 120).run();
+          const nextCd = now + 45;
+          stateMem.set(api.id, { cdUntil: nextCd, slowUntil, fetchedAt: nowMs });
+          await db.d1.prepare("INSERT INTO seen_api_msgs (msg_key, ts) VALUES (?, ?) ON CONFLICT(msg_key) DO UPDATE SET ts=excluded.ts").bind(cdKey, nextCd).run();
         }
         if (debugLogs) {
           const errSnip = (await res.text().catch(() => "")).replace(/\s+/g, " ").slice(0, 60);
@@ -4847,6 +5276,7 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
         }
         return;
       }
+      if (st.slowUntil > now) stateMem.set(api.id, { cdUntil: 0, slowUntil: 0, fetchedAt: nowMs });
       const rawTxt = await res.text();
       let data = null;
       try { data = JSON.parse(rawTxt); } catch {}
@@ -4907,17 +5337,34 @@ async function pollOtpInboxApis(db, tg, walletConfig, platforms, force = false, 
       const deliveredKeys = [];
       let apiDelivered = 0;
       if (toDeliver.length) {
+        const byNum = new Map();
         for (const p of [...toDeliver].reverse()) {
-          try {
-            if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, p.num, normalizeServiceName(p.svc), p.extractedCode, p.sms, p.eventTag)) {
-              total++;
-              apiDelivered++;
+          const k = p.clean || p.num;
+          if (!byNum.has(k)) byNum.set(k, []);
+          byNum.get(k).push(p);
+        }
+        const numGroups = [...byNum.values()];
+        for (let i = 0; i < numGroups.length; i += 8) {
+          await Promise.all(numGroups.slice(i, i + 8).map(async (grp) => {
+            for (const p of grp) {
+              try {
+                if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, p.num, normalizeServiceName(p.svc), p.extractedCode, p.sms, p.eventTag, ctx)) {
+                  total++;
+                  apiDelivered++;
+                }
+                deliveredKeys.push(p.key);
+              } catch {}
             }
-            deliveredKeys.push(p.key);
-          } catch {}
+          }));
         }
       }
-      if (deliveredKeys.length) await db.markApiMsgSeenBatch(deliveredKeys);
+      if (deliveredKeys.length) {
+        if (!globalThis._seenApiMem) globalThis._seenApiMem = new Set();
+        for (const k of deliveredKeys) globalThis._seenApiMem.add(k);
+        const markP = db.markApiMsgSeenBatch(deliveredKeys).catch(() => {});
+        if (ctx?.waitUntil && !debugLogs) ctx.waitUntil(markP);
+        else await markP;
+      }
       if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> OK | Rows: ${rows.length} | Matched: ${toDeliver.length} | Delivered: ${apiDelivered}${sampleInfo}`);
     } catch (e) {
       if (debugLogs) debugLogs.push(`• <b>${escapeHtml(api.name)}:</b> Error: <code>${escapeHtml(e?.message || String(e))}</code>`);
@@ -5037,6 +5484,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   const msgText = update.message?.text || "";
   const needSummary = cbData === "get_number" || cbData.startsWith("svc|") || cbData.startsWith("country_list|") || cbData.startsWith("cty|") || cbData.startsWith("refresh|") || cbData === "bulk_menu" || cbData.startsWith("bulk_svc|") || msgText.includes("𝐆𝐞𝐭 𝐍𝐮𝐦𝐛𝐞𝐫") || msgText.toUpperCase().includes("GET NUMBER");
   const actorUid = update.callback_query?.from?.id || update.message?.from?.id || null;
+  if (!globalThis._extraIdxReady && ctx?.waitUntil) ctx.waitUntil(db.ensureExtraIndexes());
   await db.preloadCore(actorUid, needSummary);
   const walletConfig = await db.getWalletConfig(), platforms = await db.getPlatforms();
 
@@ -5225,10 +5673,18 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         return new Response("OK");
       }
       const cmap = await db.getCountryCounts(svc);
-      const stock = cmap[ccode] || 0;
+      let stock = await db.countCountryStock(svc, ccode, 501);
       if (stock <= 0 || isServiceCountryHidden(walletConfig, svc, ccode)) {
+        if (stock <= 0 && cmap[ccode]) {
+          await db._updateNumSummary((sum) => { if (sum?.[svc]) delete sum[svc][ccode]; });
+        }
         await tg.safeEditMessage(chatId, msgId, `❌ No numbers left for <b>${escapeHtml(svc)}</b> (${escapeHtml(getCountryDisplayName(ccode))}).`, ikb([[btn("🔙 Back to Countries", { callback_data: `bulk_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
         return new Response("OK");
+      }
+      if (stock < 501 && stock !== Number(cmap[ccode] || 0)) {
+        await db._updateNumSummary((sum) => { if (!sum[svc]) sum[svc] = {}; sum[svc][ccode] = stock; });
+      } else if (stock >= 501 && Number(cmap[ccode] || 0) > stock) {
+        stock = Number(cmap[ccode]);
       }
       const maxAllowed = Math.min(limit, stock);
       const presets = [5, 10, 15, 20, 30, 50, 100, 150, 200].filter((n) => n <= maxAllowed);
@@ -5265,8 +5721,9 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, tStats, trafficViewKb(globalThis._appOrigin, true, uid));
       }
     } else if (data === "user_check_otp") {
-      const cnt = await pollOtpInboxApis(db, tg, walletConfig, platforms, true);
-      await tg.sendMessage(chatId, cnt > 0 ? `✅ Delivered <b>${cnt}</b> new OTP(s) to inbox!` : "⏳ No new OTP received yet. Please try again in a few seconds.");
+      const cnt = await pollOtpInboxApis(db, tg, walletConfig, platforms, true, null, ctx);
+      if (cnt === 0) triggerOtpWatchWindow(db, tg, walletConfig, platforms, ctx, 20000, 2500);
+      await tg.sendMessage(chatId, cnt > 0 ? `✅ Delivered <b>${cnt}</b> new OTP(s) to inbox!` : "⏳ Watching panel for your OTP... It will arrive in your inbox automatically as soon as it lands!");
     } else if (data === "refresh_wallet" || data === "wallet_back") {
       const u = await db.getUser(uid);
       await tg.safeEditMessage(chatId, msgId, await formatWalletMessage(db, uid, walletConfig), walletViewKb(walletConfig, u));
@@ -5410,7 +5867,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.sendMessage(chatId, "🔴 Claim Bonus is currently disabled.");
         return new Response("OK");
       }
-      const [u, stats] = await Promise.all([db.getUser(uid), db.getUserProfileStats(uid)]);
+      const [u, totalOtpsRaw] = await Promise.all([db.getUser(uid), db.getUserTotalOtps(uid)]);
       if (!u) return new Response("OK");
       const totalTiers = cfg.tiers.length;
       const tierIdx = getUserBonusTier(u);
@@ -5419,7 +5876,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         return new Response("OK");
       }
       const cur = cfg.tiers[tierIdx], uCur = getUserCurrency(u, walletConfig);
-      const totalOtps = Math.max(0, Number(stats?.totalOtps || 0));
+      const totalOtps = Math.max(0, Number(totalOtpsRaw || 0));
       if (totalOtps < cur.required_otps) {
         await tg.sendMessage(chatId, `⏳ You need <b>${cur.required_otps - totalOtps}</b> more OTP(s) to claim Target #${tierIdx + 1} (${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)})!`);
         return new Response("OK");
@@ -6229,10 +6686,12 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const topSorted = Object.entries(todayStats).filter(([, c]) => Number(c) > 0).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 10);
         const topUserMap = await db.getUsersBatch(topSorted.map(([uId]) => uId));
         const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
+        const minReq = Number(cfg.min_otps_for_bonus || 0);
         const top10Lines = topSorted.map(([uId, cnt], i) => {
           const uName = topUserMap.get(String(uId))?.name || `User_${String(uId).slice(-4)}`;
           const p = i < 5 ? Number(cfg.rank_percents[i] || 0) : 0;
-          const bTag = i < 5 ? ` → <b>${p}%</b>` + (cfg.bonus_pool > 0 ? ` (৳${((cfg.bonus_pool * p) / 100).toFixed(2)})` : "") : "";
+          const elig = minReq <= 0 || Number(cnt || 0) >= minReq;
+          const bTag = i < 5 ? (elig ? (` → <b>${p}%</b>` + (cfg.bonus_pool > 0 ? ` (৳${((cfg.bonus_pool * p) / 100).toFixed(2)})` : "")) : ` → 🔒 <i>(&lt;${minReq} OTP)</i>`) : "";
           return `${medals[i]} <b>${escapeHtml(uName)}</b> — ${cnt} OTPs${bTag}`;
         });
         const pctSummary = cfg.rank_percents.map((p, i) => `${i + 1}:${p}%`).join(" • ");
@@ -6246,7 +6705,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
             btn(`⚙️ Auto ${autoPct}% (${liveTimeStr})`, { callback_data: "adm_lb_auto_menu", style: "primary" }),
           ],
           [
+            btn(`🎯 Min OTP (${minReq > 0 ? minReq : "OFF"})`, { callback_data: "adm_lb_min_otp_menu", style: "primary" }),
             btn(cfg.enabled ? "🟢 Status: ON" : "🔴 Status: OFF", { callback_data: "adm_lb_toggle", style: cfg.enabled ? "success" : "danger" }),
+          ],
+          [
             btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back }),
           ],
         ]);
@@ -6258,6 +6720,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           + `• <b>Active Pool:</b> ${liveStateTxt}${subStatusLine}\n`
           + `• <b>Today OTPs:</b> <b>${todayOtps}</b> • <b>Paid:</b> ${fmtDualCurrency(todayPayout, "BDT", walletConfig)}\n`
           + `• <b>Today ${autoPct}% Pool Calc:</b> ${fmtDualCurrency(todayShare, "BDT", walletConfig)}\n`
+          + `• <b>Min OTP for Bonus:</b> <b>${minReq > 0 ? `${minReq} OTPs/day` : "No Limit"}</b>\n`
           + `• <b>Top 5 Split:</b> <code>${pctSummary}</code>\n\n`
           + `<b>👥 Today Top 10 (Live 24h):</b>\n${top10Lines.length ? top10Lines.join("\n") : "<i>No OTP activity today yet.</i>"}`,
           kb
@@ -6622,6 +7085,38 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data === "adm_lb_set_reward") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_reward" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, `🎁 <b>Set Leaderboard Reward</b>\n\nখুব সহজে ২ভাবেই সেট করতে পারবেন:\n\n<b>১. শুধু ৫ জন বিজয়ীর টাকার পরিমাণ লিখুন (স্পেস দিয়ে):</b>\n<code>500 300 200 100 100</code>\n<i>(বট নিজেই ১ থেকে ৫ নম্বর সাজিয়ে নেবে)</i>\n\n<b>২. অথবা নিজের মতো যেকোনো লেখা পাঠান:</b>\n<code>🥇 ১ম: ৳500\n🥈 ২য়: ৳300\n🥉 ৩য়: ৳200\n🏅 ৪র্থ-৫ম: ৳100</code>\n\nবাতিল করতে /cancel লিখুন।`);
+      } else if (data === "adm_lb_min_otp_menu") {
+        const lb = await db.getFreshLeaderboard();
+        const cfg = getLeaderboardConfig(lb);
+        const curMin = Number(cfg.min_otps_for_bonus || 0);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `🎯 <b>Minimum OTP Required for Leaderboard Bonus</b>\n\n• <b>Current Requirement:</b> <b>${curMin > 0 ? `${curMin} OTPs / day` : "0 (No Minimum)"}</b>\n\nলিডারবোর্ডের বোনাসের জন্য উপযোগী হতে ইউজারকে প্রতিদিন অন্তত এতগুলো OTP আনতে হবে। কম আনলে Top 5-এ থাকলেও বোনাস পাবে না এবং Rules & Split-এ এটি লেখা দেখাবে।\n\nনিচের বাটন থেকে সরাসরি বাছাই করুন অথবা <b>✏️ Custom OTPs</b> চাপুন:`,
+          ikb([
+            [0, 25, 50].map((v) => btn(v === 0 ? "0 (No Limit)" : (v === 50 ? "50 OTP (Default)" : `${v} OTP`), { callback_data: `adm_lb_quick_min_otp|${v}`, style: v === curMin ? "success" : "primary" })),
+            [75, 100, 150].map((v) => btn(`${v} OTP`, { callback_data: `adm_lb_quick_min_otp|${v}`, style: v === curMin ? "success" : "primary" })),
+            [btn("✏️ Custom OTPs (Type Number)", { callback_data: "adm_lb_type_min_otp", style: "success" })],
+            [btn("🔙 Back", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+          ])
+        );
+      } else if (data === "adm_lb_type_min_otp") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_min_otp" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `✏️ লিডারবোর্ডের বোনাস পাওয়ার জন্য <b>মিনিমাম কতটি OTP</b> লাগবে তা লিখে পাঠান (যেমন <code>50</code>, <code>100</code> বা বন্ধ করতে <code>0</code>):\n\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_lb_quick_min_otp|")) {
+        const val = Math.max(0, Math.min(100000, parseInt(data.split("|")[1], 10) || 0));
+        const lb = await db.getFreshLeaderboard();
+        lb.settings.min_otps_for_bonus = val;
+        await db.saveLeaderboard(lb);
+        const au = await db.getUser(uid); if (au?.pending_action) { au.pending_action = null; await db.saveUser(uid, au); }
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          val > 0
+            ? `✅ Leaderboard minimum OTP requirement updated to <b>${val} OTPs/day</b>!\n\n🎯 এখন থেকে প্রতিদিন কমপক্ষে <b>${val}টি OTP</b> আনলে তবেই লিডারবোর্ডের বোনাসের জন্য উপযোগী হবে।`
+            : `✅ Leaderboard minimum OTP limit removed (<b>0 / No Minimum</b>).`,
+          ikb([[btn("🎯 Min OTP Settings", { callback_data: "adm_lb_min_otp_menu", style: "primary" }), btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
+        );
       } else if (data === "adm_lb_toggle") {
         const lb = await db.getLeaderboard(); lb.settings.enabled = lb.settings.enabled === false; await db.saveLeaderboard(lb);
         await tg.safeEditMessage(chatId, msgId, `✅ Leaderboard is now <b>${lb.settings.enabled ? "ON" : "OFF"}</b>.`, ikb([[btn("🏆 Back to Settings", { callback_data: "adm_lb_settings_menu" })]]));
@@ -6827,7 +7322,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           [btn("🔄 Poll APIs Now", { callback_data: "adm_otp_api_poll", style: "primary" }), btn("👥 OTP Group Settings", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group })],
           [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, `📥 <b>OTP System & Inbox</b>\n\n⚡ <b>Direct Webhook URL (&lt;1s Push):</b>\n<code>https://number-bot-10.pages.dev/api/otp</code>\n<i>(Supports GET &amp; POST: number, sms, service, code, secret)</i>\n\n🔌 <b>Configured REST APIs:</b> ${apis.length}\n📩 <b>User Check OTP Button:</b> ${showCheckBtn ? "🟢 Visible" : "🔴 Hidden"}`, kb);
+        await tg.safeEditMessage(chatId, msgId, `📥 <b>OTP System & Inbox</b>\n\n⚡ <b>Direct Webhook URL (&lt;1s Push):</b>\n<code>https://number-bot-10.pages.dev/api/otp</code>\n<i>(Supports GET &amp; POST: number, sms, service, code, secret)</i>\n\n🔄 <b>Auto-Watch Fast Poll:</b> Active (2.5s auto-watch after Get Number &amp; /cron)\n🔌 <b>Configured REST APIs:</b> ${apis.length}\n📩 <b>User Check OTP Button:</b> ${showCheckBtn ? "🟢 Visible" : "🔴 Hidden"}`, kb);
       } else if (data === "adm_toggle_check_otp_btn") {
         walletConfig.show_check_otp_btn = walletConfig.show_check_otp_btn === false;
         await db.saveWalletConfig(walletConfig);
@@ -7134,29 +7629,148 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
         await tg.sendMessage(chatId, `📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(svc)}</b> [${escapeHtml(cLabel)}]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`);
       } else if (data === "adm_remove") {
-        const sum = await db.getAllNumbersSummary();
-        const rows = Object.keys(sum).map((s) => {
-          const [bText, bOpts] = serviceBtnProps(s, platforms, { callback_data: `adm_rem_svc|${s}` });
-          return [btn(bText, bOpts)];
-        });
-        rows.push([btn("🔙 Back", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-        await tg.safeEditMessage(chatId, msgId, "🗑️ <b>Select Service:</b>", ikb(rows));
+        const view = await buildRemoveNumbersHomeView(db, platforms);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
       } else if (data.startsWith("adm_rem_svc|")) {
-        const svc = data.split("|")[1], cmap = await db.getCountryCounts(svc);
-        const rows = Object.entries(cmap).map(([c, cnt]) => [btn(`${getCountryButtonLabel(c)} (${cnt})`, { callback_data: `adm_rem_cty|${svc}|${c}`, style: "danger" })]);
-        rows.push([btn("🔙 Back", { callback_data: "adm_remove", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-        await tg.safeEditMessage(chatId, msgId, `🗑️ <b>Remove Country (${escapeHtml(svc)}):</b>`, ikb(rows));
+        const [, svc, mStr = "0", pStr = "0"] = data.split("|");
+        const view = await buildRemoveServiceCountriesView(db, svc, platforms, parseInt(mStr, 10) || 0, parseInt(pStr, 10) || 0);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_rem_sall|")) {
+        const svc = data.slice("adm_rem_sall|".length);
+        const cmap = await db.getCountryCounts(svc);
+        const tot = Object.values(cmap || {}).reduce((a, b) => a + Number(b || 0), 0);
+        const rows = [
+          [btn(`✅ হ্যাঁ, ${svc}-এর সব (${tot}) ডিলিট করুন`, { callback_data: `adm_rem_sall_ok|${svc}`, style: "danger" })],
+          [btn("❌ বাতিল", { callback_data: `adm_rem_svc|${svc}|0|0`, style: "primary" })],
+        ];
+        await tg.safeEditMessage(chatId, msgId, `⚠️ <b>Confirm Delete ALL Countries</b>\n\nসার্ভিস: <b>${escapeHtml(svc)}</b>\nমোট নাম্বার: <b>${tot}</b>টি\n\nআপনি কি একসাথে <b>${escapeHtml(svc)}</b>-এর সকল দেশের সবগুলো নাম্বার ডিলিট করতে চান?`, ikb(rows));
+      } else if (data.startsWith("adm_rem_sall_ok|")) {
+        const svc = data.slice("adm_rem_sall_ok|".length);
+        const rem = await db.removeNumbersByService(svc, ctx);
+        const view = await buildRemoveNumbersHomeView(db, platforms, `✅ <b>${escapeHtml(svc)}</b>-এর সকল দেশের মোট <b>${rem}</b>টি নাম্বার ডিলিট করা হয়েছে!`);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_rem_gdel|")) {
+        const [, svc, gStr, pStr = "0"] = data.split("|");
+        const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
+        const grp = groups[parseInt(gStr, 10)];
+        let note = "⚠️ Country already empty.";
+        if (grp && grp.items.length) {
+          const rem = await db.removeNumbersByCountries(svc, grp.items.map(([k]) => k), ctx);
+          note = `✅ Deleted <b>${rem}</b> numbers (all Extras) from <b>${escapeHtml(grp.label)}</b>!`;
+        }
+        const view = await buildRemoveServiceCountriesView(db, svc, platforms, 0, parseInt(pStr, 10) || 0, note);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_rem_gall|")) {
+        const [, svc, gStr] = data.split("|");
+        const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
+        const grp = groups[parseInt(gStr, 10)];
+        let note = "⚠️ Country already empty.";
+        if (grp && grp.items.length) {
+          const rem = await db.removeNumbersByCountries(svc, grp.items.map(([k]) => k), ctx);
+          note = `✅ Deleted <b>${rem}</b> numbers (all Extras) from <b>${escapeHtml(grp.label)}</b>!`;
+        }
+        const view = await buildRemoveServiceCountriesView(db, svc, platforms, 1, 0, note);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_rem_grp|")) {
+        const [, svc, gStr, mStr = "0", pStr = "0"] = data.split("|");
+        const view = await buildRemoveCountryExtrasView(db, svc, parseInt(gStr, 10), platforms, parseInt(mStr, 10) || 0, parseInt(pStr, 10) || 0);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_rem_e0|")) {
+        const [, svc, gStr, eStr, pStr = "0"] = data.split("|");
+        const gIdx = parseInt(gStr, 10), eIdx = parseInt(eStr, 10);
+        const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
+        const grp = groups[gIdx];
+        const cKey = grp?.items?.[eIdx]?.[0];
+        let note = "⚠️ Extra already empty.";
+        if (cKey) {
+          const rem = await db.removeNumbersByCountry(svc, cKey, ctx);
+          note = `✅ Deleted <b>${rem}</b> numbers from <b>${escapeHtml(getCountryButtonLabel(cKey))}</b>!`;
+        }
+        const nextGroups = getServiceCountryGroups(await db.getCountryCounts(svc));
+        const nextGIdx = grp ? nextGroups.findIndex((x) => x.gid === grp.gid) : -1;
+        const view = nextGIdx >= 0
+          ? await buildRemoveCountryExtrasView(db, svc, nextGIdx, platforms, 0, parseInt(pStr, 10) || 0, note)
+          : await buildRemoveServiceCountriesView(db, svc, platforms, 1, 0, note);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_rem_e1|")) {
+        const [, svc, gStr, eStr, pStr = "0"] = data.split("|");
+        const gIdx = parseInt(gStr, 10), eIdx = parseInt(eStr, 10);
+        const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
+        const grp = groups[gIdx];
+        const cKey = grp?.items?.[eIdx]?.[0];
+        if (!cKey) {
+          const view = await buildRemoveCountryExtrasView(db, svc, gIdx, platforms, 1, 0, "ℹ️ Extra is already empty.");
+          await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+        } else {
+          const view = await buildRemoveCountryNumbersView(db, svc, cKey, gIdx, eIdx, parseInt(pStr, 10) || 0);
+          await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+        }
+      } else if (data.startsWith("adm_rem_id|")) {
+        const [, idStr, svc, gStr, eStr, pStr = "0"] = data.split("|");
+        const gIdx = parseInt(gStr, 10), eIdx = parseInt(eStr, 10), curPage = parseInt(pStr, 10) || 0;
+        const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
+        const grp = groups[gIdx];
+        const cKey = grp?.items?.[eIdx]?.[0];
+        const del = await db.removeNumberById(idStr, svc, cKey || null, ctx);
+        if (!cKey) {
+          const view = await buildRemoveCountryExtrasView(db, svc, gIdx, platforms, 1, 0, del ? "✅ Number deleted!" : "");
+          await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+        } else {
+          const view = await buildRemoveCountryNumbersView(db, svc, cKey, gIdx, eIdx, curPage, del ? "✅ 1 number deleted!" : "⚠️ Already deleted.");
+          if (view.total <= 0) {
+            const nextGroups = getServiceCountryGroups(await db.getCountryCounts(svc));
+            const nextGIdx = grp ? nextGroups.findIndex((x) => x.gid === grp.gid) : -1;
+            const backView = nextGIdx >= 0
+              ? await buildRemoveCountryExtrasView(db, svc, nextGIdx, platforms, 1, 0, `✅ All numbers in <b>${escapeHtml(getCountryButtonLabel(cKey))}</b> deleted!`)
+              : await buildRemoveServiceCountriesView(db, svc, platforms, 1, 0, `✅ All numbers in <b>${escapeHtml(getCountryButtonLabel(cKey))}</b> deleted!`);
+            await tg.safeEditMessage(chatId, msgId, backView.text, backView.kb);
+          } else {
+            await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+          }
+        }
+      } else if (data.startsWith("adm_rem_pg|")) {
+        const [, svc, gStr, eStr, pStr = "0"] = data.split("|");
+        const gIdx = parseInt(gStr, 10), eIdx = parseInt(eStr, 10), curPage = parseInt(pStr, 10) || 0;
+        const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
+        const grp = groups[gIdx];
+        const cKey = grp?.items?.[eIdx]?.[0];
+        if (!cKey) {
+          const view = await buildRemoveCountryExtrasView(db, svc, gIdx, platforms, 1, 0);
+          await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+        } else {
+          const pg = await db.getNumbersPage(svc, cKey, 12, curPage * 12);
+          const del = await db.removeNumbersByIds(pg.rows.map((r) => r.id), svc, cKey, ctx);
+          const view = await buildRemoveCountryNumbersView(db, svc, cKey, gIdx, eIdx, curPage, `✅ Deleted <b>${del}</b> numbers!`);
+          if (view.total <= 0) {
+            const nextGroups = getServiceCountryGroups(await db.getCountryCounts(svc));
+            const nextGIdx = grp ? nextGroups.findIndex((x) => x.gid === grp.gid) : -1;
+            const backView = nextGIdx >= 0
+              ? await buildRemoveCountryExtrasView(db, svc, nextGIdx, platforms, 1, 0, `✅ All numbers in <b>${escapeHtml(getCountryButtonLabel(cKey))}</b> deleted!`)
+              : await buildRemoveServiceCountriesView(db, svc, platforms, 1, 0, `✅ All numbers in <b>${escapeHtml(getCountryButtonLabel(cKey))}</b> deleted!`);
+            await tg.safeEditMessage(chatId, msgId, backView.text, backView.kb);
+          } else {
+            await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+          }
+        }
       } else if (data.startsWith("adm_rem_cty|")) {
-        const [, svc, c] = data.split("|"), rem = await db.removeNumbersByCountry(svc, c);
-        await tg.safeEditMessage(chatId, msgId, `✅ Removed <b>${rem}</b> numbers.`, adminPanelKb(uid, env, walletConfig));
+        const [, svc, c] = data.split("|"), rem = await db.removeNumbersByCountry(svc, c, ctx);
+        const view = await buildRemoveServiceCountriesView(db, svc, platforms, 0, 0, `✅ Removed <b>${rem}</b> numbers.`);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
       } else if (data === "adm_allremove") {
+        const sum = await db.getAllNumbersSummary();
+        let tot = 0; for (const cm of Object.values(sum || {})) for (const v of Object.values(cm || {})) tot += Number(v || 0);
+        await tg.safeEditMessage(chatId, msgId, `⚠️ <b>Clear ALL Numbers?</b>\n\nস্টকে থাকা সব সার্ভিস ও দেশের মোট <b>${tot}</b>টি নাম্বার একসাথে ডিলিট হয়ে যাবে!`, ikb([
+          [btn(`✅ হ্যাঁ, সব (${tot}) ডিলিট করুন`, { callback_data: "adm_allremove_ok", style: "danger" })],
+          [btn("❌ বাতিল", { callback_data: "adm_remove", style: "primary" })],
+        ]));
+      } else if (data === "adm_allremove_ok") {
         await db.d1.prepare("DELETE FROM numbers").run();
-        await db._updateNumSummary((sum) => { for (const k of Object.keys(sum)) delete sum[k]; });
-        await tg.safeEditMessage(chatId, msgId, "✅ All numbers cleared.", adminPanelKb(uid, env, walletConfig));
+        await db._updateNumSummary((sum) => { for (const k of Object.keys(sum)) delete sum[k]; }, ctx);
+        await tg.safeEditMessage(chatId, msgId, "✅ All numbers cleared.", numbersMenuKb(walletConfig));
       } else if (data === "adm_stats") {
-        const [totU, sum, evs] = await Promise.all([db.countUsers(), db.getAllNumbersSummary(), db.getOtpEventsSince(nowTs() - 86400, 5000)]);
+        const [totU, sum, evRow] = await Promise.all([db.countUsers(), db.getAllNumbersSummary(), db.d1.prepare("SELECT COUNT(*) as cnt FROM otp_events WHERE ts >= ?").bind(nowTs() - 86400).first()]);
         let totN = 0; for (const cm of Object.values(sum)) for (const c of Object.values(cm)) totN += c;
-        await tg.safeEditMessage(chatId, msgId, `<blockquote>📊 <b>Stats</b>\n👥 Users: ${totU}\n📱 Numbers: ${totN}\n🔐 OTPs (24h): ${evs.length}</blockquote>`, ikb([[btn("🔄 Refresh", { callback_data: "adm_stats", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_menu_stats", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        await tg.safeEditMessage(chatId, msgId, `<blockquote>📊 <b>Stats</b>\n👥 Users: ${totU}\n📱 Numbers: ${totN}\n🔐 OTPs (24h): ${Number(evRow?.cnt || 0)}</blockquote>`, ikb([[btn("🔄 Refresh", { callback_data: "adm_stats", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_menu_stats", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_withdraw_requests") {
         const view = await buildAdminWithdrawHistoryView(db, walletConfig, "pending_manual", 0, null);
         await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
@@ -7255,7 +7869,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.sendMessage(chatId, "📥 Send: <code>Name | URL | Token</code>");
       } else if (data === "adm_otp_api_poll") {
         const logs = [];
-        const cnt = await pollOtpInboxApis(db, tg, walletConfig, platforms, true, logs);
+        const cnt = await pollOtpInboxApis(db, tg, walletConfig, platforms, true, logs, ctx);
         await tg.sendMessage(chatId, `🔄 <b>Polled APIs. Delivered: ${cnt}</b>\n\n${logs.length ? logs.join("\n") : "<i>No APIs configured yet.</i>"}`);
       } else if (data === "adm_backup_export") {
         const [allUsers, wdRes, otpRes, providers, leaderboard] = await Promise.all([
@@ -7298,7 +7912,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     const m = /\b(WHATSAPP|TELEGRAM|GOOGLE|FACEBOOK|TIKTOK|INSTAGRAM|IMO)\b/i.exec(txt);
     const svc = m ? normalizeServiceName(m[1]) : "Unknown";
     const evTag = `tg_${msg.chat.id}_${msg.message_id}`;
-    for (const num of cands) if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, num, svc, code || "N/A", sms, evTag)) break;
+    for (const num of cands) if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, num, svc, code || "N/A", sms, evTag, ctx)) break;
     return new Response("OK");
   }
 
@@ -7375,7 +7989,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       return new Response("OK");
     }
     if (cmd === "/profile" || cmd === "/me") {
-      if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx, true))) return new Response("OK");
+      if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx, false))) return new Response("OK");
       await tg.sendMessage(chatId, await formatProfileStatusMessage(db, uid, walletConfig, platforms), { reply_markup: profileViewKb(walletConfig, await db.getUser(uid)) });
       return new Response("OK");
     }
@@ -7410,7 +8024,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     return new Response("OK");
   }
   if (text.toUpperCase().includes("CLAIM BONUS") || text === "/bonus") {
-    if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
+    if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx))) return new Response("OK");
     const bu = await db.getUser(uid);
     if (!canShowClaimBonus(bu, walletConfig)) {
       await tg.sendMessage(chatId, "🔴 <i>Claim Bonus is currently disabled by Admin.</i>", { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), false, globalThis._appOrigin, uid) });
@@ -8064,6 +8678,23 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveLeaderboard(lb);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ Daily Leaderboard Pool % updated to <b>${lb.settings.auto_pool_percent}%</b> of OTP payouts!`, { reply_markup: ikb([[btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) });
+  } else if (pa.action === "adm_lb_set_min_otp" && isAdminUser(uid, env, walletConfig)) {
+    const val = parseInt(text.trim(), 10);
+    if (isNaN(val) || val < 0 || val > 100000) {
+      await tg.sendMessage(chatId, "❌ Invalid number! Enter an integer from <code>0</code> to <code>100000</code> (e.g. <code>50</code>), or /cancel.");
+      return new Response("OK");
+    }
+    const lb = await db.getFreshLeaderboard();
+    lb.settings.min_otps_for_bonus = val;
+    await db.saveLeaderboard(lb);
+    u.pending_action = null; await db.saveUser(uid, u);
+    await tg.sendMessage(
+      chatId,
+      val > 0
+        ? `✅ Leaderboard minimum OTP requirement updated to <b>${val} OTPs/day</b>!\n\n🎯 এখন থেকে মিনিমাম <b>${val}টি OTP</b> আনলে তবেই বোনাস পাবে।`
+        : `✅ Leaderboard minimum OTP requirement removed (<b>No Limit</b>).`,
+      { reply_markup: ikb([[btn("🎯 Min OTP Settings", { callback_data: "adm_lb_min_otp_menu", style: "primary" }), btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) }
+    );
   } else if (pa.action === "adm_lb_set_live_time" && isAdminUser(uid, env, walletConfig)) {
     const norm = parseLiveTime(text.trim());
     if (!norm) {
@@ -8439,10 +9070,10 @@ export default {
         const mem = globalThis._kvMemCache;
         if (mem && (nowMs - mem.ts < 30000)) {
           for (const [k, v] of Object.entries(mem.data)) {
-            if (k !== "numbers_summary") db._cache.set(k, v);
+            if (k !== "numbers_summary_v2") db._cache.set(k, v);
           }
         } else {
-          const kvRows = await db.d1.prepare("SELECT key, value FROM kv_store WHERE key IN ('wallet_config', 'platforms', 'numbers_summary', 'traffic_past_summary')").all().catch(() => ({ results: [] }));
+          const kvRows = await db.d1.prepare("SELECT key, value FROM kv_store WHERE key IN ('wallet_config', 'platforms', 'numbers_summary_v2', 'traffic_past_summary')").all().catch(() => ({ results: [] }));
           for (const r of (kvRows?.results || [])) {
             try { db._cache.set(r.key, JSON.parse(r.value)); } catch {}
           }
@@ -8518,13 +9149,21 @@ export default {
       await db.preloadCore();
       const [walletConfig, platforms] = await Promise.all([db.getWalletConfig(), db.getPlatforms()]);
       const lbPaid = await checkAndAutoPayoutLeaderboard(db, tg).catch(() => false);
-      const polled = await pollOtpInboxApis(db, tg, walletConfig, platforms, false);
+      const polled = await pollOtpInboxApis(db, tg, walletConfig, platforms, false, null, ctx);
       const nowMs = Date.now();
+      if (!globalThis._lastSumReconcileTs || (nowMs - globalThis._lastSumReconcileTs) >= 120000) {
+        globalThis._lastSumReconcileTs = nowMs;
+        const pSum = db.getAllNumbersSummary(true).catch(() => {});
+        if (ctx?.waitUntil) ctx.waitUntil(pSum); else await pSum;
+      }
       if (!globalThis._lastCronCleanupTs || (nowMs - globalThis._lastCronCleanupTs) >= 1800000) {
         globalThis._lastCronCleanupTs = nowMs;
-        await Promise.all([db.cleanupExpiredSold(), db.cleanupSeenApiMsgs(), db.cleanupOldOtpEvents()]);
+        const pClean = Promise.all([db.cleanupExpiredSold(), db.cleanupSeenApiMsgs(), db.cleanupOldOtpEvents()]).catch(() => {});
+        if (ctx?.waitUntil) ctx.waitUntil(pClean); else await pClean;
       }
-      return new Response(JSON.stringify({ ok: true, polled, lbPaid }), { headers: { "Content-Type": "application/json" } });
+      const watchOn = url.searchParams.get("watch") !== "0";
+      if (watchOn) triggerOtpWatchWindow(db, tg, walletConfig, platforms, ctx, 25000, 2500);
+      return new Response(JSON.stringify({ ok: true, polled, lbPaid, watching: watchOn }), { headers: { "Content-Type": "application/json" } });
     }
 
     if ((request.method === "POST" || request.method === "GET") && path === "/api/otp") {
@@ -8551,15 +9190,29 @@ export default {
         const walletConfig = await db.getWalletConfig(), platforms = await db.getPlatforms();
         if (Array.isArray(body.items) && body.items.length) {
           let deliveredCount = 0;
+          const byNum = new Map();
           for (const item of body.items) {
             const iNum = String(item.number || item.phone || item.num || item.did || "").trim();
             const iSms = String(item.sms || item.message || item.text || item.msg || item.body || "");
-            const iSvc = normalizeServiceName(item.service || item.cli || item.app || item.sender || "Unknown");
-            const iCode = String(item.code || item.otp || extractOtpCode(iSms, [iNum]) || "N/A");
-            const iTag = String(item.id || item.dt || item.ts || "");
-            if (iNum && iSms && (await deliverVerifiedOtp(db, tg, walletConfig, platforms, iNum, iSvc, iCode, iSms, iTag))) {
-              deliveredCount++;
-            }
+            if (!iNum || !iSms) continue;
+            const k = iNum.replace(/[^\d]/g, "") || iNum;
+            if (!byNum.has(k)) byNum.set(k, []);
+            byNum.get(k).push(item);
+          }
+          const groups = [...byNum.values()];
+          for (let i = 0; i < groups.length; i += 8) {
+            await Promise.all(groups.slice(i, i + 8).map(async (grp) => {
+              for (const item of grp) {
+                const iNum = String(item.number || item.phone || item.num || item.did || "").trim();
+                const iSms = String(item.sms || item.message || item.text || item.msg || item.body || "");
+                const iSvc = normalizeServiceName(item.service || item.cli || item.app || item.sender || "Unknown");
+                const iCode = String(item.code || item.otp || extractOtpCode(iSms, [iNum]) || "N/A");
+                const iTag = String(item.id || item.dt || item.ts || "");
+                if (await deliverVerifiedOtp(db, tg, walletConfig, platforms, iNum, iSvc, iCode, iSms, iTag, ctx)) {
+                  deliveredCount++;
+                }
+              }
+            }));
           }
           return new Response(JSON.stringify({ ok: true, delivered: deliveredCount, total: body.items.length }), { headers: { "Content-Type": "application/json" } });
         }
@@ -8568,7 +9221,7 @@ export default {
         const rawSvc = normalizeServiceName(body.service || body.cli || body.app || body.sender || url.searchParams.get("service") || url.searchParams.get("cli") || "Unknown");
         const rawCode = String(body.code || body.otp || url.searchParams.get("code") || url.searchParams.get("otp") || extractOtpCode(rawSms, [rawNum]) || "N/A");
         const rawTag = String(body.id || body.dt || body.ts || url.searchParams.get("id") || url.searchParams.get("dt") || url.searchParams.get("ts") || "");
-        const delivered = await deliverVerifiedOtp(db, tg, walletConfig, platforms, rawNum, rawSvc, rawCode, rawSms, rawTag);
+        const delivered = await deliverVerifiedOtp(db, tg, walletConfig, platforms, rawNum, rawSvc, rawCode, rawSms, rawTag, ctx);
         return new Response(JSON.stringify({ ok: true, delivered }), { headers: { "Content-Type": "application/json" } });
       } catch (e) {
         return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 400, headers: { "Content-Type": "application/json" } });
