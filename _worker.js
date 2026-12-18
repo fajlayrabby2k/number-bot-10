@@ -329,7 +329,6 @@ const DEFAULT_WALLET_CONFIG = {
     otp: { enabled: false, chat_id: "", bot_token: "", channel_url: "" },
   },
   number_filter: { enabled: true, duration_hours: 24 },
-  require_number_approval: true,
   bulk_default_limit: 30, bulk_default_cooldown_mins: 0,
   default_number_limit: 2, country_number_limits: {},
   otp_inbox_api: { enabled: true, interval_seconds: 5, last_run: 0, apis: [] },
@@ -2638,14 +2637,13 @@ function numbersMenuKb(walletConfig = {}) {
   const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
   const snOn = walletConfig.stock_notify_enabled !== false;
   const numLimit = getCountryNumberLimit(walletConfig);
-  const apprOn = walletConfig.require_number_approval !== false;
   return ikb([
     [btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" }), btn("➖ Remove Numbers", { callback_data: "adm_remove", style: "danger" })],
     [btn("🌐 Services (Add/Remove)", { callback_data: "adm_platforms_menu", style: "primary" }), btn("🌍 Manage Countries", { callback_data: "adm_countries_menu", style: "primary" })],
     [btn(`🔢 Numbers / Click: ${numLimit}`, { callback_data: "adm_num_limit_menu", style: "success" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })],
-    [btn(apprOn ? "🔒 Member Approval: ON ✅" : "🔓 Member Approval: OFF", { callback_data: "adm_toggle_num_approval", style: apprOn ? "success" : "danger" }), btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" })],
-    [btn("👥 OTP Group Link", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group, style: "primary" }), btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })],
-    [btn("🧹 Clear All Numbers", { callback_data: "adm_allremove", style: "danger" }), btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back, style: "danger" })],
+    [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn("👥 OTP Group Link", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group, style: "primary" })],
+    [btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" }), btn("🧹 Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })],
+    [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back, style: "danger" })],
   ]);
 }
 function adminPanelKb(uid, env, walletConfig) {
@@ -2782,39 +2780,6 @@ async function ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig, c
   return false;
 }
 
-function isMemberNumberApproved(user, uid, env, walletConfig) {
-  if (isAdminUser(uid, env, walletConfig)) return true;
-  if (walletConfig?.require_number_approval === false) return true;
-  return Boolean(user?.num_approved) || Boolean(user?.bulk_enabled);
-}
-async function ensureMemberNumberApproved(uid, chatId, msgId, db, tg, env, walletConfig) {
-  if (isAdminUser(uid, env, walletConfig)) return true;
-  if (walletConfig?.require_number_approval === false) return true;
-  const u = await db.getUser(uid);
-  if (isMemberNumberApproved(u, uid, env, walletConfig)) return true;
-  const liveSupUrl = getLiveSupportUrl(walletConfig);
-  const rows = [
-    [btn("📩 Request Admin Approval", { callback_data: "num_access_req", style: "success" })],
-  ];
-  if (liveSupUrl) {
-    rows.push([
-      btn("💬 Contact Admin", { url: liveSupUrl, style: "primary" }),
-      btn("💬 Live Chat", { callback_data: "start_live_support", style: "primary" }),
-    ]);
-  } else {
-    rows.push([btn("💬 Contact Admin (Help Desk)", { callback_data: "start_live_support", style: "primary" })]);
-  }
-  rows.push([btn("🔄 Check Approval", { callback_data: "get_number", style: "primary" })]);
-  const prompt = (
-    `🔒 <b>Admin Approval Required</b>\n\n` +
-    `অ্যাডমিনের অ্যাপ্রুভাল ছাড়া আপনি এখান থেকে নাম্বার নিতে পারবেন না।\n\n` +
-    `অনুগ্রহ করে আগে <b>অ্যাডমিনের সাথে যোগাযোগ করুন</b> — অ্যাডমিন আপনার অ্যাকাউন্ট অ্যাপ্রুভ করলে তারপর আপনি এখান থেকে নাম্বার নিতে পারবেন।`
-  );
-  if (msgId) await tg.safeEditMessage(chatId, msgId, prompt, ikb(rows));
-  else await tg.sendMessage(chatId, prompt, { reply_markup: ikb(rows) });
-  return false;
-}
-
 function getMethodVideoUrl(walletConfig, svc) {
   if (walletConfig?.method_videos_enabled === false || !svc) return "";
   const map = walletConfig?.method_videos || {};
@@ -2838,8 +2803,7 @@ function stripDialPrefix(numStr, dial = "") {
   return s;
 }
 
-async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, walletConfig, platforms, ctx = null, stripCodeOverride = null, env = null) {
-  if (env && !(await ensureMemberNumberApproved(uid, chatId, msgId, db, tg, env, walletConfig))) return;
+async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, walletConfig, platforms, ctx = null, stripCodeOverride = null) {
   if (isServiceCountryHidden(walletConfig, svc, ccode)) {
     const notice = `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.trash, "🚫")} Numbers Temporarily Unavailable</b>\n\n${getPlatformEmojiHtml(svc, platforms)} <b>Service:</b> ${svc}\n${getCountryFlagEmoji(ccode)} <b>Country:</b> ${getCountryDisplayName(ccode)}\n\nPlease select another country!</blockquote>`;
     const kb = ikb([[btn("🌍 Select Other Country", { callback_data: `country_list|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.globe })]]);
@@ -5576,52 +5540,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       return new Response("OK");
     }
     if (!(await ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig, ctx))) return new Response("OK");
-    if (data === "num_access_req") {
-      const u = await db.getUser(uid);
-      if (isMemberNumberApproved(u, uid, env, walletConfig)) {
-        const sum = await db.getAllNumbersSummary();
-        await tg.safeEditMessage(chatId, msgId, `✅ আপনার অ্যাকাউন্ট আগেই অ্যাপ্রুভ করা আছে!\n\n<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, servicesKbAvailable(sum, walletConfig, platforms));
-        return new Response("OK");
-      }
-      const now = nowTs();
-      if (u && u.num_req_ts && (now - Number(u.num_req_ts)) < 120) {
-        const liveSupUrl = getLiveSupportUrl(walletConfig);
-        const waitRows = liveSupUrl
-          ? [[btn("💬 Contact Admin", { url: liveSupUrl, style: "primary" }), btn("💬 Live Chat", { callback_data: "start_live_support", style: "primary" })]]
-          : [[btn("💬 Contact Admin (Help Desk)", { callback_data: "start_live_support", style: "primary" })]];
-        waitRows.push([btn("🔄 Check Approval", { callback_data: "get_number", style: "primary" })]);
-        await tg.safeEditMessage(chatId, msgId, "⏳ আপনার অ্যাপ্রুভাল রিকোয়েস্ট ইতোমধ্যে অ্যাডমিনের কাছে পাঠানো হয়েছে।\n\nঅ্যাডমিনের সাথে যোগাযোগ করুন অথবা অ্যাপ্রুভ হওয়া পর্যন্ত অপেক্ষা করুন।", ikb(waitRows));
-        return new Response("OK");
-      }
-      if (u) { u.num_req_ts = now; await db.saveUser(uid, u); }
-      const admTargets = [...new Set([String(env?.ADMIN_ID || "5806585314").trim(), ...getWithdrawNotifyRecipients(env, walletConfig)])].filter(Boolean);
-      const uName = escapeHtml(u?.name || call.from?.first_name || uid);
-      const uUser = call.from?.username ? ` @${escapeHtml(call.from.username)}` : (u?.username ? ` @${escapeHtml(u.username)}` : "");
-      const admKb = ikb([
-        [btn("✅ Approve Member", { callback_data: `adm_num_appr|${uid}|1`, style: "success" }), btn("🟢 Approve + Bulk", { callback_data: `adm_user_bulk|${uid}`, style: "primary" })],
-        [btn("💬 Chat User", { callback_data: `adm_bulk_chat|${uid}`, style: "primary" }), btn("👤 View User", { callback_data: `adm_view_user|${uid}` })],
-        [btn("❌ Reject", { callback_data: `adm_num_appr|${uid}|0`, style: "danger" })],
-      ]);
-      const admTxt = `🔔 <b>New Member Number Access Request</b>\n\n👤 <b>User:</b> ${uName} (<code>${uid}</code>)${uUser}\n📌 <b>Action:</b> Wants permission to take numbers`;
-      await Promise.all(admTargets.map((aid) => tg.sendMessage(aid, admTxt, { reply_markup: admKb }).catch(() => {})));
-      const liveSupUrl = getLiveSupportUrl(walletConfig);
-      const uRows = liveSupUrl
-        ? [[btn("💬 Contact Admin", { url: liveSupUrl, style: "primary" }), btn("💬 Live Chat", { callback_data: "start_live_support", style: "primary" })]]
-        : [[btn("💬 Contact Admin (Help Desk)", { callback_data: "start_live_support", style: "primary" })]];
-      uRows.push([btn("🔄 Check Approval", { callback_data: "get_number", style: "primary" })]);
-      await tg.safeEditMessage(chatId, msgId, "✅ <b>Approval Request Sent!</b>\n\nআপনার রিকোয়েস্ট অ্যাডমিনের কাছে পাঠানো হয়েছে।\n\nঅ্যাডমিনের সাথে যোগাযোগ করুন — অ্যাডমিন অ্যাপ্রুভ করলেই আপনি সাথে সাথে নোটিফিকেশন পাবেন এবং নাম্বার নিতে পারবেন।", ikb(uRows));
-      return new Response("OK");
-    }
     if (data === "get_number") {
-      if (!(await ensureMemberNumberApproved(uid, chatId, msgId, db, tg, env, walletConfig))) return new Response("OK");
       const sum = await db.getAllNumbersSummary();
       await tg.safeEditMessage(chatId, msgId, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, servicesKbAvailable(sum, walletConfig, platforms));
     } else if (data.startsWith("svc|") || data.startsWith("country_list|")) {
-      if (!(await ensureMemberNumberApproved(uid, chatId, msgId, db, tg, env, walletConfig))) return new Response("OK");
       const svc = data.split("|")[1], cmap = await db.getCountryCounts(svc);
       await tg.safeEditMessage(chatId, msgId, `<blockquote><b>${getPlatformEmojiHtml(svc, platforms)} ${escapeHtml(svc)} — Select Country</b></blockquote>`, countriesKb(svc, cmap, walletConfig));
     } else if (data.startsWith("cty|") || data.startsWith("refresh|")) {
-      if (!(await ensureMemberNumberApproved(uid, chatId, msgId, db, tg, env, walletConfig))) return new Response("OK");
       const [, svc, cc] = data.split("|");
       let stripOverride = null;
       if (data.startsWith("refresh|")) {
@@ -5634,7 +5559,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           }
         }
       }
-      await deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, cc, walletConfig, platforms, ctx, stripOverride, env);
+      await deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, cc, walletConfig, platforms, ctx, stripOverride);
     } else if (data.startsWith("cc_tog|")) {
       const [, mode, dialRaw] = data.split("|");
       const dial = String(dialRaw || "").replace(/[^\d]/g, "");
@@ -5758,7 +5683,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     } else if (data === "bulk_req_start") {
       const u = await db.getUser(uid);
       if (u) { u.pending_action = { action: "bulk_req_submit" }; await db.saveUser(uid, u); }
-      const defaultPrompt = "📩 <b>Bulk Number Approval Request</b>\n\nআপনি একসাথে কতগুলো নাম্বার নিতে চান এবং কোন সার্ভিস/দেশ লাগবে তা লিখে পাঠান (যেমন: <code>30 Facebook</code> অথবা <code>50</code>):\n\nবাতিল করতে /cancel লিখুন।";
+      const defaultPrompt = "📩 <b>Bulk Number Approval Request</b>\n\nএকসাথে <b>কতগুলো নাম্বার</b> লাগবে এবং <b>কেন / কোন সার্ভিসের কাজে</b> লাগবে তা বিস্তারিত লিখে পাঠান (যেমন: <code>30টি নাম্বার লাগবে Facebook কাজের জন্য</code>):\n\n<i>অ্যাডমিন যাচাই করে আপনার লিমিট ও সময় নির্ধারণ করে দেবেন।</i>\n\nবাতিল করতে /cancel লিখুন।";
       await tg.sendMessage(chatId, walletConfig.bulk_request_prompt || defaultPrompt);
     } else if (data.startsWith("bulk_cty|")) {
       if (walletConfig.bulk_system_enabled === false) {
@@ -6213,111 +6138,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await db.saveProviders(provs);
         await tg.safeEditMessage(chatId, msgId, `✅ Deleted provider <b>${escapeHtml(p)}</b>.`, adminPanelKb(uid, env, walletConfig));
       } else if (data === "adm_menu_users") {
-        const apprOn = walletConfig.require_number_approval !== false;
         const kb = ikb([
           [btn("🔍 Search User (ID / @username)", { callback_data: "adm_search_user", style: "primary" })],
-          [btn(apprOn ? "🔒 Member Approval Gate: ON ✅" : "🔓 Member Approval Gate: OFF", { callback_data: "adm_toggle_num_approval", style: apprOn ? "success" : "danger" })],
-          [btn("⏳ Pending Approval", { callback_data: "adm_pending_users|0", style: "primary" }), btn("✅ Approved Members", { callback_data: "adm_approved_users|0", style: "success" })],
-          [btn("🟢 Bulk Approved Users", { callback_data: "adm_bulk_users_menu", style: "success" }), btn("⚡ Approve All Users", { callback_data: "adm_approve_all_confirm", style: "primary" })],
+          [btn("🟢 Bulk Approved Users", { callback_data: "adm_bulk_users_menu", style: "success" })],
           [btn("👥 All Users", { callback_data: "adm_all_users|0", style: "primary" }), btn("📋 Recent Users", { callback_data: "adm_recent_users", style: "primary" })],
           [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, `👥 <b>User Management</b>\n\n🔒 <b>Member Number Approval:</b> ${apprOn ? "<b>ON ✅</b> (অ্যাপ্রুভাল ছাড়া নাম্বার নেওয়া বন্ধ)" : "<b>OFF</b> (সবাই নাম্বার নিতে পারবে)"}\n\nSearch or browse users to approve member access, bulk access, balance, or ban/unban:`, kb);
-      } else if (data === "adm_toggle_num_approval") {
-        walletConfig.require_number_approval = walletConfig.require_number_approval === false;
-        await db.saveWalletConfig(walletConfig);
-        const apprOn = walletConfig.require_number_approval !== false;
-        await tg.safeEditMessage(
-          chatId,
-          msgId,
-          `🔒 <b>Member Number Approval Gate</b> is now <b>${apprOn ? "ON ✅" : "OFF ❌"}</b>!\n\n${apprOn ? "এখন থেকে অ্যাডমিনের অ্যাপ্রুভাল ছাড়া কোনো মেম্বার নাম্বার নিতে পারবে না।" : "এখন সব মেম্বার সরাসরি নাম্বার নিতে পারবে।"}`,
-          ikb([[btn("👥 User Management", { callback_data: "adm_menu_users", style: "primary" }), btn("📱 Numbers Management", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
-        );
-      } else if (data.startsWith("adm_num_appr|")) {
-        const [, tUid, mode] = data.split("|");
-        const tu = await db.getUser(tUid);
-        if (!tu) { await tg.safeEditMessage(chatId, msgId, "❌ User not found."); return new Response("OK"); }
-        const approve = mode === "1";
-        tu.num_approved = approve;
-        tu.num_req_ts = 0;
-        await db.saveUser(tUid, tu);
-        if (approve) {
-          await tg.sendMessage(tUid, "🎉 <b>Account Approved!</b>\n\nঅ্যাডমিন আপনার অ্যাকাউন্ট অ্যাপ্রুভ করেছেন। এখন আপনি বট থেকে নাম্বার নিতে পারবেন!", {
-            reply_markup: ikb([[btn("📱 Get Number", { callback_data: "get_number", style: "success" })]]),
-          }).catch(() => {});
-          await tg.safeEditMessage(chatId, msgId, `✅ Member <b>${escapeHtml(tu.name || tUid)}</b> (<code>${tUid}</code>) approved for Number access!`, ikb([[btn("👤 View User", { callback_data: `adm_view_user|${tUid}` }), btn("🟢 Set Bulk Access", { callback_data: `adm_user_bulk|${tUid}`, style: "success" })]]));
-        } else {
-          await tg.sendMessage(tUid, "❌ আপনার নাম্বার নেওয়ার রিকোয়েস্টটি অ্যাপ্রুভ করা হয়নি। বিস্তারিত জানতে অ্যাডমিনের সাথে যোগাযোগ করুন।").catch(() => {});
-          await tg.safeEditMessage(chatId, msgId, `❌ Rejected / revoked Number access for <code>${tUid}</code>.`, ikb([[btn("👤 View User", { callback_data: `adm_view_user|${tUid}` })]]));
-        }
-      } else if (data.startsWith("adm_user_num_tog|")) {
-        const tUid = data.split("|")[1], tu = await db.getUser(tUid);
-        if (!tu) { await tg.safeEditMessage(chatId, msgId, "❌ User not found."); return new Response("OK"); }
-        const nextAppr = !(Boolean(tu.num_approved) || Boolean(tu.bulk_enabled));
-        tu.num_approved = nextAppr;
-        tu.num_req_ts = 0;
-        if (!nextAppr && tu.bulk_enabled) {
-          tu.bulk_enabled = false;
-          tu.bulk_limit = 0;
-        }
-        await db.saveUser(tUid, tu);
-        if (nextAppr) {
-          await tg.sendMessage(tUid, "🎉 <b>Account Approved!</b>\n\nঅ্যাডমিন আপনার অ্যাকাউন্ট অ্যাপ্রুভ করেছেন। এখন আপনি বট থেকে নাম্বার নিতে পারবেন!", {
-            reply_markup: ikb([[btn("📱 Get Number", { callback_data: "get_number", style: "success" })]]),
-          }).catch(() => {});
-        } else {
-          await tg.sendMessage(tUid, "🔒 আপনার নাম্বার নেওয়ার অ্যাপ্রুভাল সাময়িকভাবে বন্ধ করা হয়েছে। বিস্তারিত জানতে অ্যাডমিনের সাথে যোগাযোগ করুন।").catch(() => {});
-        }
-        await tg.safeEditMessage(chatId, msgId, `${nextAppr ? "✅ Approved" : "🚫 Revoked"} Number access for <code>${tUid}</code> (${escapeHtml(tu.name || tUid)}).`, ikb([[btn("👤 Back to User", { callback_data: `adm_view_user|${tUid}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
-      } else if (data.startsWith("adm_pending_users|") || data.startsWith("adm_approved_users|")) {
-        const isPend = data.startsWith("adm_pending_users|");
-        const page = Math.max(0, parseInt(data.split("|")[1] || "0", 10));
-        const { results } = await db.d1.prepare("SELECT uid, name, username, balance, extra FROM users ORDER BY last_seen DESC").all();
-        const filtered = (results || []).filter((r) => {
-          const ex = JSON.parse(r.extra || "{}");
-          const ok = Boolean(ex.num_approved) || Boolean(ex.bulk_enabled) || isAdminUser(r.uid, env, walletConfig);
-          return isPend ? !ok : ok;
-        });
-        const limit = 10, offset = page * limit;
-        const slice = filtered.slice(offset, offset + limit);
-        const rows = slice.map((r) => [btn(`${isPend ? "⏳" : "✅"} ${r.name || r.uid} (${r.uid})`, { callback_data: `adm_view_user|${r.uid}`, style: isPend ? "primary" : "success" })]);
-        const nav = [];
-        const pfx = isPend ? "adm_pending_users" : "adm_approved_users";
-        if (page > 0) nav.push(btn("⬅️ Prev", { callback_data: `${pfx}|${page - 1}`, style: "primary" }));
-        if (offset + limit < filtered.length) nav.push(btn("➡️ Next", { callback_data: `${pfx}|${page + 1}`, style: "primary" }));
-        if (nav.length) rows.push(nav);
-        rows.push([btn("🔙 Back", { callback_data: "adm_menu_users", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-        await tg.safeEditMessage(
-          chatId,
-          msgId,
-          `${isPend ? "⏳ <b>Pending Approval Members" : "✅ <b>Approved Members"} (${filtered.length})</b>${filtered.length ? ` — Page ${page + 1}\n\nTap any user to approve or manage:` : "\n\n<i>None found.</i>"}`,
-          ikb(rows)
-        );
-      } else if (data === "adm_approve_all_confirm") {
-        const tot = await db.countUsers();
-        await tg.safeEditMessage(
-          chatId,
-          msgId,
-          `⚡ <b>Approve ALL Existing Users?</b>\n\nমোট <b>${tot}</b> জন রেজিস্টার্ড ইউজারকে একসাথে সাধারণ নাম্বার নেওয়ার অ্যাপ্রুভাল দেওয়া হবে (বাল্ক নাম্বারের জন্য আলাদা অ্যাপ্রুভাল লাগবে)।\n\nনিশ্চিত করতে কনফার্ম করুন:`,
-          ikb([
-            [btn(`✅ হ্যাঁ, সবাইকে (${tot}) অ্যাপ্রুভ করুন`, { callback_data: "adm_approve_all_ok", style: "success" })],
-            [btn("❌ বাতিল", { callback_data: "adm_menu_users", style: "primary" })],
-          ])
-        );
-      } else if (data === "adm_approve_all_ok") {
-        const { results } = await db.d1.prepare("SELECT uid, extra FROM users").all();
-        const stmt = db.d1.prepare("UPDATE users SET extra = ? WHERE uid = ?");
-        const ops = [];
-        for (const r of results || []) {
-          const ex = JSON.parse(r.extra || "{}");
-          if (!ex.num_approved) {
-            ex.num_approved = true;
-            ops.push(stmt.bind(JSON.stringify(ex), String(r.uid)));
-          }
-        }
-        for (let i = 0; i < ops.length; i += 60) await db.d1.batch(ops.slice(i, i + 60));
-        if (globalThis._userMemCache) globalThis._userMemCache.clear();
-        await tg.safeEditMessage(chatId, msgId, `✅ Approved <b>${ops.length}</b> existing member(s) for regular Number access!`, ikb([[btn("👥 User Management", { callback_data: "adm_menu_users", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        await tg.safeEditMessage(chatId, msgId, "👥 <b>User Management</b>\n\nSearch or browse users to manage balance, bulk access, or ban/unban:", kb);
       } else if (data === "adm_bulk_settings_menu") {
         const [reqs, approvedRes] = await Promise.all([
           db.getBulkRequests(),
@@ -6418,7 +6245,6 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         if (tu) {
           tu.bulk_enabled = true;
           tu.bulk_limit = qty;
-          tu.num_approved = true;
           if (tu.bulk_cooldown_mins === undefined && defCd > 0) tu.bulk_cooldown_mins = defCd;
           finalCd = Math.max(0, Number(tu.bulk_cooldown_mins || 0));
           await db.saveUser(tu.uid, tu);
@@ -6492,17 +6318,14 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const customInfo = (tu.custom_global_rate != null || (tu.custom_rates && Object.keys(tu.custom_rates).length))
           ? `\n🎁 <b>VIP Rates:</b> ${tu.custom_global_rate != null ? `Global ৳${Number(tu.custom_global_rate).toFixed(2)} ` : ""}${Object.entries(tu.custom_rates || {}).map(([k, v]) => `${k}: ৳${Number(v).toFixed(2)}`).join(", ")}`
           : "";
-        const isNumAppr = Boolean(tu.num_approved) || Boolean(tu.bulk_enabled);
-        const numApprLine = `\n🔑 <b>Number Access:</b> ${isNumAppr ? "🟢 Approved" : "🔒 Needs Approval"}`;
         const bulkInfo = tu.bulk_enabled ? `\n🟢 <b>Bulk Access:</b> Approved (Max ${tu.bulk_limit || 0} numbers${tu.bulk_cooldown_mins ? ` / ${tu.bulk_cooldown_mins}m` : ""})` : `\n🔒 <b>Bulk Access:</b> Not Approved`;
         const walletsTxt = formatUserWalletsText(tu, walletConfig);
         const recentWdLines = recentWds.map((w) => {
           const acc = resolveWdAccount(w, tu) || "N/A";
           return `• ${formatWdStatusIcon(w.status)} ৳${Number(w.amount || 0).toFixed(2)} — ${escapeHtml(w.method)} (<code>${escapeHtml(acc)}</code>)`;
         });
-        const msgTxt = `<blockquote>👤 <b>User Management</b>\n\n🆔 <b>ID:</b> <code>${tu.uid}</code>\n📛 <b>Name:</b> ${escapeHtml(tu.name)}\n🔗 <b>Username:</b> ${tu.username ? "@" + escapeHtml(tu.username) : "N/A"}\n💰 <b>Balance:</b> <b>৳${Number(tu.balance || 0).toFixed(2)} BDT</b>\n📌 <b>Status:</b> ${stTxt}${numApprLine}${customInfo}${bulkInfo}\n\n💳 <b>Payment Wallets:</b>\n${walletsTxt}\n\n📜 <b>Recent Withdrawals (${wdTotal}):</b>\n${recentWdLines.length ? recentWdLines.join("\n") : "<i>None yet</i>"}</blockquote>`;
+        const msgTxt = `<blockquote>👤 <b>User Management</b>\n\n🆔 <b>ID:</b> <code>${tu.uid}</code>\n📛 <b>Name:</b> ${escapeHtml(tu.name)}\n🔗 <b>Username:</b> ${tu.username ? "@" + escapeHtml(tu.username) : "N/A"}\n💰 <b>Balance:</b> <b>৳${Number(tu.balance || 0).toFixed(2)} BDT</b>\n📌 <b>Status:</b> ${stTxt}${customInfo}${bulkInfo}\n\n💳 <b>Payment Wallets:</b>\n${walletsTxt}\n\n📜 <b>Recent Withdrawals (${wdTotal}):</b>\n${recentWdLines.length ? recentWdLines.join("\n") : "<i>None yet</i>"}</blockquote>`;
         const kb = ikb([
-          [btn(isNumAppr ? "🚫 Revoke Number Access" : "✅ Approve Member (Numbers)", { callback_data: `adm_user_num_tog|${tu.uid}`, style: isNumAppr ? "danger" : "success" })],
           [btn(`📜 Withdraw History (${wdTotal})`, { callback_data: `adm_user_wd_hist|${tu.uid}|0`, style: "primary" }), btn("🎁 Custom VIP Rate", { callback_data: `adm_user_reward|${tu.uid}`, style: "primary" })],
           [btn("➕ Add Balance", { callback_data: `adm_user_bal|add|${tu.uid}`, style: "success" }), btn("➖ Deduct Balance", { callback_data: `adm_user_bal|sub|${tu.uid}`, style: "primary" })],
           [btn(tu.bulk_enabled ? `🟢 Bulk: ON (${tu.bulk_limit || 0})` : "🔒 Enable Bulk", { callback_data: `adm_user_bulk|${tu.uid}`, style: tu.bulk_enabled ? "success" : "primary" }), btn("🔄 Reset Balance ৳0", { callback_data: `adm_user_zero_confirm|${tu.uid}`, style: "danger" })],
@@ -6725,8 +6548,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
         const snOn = walletConfig.stock_notify_enabled !== false;
         const numLimit = getCountryNumberLimit(walletConfig);
-        const apprOn = walletConfig.require_number_approval !== false;
-        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n🔒 <b>Member Approval Gate:</b> ${apprOn ? "ON ✅" : "OFF ❌"}\n🔢 <b>Numbers Per Click:</b> <b>${numLimit}</b> number(s)\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)\n🔔 <b>Auto Stock Notify All Users:</b> ${snOn ? "ON ✅" : "OFF ❌"}`, numbersMenuKb(walletConfig));
+        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n🔢 <b>Numbers Per Click:</b> <b>${numLimit}</b> number(s)\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)\n🔔 <b>Auto Stock Notify All Users:</b> ${snOn ? "ON ✅" : "OFF ❌"}`, numbersMenuKb(walletConfig));
       } else if (data === "adm_num_limit_menu") {
         const curLim = getCountryNumberLimit(walletConfig);
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_num_limit" }; await db.saveUser(uid, u); }
@@ -8338,7 +8160,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx, true))) return new Response("OK");
       if (arg.startsWith("d_")) {
         const p = arg.slice(2), idx = p.indexOf("_");
-        if (idx > 0) { await deliverNumbersToUser(db, tg, chatId, null, uid, normalizeServiceName(p.slice(0, idx)), p.slice(idx + 1), walletConfig, platforms, ctx, null, env); return new Response("OK"); }
+        if (idx > 0) { await deliverNumbersToUser(db, tg, chatId, null, uid, normalizeServiceName(p.slice(0, idx)), p.slice(idx + 1), walletConfig, platforms, ctx); return new Response("OK"); }
       }
       await tg.sendMessage(chatId, `${tgEmoji("4918354603281482671", "👋")}ʜᴇʟʟᴏ &amp; ᴡᴇʟᴄᴏᴍᴇ <b>${escapeHtml(name)}</b>${tgEmoji("6192529992501437323", "💌")}\n${tgEmoji("6190485871536384315", "📞")}ɢᴇᴛ ꜰʀᴇᴇ ᴠɪʀᴛᴜᴀʟ ɴᴜᴍʙᴇʀꜱ\n${tgEmoji("6190482250878952084", "⚡️")}ꜰᴀꜱᴛ &amp; ꜱɪᴍᴘʟᴇ ꜱᴍꜱ ꜱᴇʀᴠɪᴄᴇ${tgEmoji("6190447113751504647", "✅")}`, { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), canShowClaimBonus(u, walletConfig), globalThis._appOrigin, uid) });
       return new Response("OK");
@@ -8368,7 +8190,6 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   // Reply-keyboard buttons
   if (text.includes("𝐆𝐞𝐭 𝐍𝐮𝐦𝐛𝐞𝐫") || text.toUpperCase().includes("GET NUMBER")) {
     if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx))) return new Response("OK");
-    if (!(await ensureMemberNumberApproved(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
     await tg.sendMessage(chatId, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, { reply_markup: servicesKbAvailable(await db.getAllNumbersSummary(), walletConfig, platforms) });
     return new Response("OK");
   }
@@ -8878,7 +8699,6 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     if (!tu) { await tg.sendMessage(chatId, "❌ User not found."); return new Response("OK"); }
     tu.bulk_enabled = true;
     tu.bulk_limit = val;
-    tu.num_approved = true;
     if (cdVal !== null) tu.bulk_cooldown_mins = cdVal;
     const finalCd = Math.max(0, Number(tu.bulk_cooldown_mins || 0));
     await db.saveUser(tu.uid, tu);
@@ -8912,9 +8732,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     if (!found.length) await tg.sendMessage(chatId, "❌ No matching user found.");
     else {
       const tu = found[0], stTxt = tu.banned ? "🚫 <b>BANNED</b>" : "🟢 <b>Active</b>";
-      const isNumAppr = Boolean(tu.num_approved) || Boolean(tu.bulk_enabled);
       const kb = ikb([
-        [btn(isNumAppr ? "🚫 Revoke Number Access" : "✅ Approve Member (Numbers)", { callback_data: `adm_user_num_tog|${tu.uid}`, style: isNumAppr ? "danger" : "success" })],
         [btn("➕ Add Balance", { callback_data: `adm_user_bal|add|${tu.uid}`, style: "success" })],
         [btn("➖ Deduct Balance", { callback_data: `adm_user_bal|sub|${tu.uid}`, style: "primary" })],
         [btn("🎁 Set Custom Reward (VIP)", { callback_data: `adm_user_reward|${tu.uid}`, style: "primary" })],
@@ -8922,7 +8740,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         [btn("🔄 Reset Balance to ৳0", { callback_data: `adm_user_zero_confirm|${tu.uid}`, style: "danger" })],
         [btn(tu.banned ? "✅ Unban User" : "🚫 Ban User", { callback_data: `adm_user_ban_confirm|${tu.uid}`, style: tu.banned ? "success" : "danger" })],
       ]);
-      await tg.sendMessage(chatId, `<blockquote>👤 <b>User Found</b>\n\n🆔 <b>ID:</b> <code>${tu.uid}</code>\n📛 <b>Name:</b> ${escapeHtml(tu.name)}\n🔗 <b>Username:</b> ${tu.username ? "@" + escapeHtml(tu.username) : "N/A"}\n🔑 <b>Number Access:</b> ${isNumAppr ? "🟢 Approved" : "🔒 Needs Approval"}\n💰 <b>Balance:</b> <b>৳${Number(tu.balance || 0).toFixed(2)} BDT</b>\n📌 <b>Status:</b> ${stTxt}</blockquote>`, { reply_markup: kb });
+      await tg.sendMessage(chatId, `<blockquote>👤 <b>User Found</b>\n\n🆔 <b>ID:</b> <code>${tu.uid}</code>\n📛 <b>Name:</b> ${escapeHtml(tu.name)}\n🔗 <b>Username:</b> ${tu.username ? "@" + escapeHtml(tu.username) : "N/A"}\n💰 <b>Balance:</b> <b>৳${Number(tu.balance || 0).toFixed(2)} BDT</b>\n📌 <b>Status:</b> ${stTxt}</blockquote>`, { reply_markup: kb });
     }
   } else if (pa.action === "adm_lb_set_reward" && isAdminUser(uid, env, walletConfig)) {
     const lb = await db.getLeaderboard();
@@ -9467,9 +9285,6 @@ export default {
         const walletConfig = await db.getWalletConfig(), platforms = await db.getPlatforms();
         if (!(await ensureMembership(sUid, sUid, null, db, tg, env, walletConfig))) {
           return new Response(JSON.stringify({ ok: true, joined_required: true }), { headers: { "Content-Type": "application/json" } });
-        }
-        if (!(await ensureMemberNumberApproved(sUid, sUid, null, db, tg, env, walletConfig))) {
-          return new Response(JSON.stringify({ ok: true, approval_required: true }), { headers: { "Content-Type": "application/json" } });
         }
         const summary = await db.getAllNumbersSummary();
         await tg.sendMessage(sUid, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, { reply_markup: servicesKbAvailable(summary, walletConfig, platforms) });
