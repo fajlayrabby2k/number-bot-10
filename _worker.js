@@ -329,6 +329,8 @@ const DEFAULT_WALLET_CONFIG = {
     otp: { enabled: false, chat_id: "", bot_token: "", channel_url: "" },
   },
   number_filter: { enabled: true, duration_hours: 24 },
+  require_number_approval: true,
+  bulk_default_limit: 30, bulk_default_cooldown_mins: 0,
   default_number_limit: 2, country_number_limits: {},
   otp_inbox_api: { enabled: true, interval_seconds: 5, last_run: 0, apis: [] },
   sub_admins: {},
@@ -382,7 +384,7 @@ function makeCountryProviderKey(ccode, provider = "") {
 function getCountryDisplayName(key) {
   const [ccode, prov] = splitCountryProvider(key);
   const cname = COUNTRY_MAP[ccode] || ccode;
-  const clean = cname.split("/")[0].replace(/[^a-zA-Z0-9\s/]/g, "").trim() || ccode;
+  const clean = cname.split("/")[0].replace(/_/g, " ").replace(/[^a-zA-Z0-9\s/]/g, "").replace(/\s+/g, " ").trim() || ccode;
   return prov ? `${clean} ${prov}` : clean;
 }
 const _flagUnicodeCache = new Map();
@@ -2374,7 +2376,7 @@ async function buildRemoveNumbersHomeView(db, platforms, statusNote = "") {
   const text = (
     `${statusNote ? `${statusNote}\n\n` : ""}🗑️ <b>Remove Numbers — Select Service</b>\n\n` +
     `📦 <b>Total Stock:</b> <b>${grandTotal}</b> numbers\n\n` +
-    `${activeSvcs.length ? "<i>যেকোনো সার্ভিসে ট্যাপ করে একসাথে সব দেশের নাম্বার অথবা দেশ/নাম্বার ধরে ১-ক্লিকে ডিলিট করুন:</i>" : "<i>স্টকে কোনো নাম্বার নেই।</i>"}`
+    `${activeSvcs.length ? "<i>যেকোনো সার্ভিসে ট্যাপ করুন; প্রতিটি ডিলিটের আগে কনফার্মেশন চাইবে:</i>" : "<i>স্টকে কোনো নাম্বার নেই।</i>"}`
   );
   return { text, kb: ikb(rows) };
 }
@@ -2458,8 +2460,8 @@ async function buildRemoveServiceCountriesView(db, svc, platforms, mode = 0, pag
   }
   rows.push([btn("🔙 Services", { callback_data: "adm_remove", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
   const tip = isOpenExtras
-    ? "<i>যেকোনো দেশে ট্যাপ করলে ওই দেশের ভেতরের সব Extra দেখাবে (এবং Extra ধরে বা ১টা ১টা নাম্বার ডিলিট করতে পারবেন)।</i>"
-    : "<i>যেকোনো দেশে ট্যাপ করলেই ওই দেশের সব Extra-সহ পুরো দেশ ডিলিট হয়ে যাবে এবং এই পেজেই থাকবেন। (Extra ধরে ডিলিট করতে উপরে <b>📂 Open Extras</b> চাপুন)</i>";
+    ? "<i>যেকোনো দেশে ট্যাপ করলে ওই দেশের ভেতরের সব Extra দেখাবে (এবং Extra ধরে বা ১টা ১টা নাম্বার কনফার্ম করে ডিলিট করতে পারবেন)।</i>"
+    : "<i>যেকোনো দেশে ট্যাপ করলে ডিলিট কনফার্মেশন চাইবে — কনফার্ম করলে পুরো দেশ ডিলিট হয়ে এই পেজেই থাকবেন। (Extra ধরে ডিলিট করতে <b>📂 Open Extras</b> চাপুন)</i>";
   const text = `${statusNote ? `${statusNote}\n\n` : ""}🗑️ <b>Remove Numbers — ${escapeHtml(svc)}</b>\n📦 <b>Total:</b> <b>${totalInSvc}</b> numbers (${groups.length} countries)\n\n${tip}`;
   return { text, kb: ikb(rows) };
 }
@@ -2500,8 +2502,8 @@ async function buildRemoveCountryExtrasView(db, svc, gIdx, platforms, subMode = 
   }
   rows.push([btn("🔙 Back to Countries", { callback_data: `adm_rem_svc|${svc}|1|0`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
   const tip = isNumMode
-    ? "<i>যেকোনো Extra-তে ট্যাপ করলে ভেতরের নাম্বারগুলো দেখাবে — ক্লিক করে ১টা ১টা নাম্বার ডিলিট করতে পারবেন।</i>"
-    : "<i>যেকোনো Extra-তে ক্লিক করলেই সেটি ডিলিট হয়ে যাবে এবং এই পেজেই থাকবেন।</i>";
+    ? "<i>যেকোনো Extra-তে ট্যাপ করলে ভেতরের নাম্বারগুলো দেখাবে — কনফার্ম করে ১টা ১টা নাম্বার ডিলিট করতে পারবেন।</i>"
+    : "<i>যেকোনো Extra-তে ট্যাপ করলে ডিলিট কনফার্মেশন চাইবে — কনফার্ম করলে সেটি ডিলিট হয়ে এই পেজেই থাকবেন।</i>";
   const text = `${statusNote ? `${statusNote}\n\n` : ""}🗑️ <b>${escapeHtml(svc)} • ${escapeHtml(grp.label)}</b>\n📦 <b>Stock:</b> <b>${grp.total}</b> numbers (${grp.items.length} Extras)\n\n${tip}`;
   return { text, kb: ikb(rows) };
 }
@@ -2533,7 +2535,7 @@ async function buildRemoveCountryNumbersView(db, svc, cKey, gIdx, eIdx, page = 0
   const text = (
     `${statusNote ? `${statusNote}\n\n` : ""}🗑️ <b>${escapeHtml(svc)} • ${escapeHtml(getCountryButtonLabel(cKey))}</b>\n` +
     `📦 <b>Remaining:</b> <b>${res.total}</b> numbers (Page ${curPage + 1}/${totalPages})\n\n` +
-    `${res.rows.length ? "<i>যেকোনো নাম্বারে ক্লিক করলেই সেটি ডিলিট হয়ে যাবে এবং এই পেজেই থাকবেন:</i>" : "<i>এই Extra-তে আর কোনো নাম্বার নেই।</i>"}`
+    `${res.rows.length ? "<i>যেকোনো নাম্বারে ট্যাপ করলে ডিলিট কনফার্মেশন চাইবে — কনফার্ম করে ডিলিট করতে পারবেন:</i>" : "<i>এই Extra-তে আর কোনো নাম্বার নেই।</i>"}`
   );
   return { text, kb: ikb(rows), total: res.total };
 }
@@ -2636,13 +2638,14 @@ function numbersMenuKb(walletConfig = {}) {
   const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
   const snOn = walletConfig.stock_notify_enabled !== false;
   const numLimit = getCountryNumberLimit(walletConfig);
+  const apprOn = walletConfig.require_number_approval !== false;
   return ikb([
     [btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" }), btn("➖ Remove Numbers", { callback_data: "adm_remove", style: "danger" })],
     [btn("🌐 Services (Add/Remove)", { callback_data: "adm_platforms_menu", style: "primary" }), btn("🌍 Manage Countries", { callback_data: "adm_countries_menu", style: "primary" })],
     [btn(`🔢 Numbers / Click: ${numLimit}`, { callback_data: "adm_num_limit_menu", style: "success" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })],
-    [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn("👥 OTP Group Link", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group, style: "primary" })],
-    [btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" }), btn("🧹 Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })],
-    [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back, style: "danger" })],
+    [btn(apprOn ? "🔒 Member Approval: ON ✅" : "🔓 Member Approval: OFF", { callback_data: "adm_toggle_num_approval", style: apprOn ? "success" : "danger" }), btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" })],
+    [btn("👥 OTP Group Link", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group, style: "primary" }), btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" })],
+    [btn("🧹 Clear All Numbers", { callback_data: "adm_allremove", style: "danger" }), btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back, style: "danger" })],
   ]);
 }
 function adminPanelKb(uid, env, walletConfig) {
@@ -2779,6 +2782,39 @@ async function ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig, c
   return false;
 }
 
+function isMemberNumberApproved(user, uid, env, walletConfig) {
+  if (isAdminUser(uid, env, walletConfig)) return true;
+  if (walletConfig?.require_number_approval === false) return true;
+  return Boolean(user?.num_approved) || Boolean(user?.bulk_enabled);
+}
+async function ensureMemberNumberApproved(uid, chatId, msgId, db, tg, env, walletConfig) {
+  if (isAdminUser(uid, env, walletConfig)) return true;
+  if (walletConfig?.require_number_approval === false) return true;
+  const u = await db.getUser(uid);
+  if (isMemberNumberApproved(u, uid, env, walletConfig)) return true;
+  const liveSupUrl = getLiveSupportUrl(walletConfig);
+  const rows = [
+    [btn("📩 Request Admin Approval", { callback_data: "num_access_req", style: "success" })],
+  ];
+  if (liveSupUrl) {
+    rows.push([
+      btn("💬 Contact Admin", { url: liveSupUrl, style: "primary" }),
+      btn("💬 Live Chat", { callback_data: "start_live_support", style: "primary" }),
+    ]);
+  } else {
+    rows.push([btn("💬 Contact Admin (Help Desk)", { callback_data: "start_live_support", style: "primary" })]);
+  }
+  rows.push([btn("🔄 Check Approval", { callback_data: "get_number", style: "primary" })]);
+  const prompt = (
+    `🔒 <b>Admin Approval Required</b>\n\n` +
+    `অ্যাডমিনের অ্যাপ্রুভাল ছাড়া আপনি এখান থেকে নাম্বার নিতে পারবেন না।\n\n` +
+    `অনুগ্রহ করে আগে <b>অ্যাডমিনের সাথে যোগাযোগ করুন</b> — অ্যাডমিন আপনার অ্যাকাউন্ট অ্যাপ্রুভ করলে তারপর আপনি এখান থেকে নাম্বার নিতে পারবেন।`
+  );
+  if (msgId) await tg.safeEditMessage(chatId, msgId, prompt, ikb(rows));
+  else await tg.sendMessage(chatId, prompt, { reply_markup: ikb(rows) });
+  return false;
+}
+
 function getMethodVideoUrl(walletConfig, svc) {
   if (walletConfig?.method_videos_enabled === false || !svc) return "";
   const map = walletConfig?.method_videos || {};
@@ -2802,7 +2838,8 @@ function stripDialPrefix(numStr, dial = "") {
   return s;
 }
 
-async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, walletConfig, platforms, ctx = null, stripCodeOverride = null) {
+async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, walletConfig, platforms, ctx = null, stripCodeOverride = null, env = null) {
+  if (env && !(await ensureMemberNumberApproved(uid, chatId, msgId, db, tg, env, walletConfig))) return;
   if (isServiceCountryHidden(walletConfig, svc, ccode)) {
     const notice = `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.trash, "🚫")} Numbers Temporarily Unavailable</b>\n\n${getPlatformEmojiHtml(svc, platforms)} <b>Service:</b> ${svc}\n${getCountryFlagEmoji(ccode)} <b>Country:</b> ${getCountryDisplayName(ccode)}\n\nPlease select another country!</blockquote>`;
     const kb = ikb([[btn("🌍 Select Other Country", { callback_data: `country_list|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.globe })]]);
@@ -2945,51 +2982,60 @@ async function deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, qty, wa
     await tg.sendMessage(chatId, `🚫 <b>${escapeHtml(svc)}</b> সার্ভিসে বর্তমানে বাল্ক নাম্বার নেওয়া বন্ধ রয়েছে।`);
     return;
   }
-  const user = await db.getUser(uid);
-  const limit = Math.floor(Number(user?.bulk_limit || 0));
-  if (!user?.bulk_enabled || limit <= 0) {
-    await tg.sendMessage(chatId, "🔒 <b>Bulk Number Access Required</b>\n\nPlease request approval from Help Desk first.", {
-      reply_markup: ikb([[btn("💬 Request Approval (Help Desk)", { callback_data: "start_live_support", style: "success" })]]),
-    });
-    return;
-  }
-  const cdRem = getBulkCooldownRemaining(user);
-  if (cdRem > 0) {
-    const cdMins = Math.max(0, Number(user?.bulk_cooldown_mins || 0));
-    await tg.sendMessage(chatId, `⏳ <b>Cooldown Active!</b>\n\nআপনি প্রতি <b>${cdMins} মিনিট</b> পরপর বাল্ক নাম্বার নিতে পারবেন।\nআবার নিতে পারবেন: <b>${formatDurationShort(cdRem)}</b> পর।`);
-    return;
-  }
-  const reqQty = Math.floor(Number(qty));
-  if (isNaN(reqQty) || reqQty < 1 || reqQty > limit) {
-    await tg.sendMessage(chatId, `❌ Invalid quantity. You can take between <b>1</b> and <b>${limit}</b> numbers at once.`);
-    return;
-  }
   if (isServiceCountryHidden(walletConfig, svc, ccode)) {
     await tg.sendMessage(chatId, `🚫 Numbers for <b>${escapeHtml(svc)}</b> (${escapeHtml(getCountryDisplayName(ccode))}) are temporarily unavailable.`);
     return;
   }
-  const popped = await db.popNumbers(svc, ccode, reqQty, ctx);
-  if (!popped.length) {
-    await tg.sendMessage(chatId, `❌ No numbers left in stock for <b>${escapeHtml(svc)}</b> (${escapeHtml(getCountryDisplayName(ccode))}).`, {
-      reply_markup: ikb([[btn("🔙 Back to Countries", { callback_data: `bulk_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]),
-    });
-    return;
-  }
-  const holdSec = getHoldSeconds(walletConfig);
-  const now = nowTs(), exp = now + holdSec, fullNums = [], soldItems = [];
-  for (const raw of popped) {
-    const fmt = formatNumber(raw, ccode);
-    fullNums.push(fmt);
-    soldItems.push({ number: fmt, clean_number: fmt.replace(/[^\d]/g, ""), service: svc, country: ccode, user_id: String(uid), ts: now, expires_at: exp });
-  }
-  await db.addSoldBatch(soldItems);
-  user.service = svc; user.country = ccode; user.last_seen = now; user.last_bulk_ts = now;
-  const saveP = db.saveUser(uid, user);
-  if (ctx?.waitUntil) ctx.waitUntil(saveP); else await saveP;
+  const bulkRes = await withKeyLock(`bulk:${uid}`, async () => {
+    const user = await db.getFreshUser(uid);
+    const limit = Math.floor(Number(user?.bulk_limit || 0));
+    if (!user?.bulk_enabled || limit <= 0) {
+      const liveSupUrl = getLiveSupportUrl(walletConfig);
+      const bRows = [[btn("📩 Send Approval Request", { callback_data: "bulk_req_start", style: "success" })]];
+      if (liveSupUrl) bRows.push([btn("💬 Contact Admin", { url: liveSupUrl, style: "primary" }), btn("💬 Help Desk", { callback_data: "start_live_support", style: "primary" })]);
+      else bRows.push([btn("💬 Contact Admin (Help Desk)", { callback_data: "start_live_support", style: "primary" })]);
+      await tg.sendMessage(chatId, "🔒 <b>Bulk Number Access Required</b>\n\nঅ্যাডমিনের অ্যাপ্রুভাল ছাড়া বাল্ক নাম্বার নেওয়া যাবে না। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন বা নিচে রিকোয়েস্ট পাঠান:", {
+        reply_markup: ikb(bRows),
+      });
+      return null;
+    }
+    const cdRem = getBulkCooldownRemaining(user);
+    if (cdRem > 0) {
+      const cdMins = Math.max(0, Number(user?.bulk_cooldown_mins || 0));
+      await tg.sendMessage(chatId, `⏳ <b>Cooldown Active!</b>\n\nআপনি প্রতি <b>${cdMins} মিনিট</b> পরপর সর্বোচ্চ <b>${limit}টি</b> বাল্ক নাম্বার নিতে পারবেন।\nআবার নিতে পারবেন: <b>${formatDurationShort(cdRem)}</b> পর।`);
+      return null;
+    }
+    const reqQty = Math.floor(Number(qty));
+    if (isNaN(reqQty) || reqQty < 1 || reqQty > limit) {
+      await tg.sendMessage(chatId, `❌ Invalid quantity. You can take between <b>1</b> and <b>${limit}</b> numbers at once.`);
+      return null;
+    }
+    const popped = await db.popNumbers(svc, ccode, reqQty, ctx);
+    if (!popped.length) {
+      await tg.sendMessage(chatId, `❌ No numbers left in stock for <b>${escapeHtml(svc)}</b> (${escapeHtml(getCountryDisplayName(ccode))}).`, {
+        reply_markup: ikb([[btn("🔙 Back to Countries", { callback_data: `bulk_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]),
+      });
+      return null;
+    }
+    const holdSec = getHoldSeconds(walletConfig);
+    const now = nowTs(), exp = now + holdSec, fullNums = [], soldItems = [];
+    for (const raw of popped) {
+      const fmt = formatNumber(raw, ccode);
+      fullNums.push(fmt);
+      soldItems.push({ number: fmt, clean_number: fmt.replace(/[^\d]/g, ""), service: svc, country: ccode, user_id: String(uid), ts: now, expires_at: exp });
+    }
+    await db.addSoldBatch(soldItems);
+    user.service = svc; user.country = ccode; user.last_seen = now; user.last_bulk_ts = now;
+    await db.saveUser(uid, user);
+    return { fullNums, holdSec, cdMins: Math.max(0, Number(user?.bulk_cooldown_mins || 0)), limit };
+  });
+  if (!bulkRes) return;
+  const { fullNums, holdSec, cdMins } = bulkRes;
   const [dial] = splitCountryProvider(ccode);
   const bytes = new TextEncoder().encode(fullNums.join("\n"));
   const otpGroupUrl = walletConfig?.channel_logs?.otp_group?.channel_url || "";
-  const caption = `<blockquote><b>🟢 Bulk Numbers Delivered</b>\n\n${getPlatformEmojiHtml(svc, platforms)} <b>Service:</b> ${escapeHtml(svc)}\n${getCountryFlagEmoji(dial)} <b>Country:</b> ${escapeHtml(getCountryDisplayName(ccode))}\n📦 <b>Quantity:</b> ${fullNums.length} numbers\n⏳ <b>Hold Time:</b> ${Math.round(holdSec / 60)} minutes</blockquote>`;
+  const nextLine = cdMins > 0 ? `\n⏱️ <b>Next Batch:</b> After ${cdMins} minute(s)` : "";
+  const caption = `<blockquote><b>🟢 Bulk Numbers Delivered</b>\n\n${getPlatformEmojiHtml(svc, platforms)} <b>Service:</b> ${escapeHtml(svc)}\n${getCountryFlagEmoji(dial)} <b>Country:</b> ${escapeHtml(getCountryDisplayName(ccode))}\n📦 <b>Quantity:</b> ${fullNums.length} numbers\n⏳ <b>Hold Time:</b> ${Math.round(holdSec / 60)} minutes${nextLine}</blockquote>`;
   const bulkBtns = [];
   const bulkMethodUrl = getMethodVideoUrl(walletConfig, svc);
   if (bulkMethodUrl) bulkBtns.push([btn(`📹 ${svc} Method video`, { url: bulkMethodUrl, style: "primary" })]);
@@ -3321,14 +3367,16 @@ async function getLeaderboardAppData(db, uid, tg = null) {
   const effectiveBonusPool = (liveStarted && cfg.auto_pool_enabled && cfg.auto_pool_percent > 0 && !isManualPoolToday)
     ? Math.max(cfg.bonus_pool, todayAutoPool)
     : cfg.bonus_pool;
-  const sorted = Object.entries(aggStats).filter(([, c]) => c > 0).sort((a, b) => b[1] - a[1]);
+  const minReq = Number(cfg.min_otps_for_bonus || 0);
+  const sorted = Object.entries(aggStats)
+    .filter(([, c]) => Number(c || 0) > 0 && (minReq <= 0 || Number(c || 0) >= minReq))
+    .sort((a, b) => b[1] - a[1]);
   const rankMap = new Map();
   sorted.forEach(([uId], idx) => rankMap.set(String(uId), idx + 1));
   const topSlice = sorted.slice(0, cfg.top_display_count);
   const fetchUids = topSlice.map(([uId]) => uId);
   if (uid) fetchUids.push(uid);
   const userMap = await db.getUsersBatch(fetchUids);
-  const minReq = Number(cfg.min_otps_for_bonus || 0);
   const top10 = topSlice.map(([uId, cnt], i) => {
     const u = userMap.get(String(uId));
     const pct = i < 5 ? Number(cfg.rank_percents[i] || 0) : 0;
@@ -3411,7 +3459,7 @@ async function formatLeaderboardMessage(db, uid, tg = null) {
     ? `\n⏰ <i>বোনাস লাইভ: <b>${escapeHtml(data.auto_live_time_12h || "5:00 PM")} BD</b> (${liveStr} বাকি)</i>`
     : "";
   const minReq = Number(data.min_otps_for_bonus || 0);
-  const minRuleLine = minReq > 0 ? `\n🎯 <b>বোনাসের শর্ত:</b> মিনিমাম <b>${minReq} OTP</b> থাকতে হবে` : "";
+  const minRuleLine = minReq > 0 ? `\n🎯 <b>শর্ত:</b> মিনিমাম <b>${minReq} OTP</b> হলেই লিডারবোর্ডে উঠবে ও বোনাস পাবে` : "";
   const bonusHeader = hasPool
     ? `<blockquote>🎁 <b>TODAY BONUS POOL: ${fmtCurrency(data.bonus_pool, cur, wc, { code: true })}</b>\n<i>⏳ ${escapeHtml(data.counting_text || DEFAULT_LB_COUNTING_TEXT)}</i>${minRuleLine}\n\n`
       + data.rank_percents.map((pct, i) => `${medals[i]} <b>#${i + 1}:</b> ${fmtCurrency((data.bonus_pool * pct) / 100, cur, wc)} (${pct}%)`).join("\n")
@@ -3427,13 +3475,13 @@ async function formatLeaderboardMessage(db, uid, tg = null) {
       : (row.rank <= 5 && minReq > 0 && row.otps < minReq ? ` • 🔒 (${row.otps}/${minReq} OTP)` : "");
     lines.push(`${medals[row.rank - 1] || `#${row.rank}`} <b>#${row.rank} ${escapeHtml(row.name)}</b> — <b>${row.otps} OTPs</b>${bTag}`);
   }
-  if (!data.top10.length) lines.push("<i>No OTP activity today yet.</i>");
+  if (!data.top10.length) lines.push(minReq > 0 ? `<i>এখনো কেউ মিনিমাম ${minReq} OTP পূর্ণ করেনি।</i>` : "<i>No OTP activity today yet.</i>");
   const myOtps = data.me?.otps || 0;
   const rankStr = data.me?.rank ? `#${data.me.rank}` : "Unranked";
   const myEligTxt = minReq > 0
     ? (myOtps >= minReq
-      ? `\n✅ <i>বোনাসের জন্য উপযোগী (${myOtps}/${minReq}+ OTP)</i>`
-      : `\n🔒 <i>বোনাস পেতে আরও <b>${minReq - myOtps}</b>টি OTP লাগবে (মিনিমাম ${minReq})</i>`)
+      ? `\n✅ <i>লিডারবোর্ড ও বোনাসের জন্য উপযোগী (${myOtps}/${minReq}+ OTP)</i>`
+      : `\n🔒 <i>লিডারবোর্ডে উঠতে ও বোনাস পেতে আরও <b>${minReq - myOtps}</b>টি OTP লাগবে (মিনিমাম ${minReq})</i>`)
     : "";
   lines.push(`\n<blockquote>👤 <b>YOUR STATS (${rankStr}):</b> <b>${myOtps} OTPs</b>${myEligTxt}\n<i>Tap "🏆 Leaderboard" below to view the live dashboard!</i></blockquote>`);
   return [premiumizeText(lines.join("\n")), []];
@@ -3725,15 +3773,15 @@ function renderBoard(data){
       const myOtpVal = Number(data.me.otps || 0);
       const myNeed = minReq > 0 ? Math.max(0, minReq - myOtpVal) : 0;
       document.getElementById("stHint").textContent = data.me.rank
-        ? ("Rank #"+data.me.rank+" • "+myOtpVal+" OTP" + (myNeed > 0 ? (" • 🔒 Need "+myNeed+" more for bonus") : (minReq > 0 ? " • ✅ Bonus Eligible" : "")))
-        : (minReq > 0 ? ("Need "+minReq+"+ OTPs today for bonus") : "0 OTP today • Get 1 OTP to join");
+        ? ("Rank #"+data.me.rank+" • "+myOtpVal+" OTP" + (minReq > 0 ? " • ✅ On Board" : ""))
+        : (minReq > 0 ? ("Today: "+myOtpVal+"/"+minReq+" OTP • 🔒 Need "+myNeed+" more to enter") : "0 OTP today • Get 1 OTP to join");
     }
     const top10 = data.top10 || [];
     const podEl = document.getElementById("podium");
     const listEl = document.getElementById("rankList");
     if (!top10.length){
       podEl.innerHTML = "";
-      listEl.innerHTML = '<div class="empty">No OTP activity today yet.</div>';
+      listEl.innerHTML = '<div class="empty">' + (minReq > 0 ? ('No user reached ' + minReq + '+ OTPs today yet.') : 'No OTP activity today yet.') + '</div>';
     } else {
       const order = [top10[1]||null, top10[0]||null, top10[2]||null];
       const cls = ["p2","p1","p3"];
@@ -3766,7 +3814,7 @@ function renderBoard(data){
     const pcts = data.rank_percents || [40,30,20,6,4];
     const reqs = data.requirements || {};
     const minEligBox = minReq > 0
-      ? '<div style="background:rgba(239,68,68,.12);border:1px solid rgba(248,113,113,.35);border-radius:10px;padding:10px;color:#fecaca;font-size:12.5px;margin-bottom:8px;line-height:1.45">🎯 <b>বোনাস পাওয়ার শর্ত (Eligibility Rule):</b><br>লিডারবোর্ডের বোনাসের জন্য উপযোগী হতে হলে প্রতিদিন মিনিমাম <b>'+minReq+'টি OTP</b> নিয়ে আসতে হবে। '+minReq+'টির কম OTP থাকলে Top 5-এ থাকলেও বোনাস পাবেন না।</div>'
+      ? '<div style="background:rgba(239,68,68,.12);border:1px solid rgba(248,113,113,.35);border-radius:10px;padding:10px;color:#fecaca;font-size:12.5px;margin-bottom:8px;line-height:1.45">🎯 <b>লিডারবোর্ডে ওঠার ও বোনাসের শর্ত:</b><br>লিডারবোর্ডে নাম উঠতে এবং বোনাস পেতে হলে প্রতিদিন মিনিমাম <b>'+minReq+'টি OTP</b> নিয়ে আসতে হবে। '+minReq+'টির কম OTP থাকলে লিডারবোর্ডে উঠবে না ও বোনাস পাবেন না।</div>'
       : '';
     const rulesHeader = showLivePool
       ? '<h3>🏆 Today Top 5 Bonus Split (Pool: '+fmtMoney(pool)+' '+curCode+')</h3>' + minEligBox
@@ -3776,7 +3824,7 @@ function renderBoard(data){
       + pcts.map((p, i) => '<div class="rule-row"><span>Rank #'+(i+1)+' ('+p+'%)</span><b style="color:#34d399">'+(showLivePool ? (fmtMoney((pool*p)/100)+' '+curCode) : (p+'% of Today Pool'))+'</b></div>').join("")
       + '<div class="rule-row"><span>Ranks #6 - #10</span><span style="color:#94a3b8">Displayed on Board</span></div></div>'
       + '<div class="rules-card"><h3>⏰ Auto Payout &amp; Eligibility Rules</h3>'
-      + '<div class="rule-row"><span>🎯 Min OTP for Bonus</span><b style="color:#fbbf24">'+(minReq > 0 ? (minReq+'+ OTPs / day') : 'No Minimum')+'</b></div>'
+      + '<div class="rule-row"><span>🎯 Min OTP to Rank &amp; Bonus</span><b style="color:#fbbf24">'+(minReq > 0 ? (minReq+'+ OTPs / day') : 'No Minimum')+'</b></div>'
       + '<div class="rule-row"><span>Exchange Rate</span><b style="color:#38bdf8">$1 USD = ৳'+usdRate.toFixed(2)+' BDT</b></div>'
       + '<div class="rule-row"><span>Auto Wallet Credit</span><b style="color:#34d399">Daily 12:00 AM BD Time</b></div>'
       + '<div class="rule-row"><span>💎 Diamond</span><b>'+(reqs.diamond_min||31)+'+ OTPs/day</b></div>'
@@ -4909,17 +4957,16 @@ function isOtpGroupFeedEnabled(walletConfig) {
   if (grp.manually_disabled === true) return false;
   return Boolean(resolveOtpGroupPostChatId(walletConfig));
 }
-function maskPhoneChevrons(numStr, dial = "") {
+function maskPhoneLast4Only(numStr) {
   const d = String(numStr || "").replace(/[^\d]/g, "");
-  if (!d) return "»»»»»";
-  const pref = (dial && d.startsWith(String(dial))) ? String(dial) : d.slice(0, Math.min(2, d.length));
-  const tail = d.length > pref.length + 2 ? d.slice(-3) : d.slice(-2);
-  return `${pref}»»»»»${tail}`;
+  if (!d) return "****";
+  if (d.length <= 4) return d;
+  return "*".repeat(d.length - 4) + d.slice(-4);
 }
-function maskSmsForGroup(smsBody, displayNum, dial = "") {
+function maskSmsForGroup(smsBody, displayNum, _dial = "") {
   let s = String(smsBody || "").trim();
   if (!s) return "";
-  const maskedNum = maskPhoneChevrons(displayNum, dial);
+  const maskedNum = maskPhoneLast4Only(displayNum);
   const numDigits = String(displayNum || "").replace(/[^\d]/g, "");
   if (numDigits.length >= 6) {
     s = s.replace(new RegExp(`\\+?${numDigits}`, "g"), maskedNum);
@@ -4938,37 +4985,52 @@ async function getBotUrl(tg) {
   }
   return globalThis._cachedBotUrl || "";
 }
-function formatOtpGroupFeedMessage(platforms, countryCode, svcName, displayNum, codeStr, smsBody) {
-  const [rawDial] = splitCountryProvider(countryCode);
+function formatOtpGroupFeedMessage(platforms, countryCode, svcName, displayNum, _codeStr, _smsBody, earnedRate = null, buyerCur = "BDT", walletConfig = null) {
+  const [rawDial, rawExtra] = splitCountryProvider(countryCode);
   const dial = /^\d+$/.test(rawDial) ? rawDial : (() => { const [d] = extractCountryCode(displayNum); return d !== "unknown" ? d : ""; })();
-  const iso = (DIAL_TO_ISO[String(dial)] || getCountryDisplayName(countryCode).replace(/[^A-Za-z]/g, "").slice(0, 2) || "UN").toUpperCase();
-  const flagHtml = getCountryFlagEmoji(dial || rawDial);
+  const hasRealCountryKey = Boolean(countryCode && countryCode !== "unknown");
+  const flagKey = (hasRealCountryKey && (resolveCountryIso(countryCode) || resolveCountryFlagEid(countryCode, walletConfig))) ? countryCode : (dial || countryCode);
+  const flagHtml = getCountryFlagEmoji(flagKey, walletConfig);
+  const customMatch = hasRealCountryKey ? (walletConfig?.custom_countries || []).find((c) => String(c?.code || "") === String(countryCode) || String(c?.code || "") === String(rawDial)) : null;
+  let countryTitle = hasRealCountryKey ? getCountryDisplayName(countryCode) : "";
+  if (customMatch?.name) {
+    const cleanCustom = String(customMatch.name).replace(/^[^\x00-\x7F]+\s*/, "").replace(/_/g, " ").replace(/\s+/g, " ").trim();
+    if (cleanCustom) {
+      countryTitle = rawExtra && !cleanCustom.toLowerCase().includes(rawExtra.toLowerCase()) ? `${cleanCustom} ${rawExtra}` : cleanCustom;
+    }
+  }
+  if (!countryTitle || countryTitle === "unknown") {
+    countryTitle = dial ? getCountryDisplayName(dial) : "Unknown Country";
+  }
   const svcNorm = normalizeServiceName(svcName || "Unknown");
-  const svcPlat = platforms?.[svcNorm] || platforms?.[svcName] || DEFAULT_PLATFORMS[svcNorm] || {};
-  const shortSvc = String(svcPlat.short || svcNorm || svcName || "OTP").toUpperCase();
-  const svcIcon = getPlatformEmojiHtml(svcNorm || svcName, platforms);
-  const maskedNum = maskPhoneChevrons(displayNum, dial);
-  const bubbleHtml = tgEmoji(CUSTOM_EMOJIS.otp_bubbles, "💬");
-  const smsText = maskSmsForGroup(smsBody, displayNum, dial) || (codeStr && codeStr !== "N/A" ? `Your ${svcNorm || svcName} verification code is ${codeStr}` : "New OTP received");
+  const fullSvcName = svcNorm || svcName || "OTP";
+  const maskedNum = maskPhoneLast4Only(displayNum);
+  const earnLine = (earnedRate !== null && earnedRate !== undefined && walletConfig)
+    ? `\n${tgEmoji(CUSTOM_EMOJIS.money, "💰")} <b>Earned:</b> +${fmtDualCurrency(earnedRate, buyerCur || "BDT", walletConfig)}`
+    : "";
   return (
-    `<blockquote>${flagHtml} <b>${escapeHtml(iso)}</b> • ${svcIcon} <b>${escapeHtml(shortSvc)}</b> •\n` +
-    `${escapeHtml(maskedNum)}\n\n` +
-    `${bubbleHtml}\n` +
-    `${escapeHtml(smsText)}</blockquote>`
+    `${flagHtml} <b>${escapeHtml(countryTitle)} - ${escapeHtml(fullSvcName)}</b>\n` +
+    `📱 <code>${escapeHtml(maskedNum)}</code>${earnLine}`
   );
 }
-function buildOtpGroupFeedKeyboard(codeStr, botUrl, channelUrl) {
+function buildOtpGroupFeedKeyboard(codeStr, botUrl, channelUrl, smsBody = "", displayNum = "") {
   const rows = [];
+  const row1 = [];
   if (codeStr && codeStr !== "N/A") {
-    rows.push([btn(`🔑 ${codeStr}`, { copy_text: codeStr, style: "primary" })]);
+    row1.push(btn(codeStr, { copy_text: codeStr, icon_custom_emoji_id: CUSTOM_EMOJIS.otp_copy }));
   }
+  const maskedSms = smsBody ? maskSmsForGroup(smsBody, displayNum) : "";
+  if (maskedSms) {
+    row1.push(btn("📋 Full SMS", { copy_text: maskedSms.slice(0, 256), icon_custom_emoji_id: CUSTOM_EMOJIS.clipboard }));
+  }
+  if (row1.length) rows.push(row1);
   const row2 = [];
   if (botUrl) row2.push(btn("📞 Number", { url: botUrl, icon_custom_emoji_id: CUSTOM_EMOJIS.phone, style: "success" }));
   if (channelUrl) row2.push(btn("✈️ Channel", { url: channelUrl, icon_custom_emoji_id: CUSTOM_EMOJIS.telegram, style: "success" }));
   if (row2.length) rows.push(row2);
   return rows.length ? ikb(rows) : null;
 }
-async function sendOtpGroupFeed(tg, walletConfig, platforms, countryCode, svcName, displayNum, codeStr, smsBody, _ts) {
+async function sendOtpGroupFeed(tg, walletConfig, platforms, countryCode, svcName, displayNum, codeStr, smsBody, _ts, earnedRate = null, buyerCur = "BDT") {
   if (!isOtpGroupFeedEnabled(walletConfig)) return null;
   const grp = walletConfig?.channel_logs?.otp_group || {};
   const targetChatId = resolveOtpGroupPostChatId(walletConfig);
@@ -4976,8 +5038,8 @@ async function sendOtpGroupFeed(tg, walletConfig, platforms, countryCode, svcNam
   const grpTg = grp.bot_token ? new TelegramAPI(grp.bot_token) : tg;
   const botUrl = await getBotUrl(tg);
   const channelUrl = getMainChannelUrl(walletConfig);
-  const msg = formatOtpGroupFeedMessage(platforms, countryCode, svcName, displayNum, codeStr, smsBody);
-  const kb = buildOtpGroupFeedKeyboard(codeStr, botUrl, channelUrl);
+  const msg = formatOtpGroupFeedMessage(platforms, countryCode, svcName, displayNum, codeStr, smsBody, earnedRate, buyerCur, walletConfig);
+  const kb = buildOtpGroupFeedKeyboard(codeStr, botUrl, channelUrl, smsBody, displayNum);
   try {
     const res = await grpTg.sendMessage(targetChatId, msg, { disable_web_page_preview: true, ...(kb ? { reply_markup: kb } : {}) });
     globalThis._lastOtpGroupStatus = { ok: Boolean(res?.ok), target: targetChatId, err: res?.ok ? "" : String(res?.description || "Telegram rejected message"), ts: nowTs() };
@@ -5114,16 +5176,16 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
     const immediateOps = [tg.sendMessage(buyerId, otpMsg, { reply_markup: btns.length ? ikb([btns]) : null }).catch(() => {})];
     if (userData) immediateOps.push(db.saveUser(buyerId, userData));
     await Promise.all(immediateOps);
-    return { dup: false, rate, hasUser: Boolean(userData), referredBy: userData?.referred_by || null };
+    return { dup: false, rate, buyerCur, hasUser: Boolean(userData), referredBy: userData?.referred_by || null };
   });
 
   if (lockOut?.dup) return false;
-  const rate = lockOut.rate, referredBy = lockOut.referredBy;
+  const rate = lockOut.rate, buyerCur = lockOut.buyerCur || "BDT", referredBy = lockOut.referredBy;
 
   const bgWork = (async () => {
     const bgTasks = [
       db.addOtpEvent({ ts: now, country: countryCode, service: svcName, user_id: buyerId, inbox: 1, number: displayNum, code: codeStr, sms: smsBody, duplicate: false }),
-      sendOtpGroupFeed(tg, walletConfig, platforms, countryCode, svcName, displayNum, codeStr, smsBody, now),
+      sendOtpGroupFeed(tg, walletConfig, platforms, countryCode, svcName, displayNum, codeStr, smsBody, now, rate, buyerCur),
     ];
     if (lockOut.hasUser) {
       bgTasks.push(withKeyLock("leaderboard", async () => {
@@ -5514,13 +5576,52 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       return new Response("OK");
     }
     if (!(await ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig, ctx))) return new Response("OK");
+    if (data === "num_access_req") {
+      const u = await db.getUser(uid);
+      if (isMemberNumberApproved(u, uid, env, walletConfig)) {
+        const sum = await db.getAllNumbersSummary();
+        await tg.safeEditMessage(chatId, msgId, `✅ আপনার অ্যাকাউন্ট আগেই অ্যাপ্রুভ করা আছে!\n\n<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, servicesKbAvailable(sum, walletConfig, platforms));
+        return new Response("OK");
+      }
+      const now = nowTs();
+      if (u && u.num_req_ts && (now - Number(u.num_req_ts)) < 120) {
+        const liveSupUrl = getLiveSupportUrl(walletConfig);
+        const waitRows = liveSupUrl
+          ? [[btn("💬 Contact Admin", { url: liveSupUrl, style: "primary" }), btn("💬 Live Chat", { callback_data: "start_live_support", style: "primary" })]]
+          : [[btn("💬 Contact Admin (Help Desk)", { callback_data: "start_live_support", style: "primary" })]];
+        waitRows.push([btn("🔄 Check Approval", { callback_data: "get_number", style: "primary" })]);
+        await tg.safeEditMessage(chatId, msgId, "⏳ আপনার অ্যাপ্রুভাল রিকোয়েস্ট ইতোমধ্যে অ্যাডমিনের কাছে পাঠানো হয়েছে।\n\nঅ্যাডমিনের সাথে যোগাযোগ করুন অথবা অ্যাপ্রুভ হওয়া পর্যন্ত অপেক্ষা করুন।", ikb(waitRows));
+        return new Response("OK");
+      }
+      if (u) { u.num_req_ts = now; await db.saveUser(uid, u); }
+      const admTargets = [...new Set([String(env?.ADMIN_ID || "5806585314").trim(), ...getWithdrawNotifyRecipients(env, walletConfig)])].filter(Boolean);
+      const uName = escapeHtml(u?.name || call.from?.first_name || uid);
+      const uUser = call.from?.username ? ` @${escapeHtml(call.from.username)}` : (u?.username ? ` @${escapeHtml(u.username)}` : "");
+      const admKb = ikb([
+        [btn("✅ Approve Member", { callback_data: `adm_num_appr|${uid}|1`, style: "success" }), btn("🟢 Approve + Bulk", { callback_data: `adm_user_bulk|${uid}`, style: "primary" })],
+        [btn("💬 Chat User", { callback_data: `adm_bulk_chat|${uid}`, style: "primary" }), btn("👤 View User", { callback_data: `adm_view_user|${uid}` })],
+        [btn("❌ Reject", { callback_data: `adm_num_appr|${uid}|0`, style: "danger" })],
+      ]);
+      const admTxt = `🔔 <b>New Member Number Access Request</b>\n\n👤 <b>User:</b> ${uName} (<code>${uid}</code>)${uUser}\n📌 <b>Action:</b> Wants permission to take numbers`;
+      await Promise.all(admTargets.map((aid) => tg.sendMessage(aid, admTxt, { reply_markup: admKb }).catch(() => {})));
+      const liveSupUrl = getLiveSupportUrl(walletConfig);
+      const uRows = liveSupUrl
+        ? [[btn("💬 Contact Admin", { url: liveSupUrl, style: "primary" }), btn("💬 Live Chat", { callback_data: "start_live_support", style: "primary" })]]
+        : [[btn("💬 Contact Admin (Help Desk)", { callback_data: "start_live_support", style: "primary" })]];
+      uRows.push([btn("🔄 Check Approval", { callback_data: "get_number", style: "primary" })]);
+      await tg.safeEditMessage(chatId, msgId, "✅ <b>Approval Request Sent!</b>\n\nআপনার রিকোয়েস্ট অ্যাডমিনের কাছে পাঠানো হয়েছে।\n\nঅ্যাডমিনের সাথে যোগাযোগ করুন — অ্যাডমিন অ্যাপ্রুভ করলেই আপনি সাথে সাথে নোটিফিকেশন পাবেন এবং নাম্বার নিতে পারবেন।", ikb(uRows));
+      return new Response("OK");
+    }
     if (data === "get_number") {
+      if (!(await ensureMemberNumberApproved(uid, chatId, msgId, db, tg, env, walletConfig))) return new Response("OK");
       const sum = await db.getAllNumbersSummary();
       await tg.safeEditMessage(chatId, msgId, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, servicesKbAvailable(sum, walletConfig, platforms));
     } else if (data.startsWith("svc|") || data.startsWith("country_list|")) {
+      if (!(await ensureMemberNumberApproved(uid, chatId, msgId, db, tg, env, walletConfig))) return new Response("OK");
       const svc = data.split("|")[1], cmap = await db.getCountryCounts(svc);
       await tg.safeEditMessage(chatId, msgId, `<blockquote><b>${getPlatformEmojiHtml(svc, platforms)} ${escapeHtml(svc)} — Select Country</b></blockquote>`, countriesKb(svc, cmap, walletConfig));
     } else if (data.startsWith("cty|") || data.startsWith("refresh|")) {
+      if (!(await ensureMemberNumberApproved(uid, chatId, msgId, db, tg, env, walletConfig))) return new Response("OK");
       const [, svc, cc] = data.split("|");
       let stripOverride = null;
       if (data.startsWith("refresh|")) {
@@ -5533,7 +5634,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           }
         }
       }
-      await deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, cc, walletConfig, platforms, ctx, stripOverride);
+      await deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, cc, walletConfig, platforms, ctx, stripOverride, env);
     } else if (data.startsWith("cc_tog|")) {
       const [, mode, dialRaw] = data.split("|");
       const dial = String(dialRaw || "").replace(/[^\d]/g, "");
@@ -5581,12 +5682,15 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       const u = await db.getUser(uid);
       const limit = Math.floor(Number(u?.bulk_limit || 0));
       if (!u?.bulk_enabled || limit <= 0) {
+        const liveSupUrl = getLiveSupportUrl(walletConfig);
         const kb = ikb([
           [btn("📩 Send Approval Request", { callback_data: "bulk_req_start", style: "success" })],
-          [btn("💬 Live Chat (Help Desk)", { callback_data: "start_live_support", style: "primary" })],
+          ...(liveSupUrl
+            ? [[btn("💬 Contact Admin", { url: liveSupUrl, style: "primary" }), btn("💬 Live Chat", { callback_data: "start_live_support", style: "primary" })]]
+            : [[btn("💬 Contact Admin (Help Desk)", { callback_data: "start_live_support", style: "primary" })]]),
           [btn("🔙 Back", { callback_data: "get_number", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, "🔒 <b>Bulk Number Access Required</b>\n\nবাল্ক নাম্বার নিতে হলে আগে অ্যাডমিনের অ্যাপ্রুভাল নিতে হবে।\n\nনিচের <b>📩 Send Approval Request</b> বাটনে ক্লিক করে আপনি কতগুলো নাম্বার নিতে চান তা পাঠান — অ্যাডমিন সাথে সাথে নোটিফিকেশন পাবেন এবং অ্যাপ্রুভ করে দেবেন।", kb);
+        await tg.safeEditMessage(chatId, msgId, "🔒 <b>Bulk Number Access Required</b>\n\nঅ্যাডমিনের অ্যাপ্রুভাল ছাড়া কেউ বাল্ক নাম্বার নিতে পারবেন না।\n\nনিচের <b>📩 Send Approval Request</b>-এ ক্লিক করে আপনি কতগুলো নাম্বার নিতে চান তা জানান অথবা <b>অ্যাডমিনের সাথে যোগাযোগ করুন</b>।", kb);
         return new Response("OK");
       }
       const sum = await db.getAllNumbersSummary();
@@ -5698,17 +5802,25 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       rows.push([btn("💬 Increase Limit (Live Chat)", { callback_data: "start_live_support", style: "primary" })]);
       rows.push([btn("🔙 Back to Countries", { callback_data: `bulk_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
       const [dial] = splitCountryProvider(ccode);
-      const hdr = `<blockquote><b>${getCountryFlagEmoji(dial)} ${escapeHtml(getCountryDisplayName(ccode))}</b> (${escapeHtml(svc)})\n\n• <b>Available Stock:</b> ${stock}\n• <b>Your Limit:</b> ${limit} numbers\n• <b>Hold Time:</b> ${Math.round(getHoldSeconds(walletConfig) / 60)} minutes</blockquote>\n\nHow many numbers do you want?`;
+      const bCdMins = Math.max(0, Number(u.bulk_cooldown_mins || 0)), bCdRem = getBulkCooldownRemaining(u);
+      const bCdLine = bCdMins > 0 ? `\n• <b>Cooldown:</b> ${bCdMins} min(s)${bCdRem > 0 ? ` (⏳ Wait <b>${formatDurationShort(bCdRem)}</b>)` : " (✅ Ready)"}` : "";
+      const hdr = `<blockquote><b>${getCountryFlagEmoji(dial)} ${escapeHtml(getCountryDisplayName(ccode))}</b> (${escapeHtml(svc)})\n\n• <b>Available Stock:</b> ${stock}\n• <b>Your Limit:</b> ${limit} numbers${bCdLine}\n• <b>Hold Time:</b> ${Math.round(getHoldSeconds(walletConfig) / 60)} minutes</blockquote>\n\nHow many numbers do you want?`;
       await tg.safeEditMessage(chatId, msgId, hdr, ikb(rows));
     } else if (data.startsWith("bulk_get|")) {
       const [, svc, ccode, qtyStr] = data.split("|");
       await deliverBulkNumbersToUser(db, tg, chatId, uid, svc, ccode, parseInt(qtyStr, 10), walletConfig, platforms, ctx);
     } else if (data.startsWith("bulk_custom|")) {
       const [, svc, ccode] = data.split("|");
-      const u = await db.getUser(uid);
+      const u = await db.getFreshUser(uid);
       const limit = Math.floor(Number(u?.bulk_limit || 0));
       if (!u?.bulk_enabled || limit <= 0) {
-        await tg.sendMessage(chatId, "🔒 Bulk Number access is not approved on your account.");
+        await tg.sendMessage(chatId, "🔒 Bulk Number access is not approved on your account. Contact Admin first.");
+        return new Response("OK");
+      }
+      const cdRem = getBulkCooldownRemaining(u);
+      if (cdRem > 0) {
+        const cdMins = Math.max(0, Number(u?.bulk_cooldown_mins || 0));
+        await tg.sendMessage(chatId, `⏳ <b>Cooldown Active!</b>\n\nআপনি প্রতি <b>${cdMins} মিনিট</b> পরপর সর্বোচ্চ <b>${limit}টি</b> বাল্ক নাম্বার নিতে পারবেন।\nআবার নিতে পারবেন: <b>${formatDurationShort(cdRem)}</b> পর।`);
         return new Response("OK");
       }
       u.pending_action = { action: "bulk_custom_qty", service: svc, country: ccode };
@@ -6101,13 +6213,111 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await db.saveProviders(provs);
         await tg.safeEditMessage(chatId, msgId, `✅ Deleted provider <b>${escapeHtml(p)}</b>.`, adminPanelKb(uid, env, walletConfig));
       } else if (data === "adm_menu_users") {
+        const apprOn = walletConfig.require_number_approval !== false;
         const kb = ikb([
           [btn("🔍 Search User (ID / @username)", { callback_data: "adm_search_user", style: "primary" })],
-          [btn("🟢 Bulk Approved Users", { callback_data: "adm_bulk_users_menu", style: "success" })],
+          [btn(apprOn ? "🔒 Member Approval Gate: ON ✅" : "🔓 Member Approval Gate: OFF", { callback_data: "adm_toggle_num_approval", style: apprOn ? "success" : "danger" })],
+          [btn("⏳ Pending Approval", { callback_data: "adm_pending_users|0", style: "primary" }), btn("✅ Approved Members", { callback_data: "adm_approved_users|0", style: "success" })],
+          [btn("🟢 Bulk Approved Users", { callback_data: "adm_bulk_users_menu", style: "success" }), btn("⚡ Approve All Users", { callback_data: "adm_approve_all_confirm", style: "primary" })],
           [btn("👥 All Users", { callback_data: "adm_all_users|0", style: "primary" }), btn("📋 Recent Users", { callback_data: "adm_recent_users", style: "primary" })],
           [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, "👥 <b>User Management</b>\n\nSearch or browse users to manage balance, bulk access, or ban/unban:", kb);
+        await tg.safeEditMessage(chatId, msgId, `👥 <b>User Management</b>\n\n🔒 <b>Member Number Approval:</b> ${apprOn ? "<b>ON ✅</b> (অ্যাপ্রুভাল ছাড়া নাম্বার নেওয়া বন্ধ)" : "<b>OFF</b> (সবাই নাম্বার নিতে পারবে)"}\n\nSearch or browse users to approve member access, bulk access, balance, or ban/unban:`, kb);
+      } else if (data === "adm_toggle_num_approval") {
+        walletConfig.require_number_approval = walletConfig.require_number_approval === false;
+        await db.saveWalletConfig(walletConfig);
+        const apprOn = walletConfig.require_number_approval !== false;
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `🔒 <b>Member Number Approval Gate</b> is now <b>${apprOn ? "ON ✅" : "OFF ❌"}</b>!\n\n${apprOn ? "এখন থেকে অ্যাডমিনের অ্যাপ্রুভাল ছাড়া কোনো মেম্বার নাম্বার নিতে পারবে না।" : "এখন সব মেম্বার সরাসরি নাম্বার নিতে পারবে।"}`,
+          ikb([[btn("👥 User Management", { callback_data: "adm_menu_users", style: "primary" }), btn("📱 Numbers Management", { callback_data: "adm_menu_numbers", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
+        );
+      } else if (data.startsWith("adm_num_appr|")) {
+        const [, tUid, mode] = data.split("|");
+        const tu = await db.getUser(tUid);
+        if (!tu) { await tg.safeEditMessage(chatId, msgId, "❌ User not found."); return new Response("OK"); }
+        const approve = mode === "1";
+        tu.num_approved = approve;
+        tu.num_req_ts = 0;
+        await db.saveUser(tUid, tu);
+        if (approve) {
+          await tg.sendMessage(tUid, "🎉 <b>Account Approved!</b>\n\nঅ্যাডমিন আপনার অ্যাকাউন্ট অ্যাপ্রুভ করেছেন। এখন আপনি বট থেকে নাম্বার নিতে পারবেন!", {
+            reply_markup: ikb([[btn("📱 Get Number", { callback_data: "get_number", style: "success" })]]),
+          }).catch(() => {});
+          await tg.safeEditMessage(chatId, msgId, `✅ Member <b>${escapeHtml(tu.name || tUid)}</b> (<code>${tUid}</code>) approved for Number access!`, ikb([[btn("👤 View User", { callback_data: `adm_view_user|${tUid}` }), btn("🟢 Set Bulk Access", { callback_data: `adm_user_bulk|${tUid}`, style: "success" })]]));
+        } else {
+          await tg.sendMessage(tUid, "❌ আপনার নাম্বার নেওয়ার রিকোয়েস্টটি অ্যাপ্রুভ করা হয়নি। বিস্তারিত জানতে অ্যাডমিনের সাথে যোগাযোগ করুন।").catch(() => {});
+          await tg.safeEditMessage(chatId, msgId, `❌ Rejected / revoked Number access for <code>${tUid}</code>.`, ikb([[btn("👤 View User", { callback_data: `adm_view_user|${tUid}` })]]));
+        }
+      } else if (data.startsWith("adm_user_num_tog|")) {
+        const tUid = data.split("|")[1], tu = await db.getUser(tUid);
+        if (!tu) { await tg.safeEditMessage(chatId, msgId, "❌ User not found."); return new Response("OK"); }
+        const nextAppr = !(Boolean(tu.num_approved) || Boolean(tu.bulk_enabled));
+        tu.num_approved = nextAppr;
+        tu.num_req_ts = 0;
+        if (!nextAppr && tu.bulk_enabled) {
+          tu.bulk_enabled = false;
+          tu.bulk_limit = 0;
+        }
+        await db.saveUser(tUid, tu);
+        if (nextAppr) {
+          await tg.sendMessage(tUid, "🎉 <b>Account Approved!</b>\n\nঅ্যাডমিন আপনার অ্যাকাউন্ট অ্যাপ্রুভ করেছেন। এখন আপনি বট থেকে নাম্বার নিতে পারবেন!", {
+            reply_markup: ikb([[btn("📱 Get Number", { callback_data: "get_number", style: "success" })]]),
+          }).catch(() => {});
+        } else {
+          await tg.sendMessage(tUid, "🔒 আপনার নাম্বার নেওয়ার অ্যাপ্রুভাল সাময়িকভাবে বন্ধ করা হয়েছে। বিস্তারিত জানতে অ্যাডমিনের সাথে যোগাযোগ করুন।").catch(() => {});
+        }
+        await tg.safeEditMessage(chatId, msgId, `${nextAppr ? "✅ Approved" : "🚫 Revoked"} Number access for <code>${tUid}</code> (${escapeHtml(tu.name || tUid)}).`, ikb([[btn("👤 Back to User", { callback_data: `adm_view_user|${tUid}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data.startsWith("adm_pending_users|") || data.startsWith("adm_approved_users|")) {
+        const isPend = data.startsWith("adm_pending_users|");
+        const page = Math.max(0, parseInt(data.split("|")[1] || "0", 10));
+        const { results } = await db.d1.prepare("SELECT uid, name, username, balance, extra FROM users ORDER BY last_seen DESC").all();
+        const filtered = (results || []).filter((r) => {
+          const ex = JSON.parse(r.extra || "{}");
+          const ok = Boolean(ex.num_approved) || Boolean(ex.bulk_enabled) || isAdminUser(r.uid, env, walletConfig);
+          return isPend ? !ok : ok;
+        });
+        const limit = 10, offset = page * limit;
+        const slice = filtered.slice(offset, offset + limit);
+        const rows = slice.map((r) => [btn(`${isPend ? "⏳" : "✅"} ${r.name || r.uid} (${r.uid})`, { callback_data: `adm_view_user|${r.uid}`, style: isPend ? "primary" : "success" })]);
+        const nav = [];
+        const pfx = isPend ? "adm_pending_users" : "adm_approved_users";
+        if (page > 0) nav.push(btn("⬅️ Prev", { callback_data: `${pfx}|${page - 1}`, style: "primary" }));
+        if (offset + limit < filtered.length) nav.push(btn("➡️ Next", { callback_data: `${pfx}|${page + 1}`, style: "primary" }));
+        if (nav.length) rows.push(nav);
+        rows.push([btn("🔙 Back", { callback_data: "adm_menu_users", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `${isPend ? "⏳ <b>Pending Approval Members" : "✅ <b>Approved Members"} (${filtered.length})</b>${filtered.length ? ` — Page ${page + 1}\n\nTap any user to approve or manage:` : "\n\n<i>None found.</i>"}`,
+          ikb(rows)
+        );
+      } else if (data === "adm_approve_all_confirm") {
+        const tot = await db.countUsers();
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `⚡ <b>Approve ALL Existing Users?</b>\n\nমোট <b>${tot}</b> জন রেজিস্টার্ড ইউজারকে একসাথে সাধারণ নাম্বার নেওয়ার অ্যাপ্রুভাল দেওয়া হবে (বাল্ক নাম্বারের জন্য আলাদা অ্যাপ্রুভাল লাগবে)।\n\nনিশ্চিত করতে কনফার্ম করুন:`,
+          ikb([
+            [btn(`✅ হ্যাঁ, সবাইকে (${tot}) অ্যাপ্রুভ করুন`, { callback_data: "adm_approve_all_ok", style: "success" })],
+            [btn("❌ বাতিল", { callback_data: "adm_menu_users", style: "primary" })],
+          ])
+        );
+      } else if (data === "adm_approve_all_ok") {
+        const { results } = await db.d1.prepare("SELECT uid, extra FROM users").all();
+        const stmt = db.d1.prepare("UPDATE users SET extra = ? WHERE uid = ?");
+        const ops = [];
+        for (const r of results || []) {
+          const ex = JSON.parse(r.extra || "{}");
+          if (!ex.num_approved) {
+            ex.num_approved = true;
+            ops.push(stmt.bind(JSON.stringify(ex), String(r.uid)));
+          }
+        }
+        for (let i = 0; i < ops.length; i += 60) await db.d1.batch(ops.slice(i, i + 60));
+        if (globalThis._userMemCache) globalThis._userMemCache.clear();
+        await tg.safeEditMessage(chatId, msgId, `✅ Approved <b>${ops.length}</b> existing member(s) for regular Number access!`, ikb([[btn("👥 User Management", { callback_data: "adm_menu_users", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_bulk_settings_menu") {
         const [reqs, approvedRes] = await Promise.all([
           db.getBulkRequests(),
@@ -6117,6 +6327,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const approvedCnt = Number(approvedRes?.cnt || 0);
         const sysOn = walletConfig.bulk_system_enabled !== false;
         const defLimit = Number(walletConfig.bulk_default_limit || 30);
+        const defCd = Math.max(0, Number(walletConfig.bulk_default_cooldown_mins || 0));
         const allKeys = Object.keys(platforms || {});
         const allowedSet = getBulkAllowedServicesSet(walletConfig);
         const allowedNames = allKeys.filter((s) => allowedSet.has(s));
@@ -6125,11 +6336,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           [btn(`🌐 Allowed Services (${allowedNames.length}/${allKeys.length})`, { callback_data: "adm_bulk_services_menu", style: "success" })],
           [btn(`📩 Pending Requests (${pendingCnt})`, { callback_data: "adm_bulk_requests", style: pendingCnt > 0 ? "success" : "primary" })],
           [btn(`👥 Bulk Approved Users (${approvedCnt})`, { callback_data: "adm_bulk_users_menu", style: "primary" })],
-          [btn(`⚙️ Default Limit: ${defLimit}`, { callback_data: "adm_bulk_default_limit", style: "primary" }), btn("🔍 Search User", { callback_data: "adm_search_user", style: "primary" })],
+          [btn(`⚙️ Default: ${defLimit} / ${defCd}m`, { callback_data: "adm_bulk_default_limit", style: "primary" }), btn("🔍 Search User", { callback_data: "adm_search_user", style: "primary" })],
           [btn("✏️ Edit Request Prompt Text", { callback_data: "adm_bulk_req_text", style: "primary" })],
           [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
         ]);
-        await tg.safeEditMessage(chatId, msgId, `🟢 <b>Bulk Number Manage</b>\n\n• <b>System Status:</b> ${sysOn ? "🟢 ON" : "🔴 OFF"}\n• <b>Allowed Services:</b> ${allowedNames.length ? allowedNames.map((s) => escapeHtml(s)).join(", ") : "<i>None selected (কোনোটি চালু নেই)</i>"}\n• <b>Pending Requests:</b> ${pendingCnt}\n• <b>Approved Users:</b> ${approvedCnt}\n• <b>Default Quick Limit:</b> ${defLimit} numbers`, kb);
+        await tg.safeEditMessage(chatId, msgId, `🟢 <b>Bulk Number Manage</b>\n\n• <b>System Status:</b> ${sysOn ? "🟢 ON" : "🔴 OFF"}\n• <b>Allowed Services:</b> ${allowedNames.length ? allowedNames.map((s) => escapeHtml(s)).join(", ") : "<i>None selected (কোনোটি চালু নেই)</i>"}\n• <b>Pending Requests:</b> ${pendingCnt}\n• <b>Approved Users:</b> ${approvedCnt}\n• <b>Default Quick Limit:</b> ${defLimit} numbers${defCd > 0 ? ` / ${defCd} min(s)` : ""}`, kb);
       } else if (data === "adm_bulk_services_menu") {
         const view = adminBulkServicesView(walletConfig, platforms);
         await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
@@ -6161,7 +6372,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, `✅ Bulk Number System is now <b>${walletConfig.bulk_system_enabled ? "ON" : "OFF"}</b>.`, ikb([[btn("🟢 Back to Bulk Manage", { callback_data: "adm_bulk_settings_menu" })]]));
       } else if (data === "adm_bulk_default_limit") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_bulk_default_limit" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, "⚙️ Enter default Bulk Number batch limit (e.g. <code>30</code>):\n\nSend /cancel to abort.");
+        await tg.sendMessage(chatId, "⚙️ Enter default Bulk Number limit &amp; cooldown minutes:\n\n• <b>Limit + Minutes:</b> <code>30 10</code> (30 numbers every 10 mins)\n• <b>Limit only:</b> <code>30</code>\n\nSend /cancel to abort.");
       } else if (data === "adm_bulk_requests") {
         const reqs = await db.getBulkRequests();
         const pending = reqs.filter((r) => r.status === "pending");
@@ -6202,11 +6413,21 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const req = reqs.find((x) => x.id === reqId);
         if (!req || req.status !== "pending") { await tg.safeEditMessage(chatId, msgId, "⚠️ Request already processed."); return new Response("OK"); }
         const tu = await db.getUser(req.user_id);
-        if (tu) { tu.bulk_enabled = true; tu.bulk_limit = qty; await db.saveUser(tu.uid, tu); }
+        const defCd = Math.max(0, Number(walletConfig.bulk_default_cooldown_mins || 0));
+        let finalCd = defCd;
+        if (tu) {
+          tu.bulk_enabled = true;
+          tu.bulk_limit = qty;
+          tu.num_approved = true;
+          if (tu.bulk_cooldown_mins === undefined && defCd > 0) tu.bulk_cooldown_mins = defCd;
+          finalCd = Math.max(0, Number(tu.bulk_cooldown_mins || 0));
+          await db.saveUser(tu.uid, tu);
+        }
         req.status = "approved"; req.approved_limit = qty;
         await db.saveBulkRequests(reqs);
-        await tg.sendMessage(req.user_id, `🎉 <b>Bulk Number Request Approved!</b>\n\nঅ্যাডমিন আপনার রিকোয়েস্ট অ্যাপ্রুভ করেছেন।\n📦 <b>Max Batch Limit:</b> ${qty} numbers\n\nএখন <b>Get Number → 🟢 Bulk Number</b> থেকে নাম্বার নিতে পারবেন!`).catch(() => {});
-        await tg.safeEditMessage(chatId, msgId, `✅ Approved Bulk Request for <code>${req.user_id}</code> with limit <b>${qty}</b> numbers!`);
+        const cdUserTxt = finalCd > 0 ? `\n⏱️ <b>Cooldown:</b> প্রতি ${finalCd} মিনিট পরপর` : "";
+        await tg.sendMessage(req.user_id, `🎉 <b>Bulk Number Request Approved!</b>\n\nঅ্যাডমিন আপনার রিকোয়েস্ট অ্যাপ্রুভ করেছেন।\n📦 <b>Max Batch Limit:</b> ${qty} numbers${cdUserTxt}\n\nএখন <b>Get Number → 🟢 Bulk Number</b> থেকে নাম্বার নিতে পারবেন!`).catch(() => {});
+        await tg.safeEditMessage(chatId, msgId, `✅ Approved Bulk Request for <code>${req.user_id}</code>!\n📦 <b>Limit:</b> ${qty} numbers\n⏱️ <b>Cooldown:</b> ${finalCd > 0 ? `${finalCd}m` : "None (0m)"}`, ikb([[btn("⏱️ Change Time/Limit", { callback_data: `adm_user_bulk|${req.user_id}`, style: "primary" }), btn("👤 View User", { callback_data: `adm_view_user|${req.user_id}` })]]));
       } else if (data.startsWith("adm_bulk_req_approve|")) {
         const reqId = data.split("|")[1];
         const reqs = await db.getBulkRequests();
@@ -6271,14 +6492,17 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const customInfo = (tu.custom_global_rate != null || (tu.custom_rates && Object.keys(tu.custom_rates).length))
           ? `\n🎁 <b>VIP Rates:</b> ${tu.custom_global_rate != null ? `Global ৳${Number(tu.custom_global_rate).toFixed(2)} ` : ""}${Object.entries(tu.custom_rates || {}).map(([k, v]) => `${k}: ৳${Number(v).toFixed(2)}`).join(", ")}`
           : "";
+        const isNumAppr = Boolean(tu.num_approved) || Boolean(tu.bulk_enabled);
+        const numApprLine = `\n🔑 <b>Number Access:</b> ${isNumAppr ? "🟢 Approved" : "🔒 Needs Approval"}`;
         const bulkInfo = tu.bulk_enabled ? `\n🟢 <b>Bulk Access:</b> Approved (Max ${tu.bulk_limit || 0} numbers${tu.bulk_cooldown_mins ? ` / ${tu.bulk_cooldown_mins}m` : ""})` : `\n🔒 <b>Bulk Access:</b> Not Approved`;
         const walletsTxt = formatUserWalletsText(tu, walletConfig);
         const recentWdLines = recentWds.map((w) => {
           const acc = resolveWdAccount(w, tu) || "N/A";
           return `• ${formatWdStatusIcon(w.status)} ৳${Number(w.amount || 0).toFixed(2)} — ${escapeHtml(w.method)} (<code>${escapeHtml(acc)}</code>)`;
         });
-        const msgTxt = `<blockquote>👤 <b>User Management</b>\n\n🆔 <b>ID:</b> <code>${tu.uid}</code>\n📛 <b>Name:</b> ${escapeHtml(tu.name)}\n🔗 <b>Username:</b> ${tu.username ? "@" + escapeHtml(tu.username) : "N/A"}\n💰 <b>Balance:</b> <b>৳${Number(tu.balance || 0).toFixed(2)} BDT</b>\n📌 <b>Status:</b> ${stTxt}${customInfo}${bulkInfo}\n\n💳 <b>Payment Wallets:</b>\n${walletsTxt}\n\n📜 <b>Recent Withdrawals (${wdTotal}):</b>\n${recentWdLines.length ? recentWdLines.join("\n") : "<i>None yet</i>"}</blockquote>`;
+        const msgTxt = `<blockquote>👤 <b>User Management</b>\n\n🆔 <b>ID:</b> <code>${tu.uid}</code>\n📛 <b>Name:</b> ${escapeHtml(tu.name)}\n🔗 <b>Username:</b> ${tu.username ? "@" + escapeHtml(tu.username) : "N/A"}\n💰 <b>Balance:</b> <b>৳${Number(tu.balance || 0).toFixed(2)} BDT</b>\n📌 <b>Status:</b> ${stTxt}${numApprLine}${customInfo}${bulkInfo}\n\n💳 <b>Payment Wallets:</b>\n${walletsTxt}\n\n📜 <b>Recent Withdrawals (${wdTotal}):</b>\n${recentWdLines.length ? recentWdLines.join("\n") : "<i>None yet</i>"}</blockquote>`;
         const kb = ikb([
+          [btn(isNumAppr ? "🚫 Revoke Number Access" : "✅ Approve Member (Numbers)", { callback_data: `adm_user_num_tog|${tu.uid}`, style: isNumAppr ? "danger" : "success" })],
           [btn(`📜 Withdraw History (${wdTotal})`, { callback_data: `adm_user_wd_hist|${tu.uid}|0`, style: "primary" }), btn("🎁 Custom VIP Rate", { callback_data: `adm_user_reward|${tu.uid}`, style: "primary" })],
           [btn("➕ Add Balance", { callback_data: `adm_user_bal|add|${tu.uid}`, style: "success" }), btn("➖ Deduct Balance", { callback_data: `adm_user_bal|sub|${tu.uid}`, style: "primary" })],
           [btn(tu.bulk_enabled ? `🟢 Bulk: ON (${tu.bulk_limit || 0})` : "🔒 Enable Bulk", { callback_data: `adm_user_bulk|${tu.uid}`, style: tu.bulk_enabled ? "success" : "primary" }), btn("🔄 Reset Balance ৳0", { callback_data: `adm_user_zero_confirm|${tu.uid}`, style: "danger" })],
@@ -6294,13 +6518,23 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         if (!tu) return new Response("OK");
         const cdMins = Math.max(0, Number(tu.bulk_cooldown_mins || 0));
         const bRows = [
-          [btn("✏️ Set Bulk Limit & Cooldown", { callback_data: `adm_set_bulk_limit|${tUid}`, style: "success" })],
-          [btn(`⏱️ Set Cooldown Only (${cdMins}m)`, { callback_data: `adm_set_bulk_cd|${tUid}`, style: "primary" })],
+          [btn("✏️ Set Bulk Limit & Time", { callback_data: `adm_set_bulk_limit|${tUid}`, style: "success" })],
+          [0, 5, 10].map((m) => btn(m === 0 ? "0m (None)" : `${m}m`, { callback_data: `adm_quick_bulk_cd|${tUid}|${m}`, style: cdMins === m ? "success" : "primary" })),
+          [15, 30, 60].map((m) => btn(`${m}m`, { callback_data: `adm_quick_bulk_cd|${tUid}|${m}`, style: cdMins === m ? "success" : "primary" })),
+          [btn(`⏱️ Custom Time (${cdMins}m)`, { callback_data: `adm_set_bulk_cd|${tUid}`, style: "primary" })],
         ];
         if (tu.bulk_enabled) bRows.push([btn("🚫 Disable Bulk Access", { callback_data: `adm_disable_bulk|${tUid}`, style: "danger" })]);
         bRows.push([btn("🔙 Back to User", { callback_data: `adm_view_user|${tUid}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-        const bTxt = `🟢 <b>Bulk Number Permission</b>\n\n👤 <b>User:</b> ${escapeHtml(tu.name)} (<code>${tUid}</code>)\n📌 <b>Status:</b> ${tu.bulk_enabled ? `🟢 Approved` : `🔴 Disabled`}\n📦 <b>Max Batch Limit:</b> ${tu.bulk_limit || 0} numbers\n⏱️ <b>Cooldown Interval:</b> ${cdMins > 0 ? `${cdMins} minute(s)` : "None (0m)"}`;
+        const bTxt = `🟢 <b>Bulk Number Permission</b>\n\n👤 <b>User:</b> ${escapeHtml(tu.name)} (<code>${tUid}</code>)\n📌 <b>Status:</b> ${tu.bulk_enabled ? `🟢 Approved` : `🔴 Disabled`}\n📦 <b>Max Batch Limit:</b> ${tu.bulk_limit || 0} numbers\n⏱️ <b>Cooldown Interval:</b> ${cdMins > 0 ? `${cdMins} minute(s)` : "None (0m)"}\n\n<i>দ্রুত কুলডাউন টাইম সেট করতে নিচের মিনিট বাটনে ট্যাপ করুন অথবা Limit + Time সেট করুন:</i>`;
         await tg.safeEditMessage(chatId, msgId, bTxt, ikb(bRows));
+      } else if (data.startsWith("adm_quick_bulk_cd|")) {
+        const [, tUid, mStr] = data.split("|");
+        const cdVal = Math.max(0, Math.min(1440, parseInt(mStr, 10) || 0));
+        const tu = await db.getUser(tUid);
+        if (!tu) return new Response("OK");
+        tu.bulk_cooldown_mins = cdVal;
+        await db.saveUser(tUid, tu);
+        await tg.safeEditMessage(chatId, msgId, `✅ Cooldown for <code>${tUid}</code> (${escapeHtml(tu.name || tUid)}) set to <b>${cdVal > 0 ? `${cdVal} minute(s)` : "None (0m)"}</b>!`, ikb([[btn("🟢 Bulk Settings", { callback_data: `adm_user_bulk|${tUid}`, style: "primary" }), btn("👤 View User", { callback_data: `adm_view_user|${tUid}` })]]));
       } else if (data.startsWith("adm_set_bulk_limit|")) {
         const tUid = data.split("|")[1], u = await db.getUser(uid);
         if (u) { u.pending_action = { action: "adm_set_bulk_limit", target_uid: tUid }; await db.saveUser(uid, u); }
@@ -6491,7 +6725,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const holdM = Math.round(getHoldSeconds(walletConfig) / 60);
         const snOn = walletConfig.stock_notify_enabled !== false;
         const numLimit = getCountryNumberLimit(walletConfig);
-        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n🔢 <b>Numbers Per Click:</b> <b>${numLimit}</b> number(s)\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)\n🔔 <b>Auto Stock Notify All Users:</b> ${snOn ? "ON ✅" : "OFF ❌"}`, numbersMenuKb(walletConfig));
+        const apprOn = walletConfig.require_number_approval !== false;
+        await tg.safeEditMessage(chatId, msgId, `📱 <b>Numbers Management</b>\n\n🔒 <b>Member Approval Gate:</b> ${apprOn ? "ON ✅" : "OFF ❌"}\n🔢 <b>Numbers Per Click:</b> <b>${numLimit}</b> number(s)\n⏳ <b>Current Hold Time:</b> ${holdM} minute(s)\n🔔 <b>Auto Stock Notify All Users:</b> ${snOn ? "ON ✅" : "OFF ❌"}`, numbersMenuKb(walletConfig));
       } else if (data === "adm_num_limit_menu") {
         const curLim = getCountryNumberLimit(walletConfig);
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_num_limit" }; await db.saveUser(uid, u); }
@@ -7092,7 +7327,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(
           chatId,
           msgId,
-          `🎯 <b>Minimum OTP Required for Leaderboard Bonus</b>\n\n• <b>Current Requirement:</b> <b>${curMin > 0 ? `${curMin} OTPs / day` : "0 (No Minimum)"}</b>\n\nলিডারবোর্ডের বোনাসের জন্য উপযোগী হতে ইউজারকে প্রতিদিন অন্তত এতগুলো OTP আনতে হবে। কম আনলে Top 5-এ থাকলেও বোনাস পাবে না এবং Rules & Split-এ এটি লেখা দেখাবে।\n\nনিচের বাটন থেকে সরাসরি বাছাই করুন অথবা <b>✏️ Custom OTPs</b> চাপুন:`,
+          `🎯 <b>Minimum OTP Required for Leaderboard</b>\n\n• <b>Current Limit:</b> <b>${curMin > 0 ? `${curMin} OTPs / day` : "0 (No Minimum)"}</b>\n\nপ্রতিদিন অন্তত এতগুলো OTP না আনলে ইউজার লিডারবোর্ডে উঠবে না এবং বোনাসও পাবে না (Rules &amp; Split-এও এটি দেখাবে)।\n\nনিচের বাটন থেকে যেকোনো সময় পরিবর্তন করুন (যেমন <code>50</code>, <code>100</code>) অথবা <b>✏️ Custom OTPs</b> চাপুন:`,
           ikb([
             [0, 25, 50].map((v) => btn(v === 0 ? "0 (No Limit)" : (v === 50 ? "50 OTP (Default)" : `${v} OTP`), { callback_data: `adm_lb_quick_min_otp|${v}`, style: v === curMin ? "success" : "primary" })),
             [75, 100, 150].map((v) => btn(`${v} OTP`, { callback_data: `adm_lb_quick_min_otp|${v}`, style: v === curMin ? "success" : "primary" })),
@@ -7102,7 +7337,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         );
       } else if (data === "adm_lb_type_min_otp") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_lb_set_min_otp" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, `✏️ লিডারবোর্ডের বোনাস পাওয়ার জন্য <b>মিনিমাম কতটি OTP</b> লাগবে তা লিখে পাঠান (যেমন <code>50</code>, <code>100</code> বা বন্ধ করতে <code>0</code>):\n\nSend /cancel to abort.`);
+        await tg.sendMessage(chatId, `✏️ লিডারবোর্ডে ওঠা ও বোনাস পাওয়ার জন্য <b>মিনিমাম কতটি OTP</b> লাগবে তা লিখে পাঠান (যেমন <code>50</code>, <code>100</code> বা লিমিট বন্ধ করতে <code>0</code>):\n\nSend /cancel to abort.`);
       } else if (data.startsWith("adm_lb_quick_min_otp|")) {
         const val = Math.max(0, Math.min(100000, parseInt(data.split("|")[1], 10) || 0));
         const lb = await db.getFreshLeaderboard();
@@ -7113,7 +7348,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           chatId,
           msgId,
           val > 0
-            ? `✅ Leaderboard minimum OTP requirement updated to <b>${val} OTPs/day</b>!\n\n🎯 এখন থেকে প্রতিদিন কমপক্ষে <b>${val}টি OTP</b> আনলে তবেই লিডারবোর্ডের বোনাসের জন্য উপযোগী হবে।`
+            ? `✅ Leaderboard minimum OTP updated to <b>${val} OTPs/day</b>!\n\n🎯 এখন থেকে প্রতিদিন কমপক্ষে <b>${val}টি OTP</b> না আনলে লিডারবোর্ডে উঠবে না ও বোনাস পাবে না।`
             : `✅ Leaderboard minimum OTP limit removed (<b>0 / No Minimum</b>).`,
           ikb([[btn("🎯 Min OTP Settings", { callback_data: "adm_lb_min_otp_menu", style: "primary" }), btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]])
         );
@@ -7394,8 +7629,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const grpTg = grp.bot_token ? new TelegramAPI(grp.bot_token) : tg;
         const botUrl = await getBotUrl(tg);
         const channelUrl = getMainChannelUrl(walletConfig);
-        const sampleMsg = formatOtpGroupFeedMessage(platforms, "39", "Facebook", "393401234689", "523430", "<#> 523430 is your Facebook code\nH29Q+Fsn4Sr");
-        const sampleKb = buildOtpGroupFeedKeyboard("523430", botUrl, channelUrl);
+        const sampleSms = "<#> 523430 is your Facebook code\nH29Q+Fsn4Sr";
+        const sampleNum = "393401234689";
+        const sampleRate = getRewardRate(walletConfig, "Facebook", "39#High");
+        const sampleMsg = formatOtpGroupFeedMessage(platforms, "39#High", "Facebook", sampleNum, "523430", sampleSms, sampleRate, getUserCurrency(null, walletConfig), walletConfig);
+        const sampleKb = buildOtpGroupFeedKeyboard("523430", botUrl, channelUrl, sampleSms, sampleNum);
         const res = await grpTg.sendMessage(targetChat, sampleMsg, { disable_web_page_preview: true, ...(sampleKb ? { reply_markup: sampleKb } : {}) });
         const statusTxt = res?.ok
           ? `✅ Test OTP card sent successfully to <code>${escapeHtml(targetChat)}</code>!`
@@ -7651,6 +7889,25 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
       } else if (data.startsWith("adm_rem_gdel|")) {
         const [, svc, gStr, pStr = "0"] = data.split("|");
+        const gIdx = parseInt(gStr, 10), curPage = parseInt(pStr, 10) || 0;
+        const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
+        const grp = groups[gIdx];
+        if (!grp || !grp.items.length) {
+          const view = await buildRemoveServiceCountriesView(db, svc, platforms, 0, curPage, "⚠️ Country already empty.");
+          await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+        } else {
+          await tg.safeEditMessage(
+            chatId,
+            msgId,
+            `⚠️ <b>Confirm Delete Country</b>\n\n• <b>Service:</b> ${escapeHtml(svc)}\n• <b>Country:</b> ${escapeHtml(grp.label)}\n• <b>Total Numbers:</b> <b>${grp.total}</b> (${grp.items.length} Extras)\n\nআপনি কি এই দেশের সবগুলো নাম্বার ডিলিট করতে চান?`,
+            ikb([
+              [btn(`✅ হ্যাঁ, ${grp.total}টি নাম্বার ডিলিট করুন`, { callback_data: `adm_rem_gdel_ok|${svc}|${gIdx}|${curPage}`, style: "danger" })],
+              [btn("❌ বাতিল", { callback_data: `adm_rem_svc|${svc}|0|${curPage}`, style: "primary" })],
+            ])
+          );
+        }
+      } else if (data.startsWith("adm_rem_gdel_ok|")) {
+        const [, svc, gStr, pStr = "0"] = data.split("|");
         const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
         const grp = groups[parseInt(gStr, 10)];
         let note = "⚠️ Country already empty.";
@@ -7661,6 +7918,25 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const view = await buildRemoveServiceCountriesView(db, svc, platforms, 0, parseInt(pStr, 10) || 0, note);
         await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
       } else if (data.startsWith("adm_rem_gall|")) {
+        const [, svc, gStr] = data.split("|");
+        const gIdx = parseInt(gStr, 10);
+        const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
+        const grp = groups[gIdx];
+        if (!grp || !grp.items.length) {
+          const view = await buildRemoveServiceCountriesView(db, svc, platforms, 1, 0, "⚠️ Country already empty.");
+          await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+        } else {
+          await tg.safeEditMessage(
+            chatId,
+            msgId,
+            `⚠️ <b>Confirm Delete ALL Extras</b>\n\n• <b>Service:</b> ${escapeHtml(svc)}\n• <b>Country:</b> ${escapeHtml(grp.label)}\n• <b>Extras:</b> ${grp.items.length} • <b>Numbers:</b> <b>${grp.total}</b>\n\nআপনি কি <b>${escapeHtml(grp.label)}</b>-এর সব Extra ও সব নাম্বার ডিলিট করতে চান?`,
+            ikb([
+              [btn(`✅ হ্যাঁ, সব (${grp.total}টি) ডিলিট করুন`, { callback_data: `adm_rem_gall_ok|${svc}|${gIdx}`, style: "danger" })],
+              [btn("❌ বাতিল", { callback_data: `adm_rem_grp|${svc}|${gIdx}|0|0`, style: "primary" })],
+            ])
+          );
+        }
+      } else if (data.startsWith("adm_rem_gall_ok|")) {
         const [, svc, gStr] = data.split("|");
         const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
         const grp = groups[parseInt(gStr, 10)];
@@ -7676,6 +7952,28 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const view = await buildRemoveCountryExtrasView(db, svc, parseInt(gStr, 10), platforms, parseInt(mStr, 10) || 0, parseInt(pStr, 10) || 0);
         await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
       } else if (data.startsWith("adm_rem_e0|")) {
+        const [, svc, gStr, eStr, pStr = "0"] = data.split("|");
+        const gIdx = parseInt(gStr, 10), eIdx = parseInt(eStr, 10), curPage = parseInt(pStr, 10) || 0;
+        const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
+        const grp = groups[gIdx];
+        const cKey = grp?.items?.[eIdx]?.[0];
+        const cnt = Number(grp?.items?.[eIdx]?.[1] || 0);
+        if (!cKey || cnt <= 0) {
+          const view = await buildRemoveCountryExtrasView(db, svc, gIdx, platforms, 0, curPage, "⚠️ Extra already empty.");
+          await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+        } else {
+          const exLabel = getCountryButtonLabel(cKey);
+          await tg.safeEditMessage(
+            chatId,
+            msgId,
+            `⚠️ <b>Confirm Delete Extra</b>\n\n• <b>Service:</b> ${escapeHtml(svc)}\n• <b>Extra:</b> ${escapeHtml(exLabel)}\n• <b>Numbers:</b> <b>${cnt}</b>টি\n\nআপনি কি এই Extra-র সবগুলো নাম্বার ডিলিট করতে চান?`,
+            ikb([
+              [btn(`✅ হ্যাঁ, ${cnt}টি ডিলিট করুন`, { callback_data: `adm_rem_e0_ok|${svc}|${gIdx}|${eIdx}|${curPage}`, style: "danger" })],
+              [btn("❌ বাতিল", { callback_data: `adm_rem_grp|${svc}|${gIdx}|0|${curPage}`, style: "primary" })],
+            ])
+          );
+        }
+      } else if (data.startsWith("adm_rem_e0_ok|")) {
         const [, svc, gStr, eStr, pStr = "0"] = data.split("|");
         const gIdx = parseInt(gStr, 10), eIdx = parseInt(eStr, 10);
         const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
@@ -7711,6 +8009,29 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
         const grp = groups[gIdx];
         const cKey = grp?.items?.[eIdx]?.[0];
+        const row = await db.d1.prepare("SELECT number FROM numbers WHERE id = ?").bind(Number(idStr)).first().catch(() => null);
+        if (!row) {
+          const view = cKey
+            ? await buildRemoveCountryNumbersView(db, svc, cKey, gIdx, eIdx, curPage, "⚠️ Number already deleted.")
+            : await buildRemoveCountryExtrasView(db, svc, gIdx, platforms, 1, 0, "⚠️ Number already deleted.");
+          await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+        } else {
+          await tg.safeEditMessage(
+            chatId,
+            msgId,
+            `⚠️ <b>Confirm Delete Number</b>\n\n• <b>Service:</b> ${escapeHtml(svc)}${cKey ? `\n• <b>Extra:</b> ${escapeHtml(getCountryButtonLabel(cKey))}` : ""}\n• <b>Number:</b> <code>${escapeHtml(row.number)}</code>\n\nআপনি কি এই নাম্বারটি ডিলিট করতে চান?`,
+            ikb([
+              [btn(`✅ হ্যাঁ, ডিলিট করুন`, { callback_data: `adm_rem_id_ok|${idStr}|${svc}|${gIdx}|${eIdx}|${curPage}`, style: "danger" })],
+              [btn("❌ বাতিল", { callback_data: `adm_rem_e1|${svc}|${gIdx}|${eIdx}|${curPage}`, style: "primary" })],
+            ])
+          );
+        }
+      } else if (data.startsWith("adm_rem_id_ok|")) {
+        const [, idStr, svc, gStr, eStr, pStr = "0"] = data.split("|");
+        const gIdx = parseInt(gStr, 10), eIdx = parseInt(eStr, 10), curPage = parseInt(pStr, 10) || 0;
+        const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
+        const grp = groups[gIdx];
+        const cKey = grp?.items?.[eIdx]?.[0];
         const del = await db.removeNumberById(idStr, svc, cKey || null, ctx);
         if (!cKey) {
           const view = await buildRemoveCountryExtrasView(db, svc, gIdx, platforms, 1, 0, del ? "✅ Number deleted!" : "");
@@ -7739,6 +8060,32 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
         } else {
           const pg = await db.getNumbersPage(svc, cKey, 12, curPage * 12);
+          if (!pg.rows.length) {
+            const view = await buildRemoveCountryNumbersView(db, svc, cKey, gIdx, eIdx, curPage, "⚠️ Page already empty.");
+            await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+          } else {
+            await tg.safeEditMessage(
+              chatId,
+              msgId,
+              `⚠️ <b>Confirm Delete Page Numbers</b>\n\n• <b>Service:</b> ${escapeHtml(svc)}\n• <b>Extra:</b> ${escapeHtml(getCountryButtonLabel(cKey))}\n• <b>Page ${curPage + 1}:</b> <b>${pg.rows.length}</b>টি নাম্বার\n\nআপনি কি এই পেজের সবগুলো (${pg.rows.length}টি) নাম্বার ডিলিট করতে চান?`,
+              ikb([
+                [btn(`✅ হ্যাঁ, ${pg.rows.length}টি ডিলিট করুন`, { callback_data: `adm_rem_pg_ok|${svc}|${gIdx}|${eIdx}|${curPage}`, style: "danger" })],
+                [btn("❌ বাতিল", { callback_data: `adm_rem_e1|${svc}|${gIdx}|${eIdx}|${curPage}`, style: "primary" })],
+              ])
+            );
+          }
+        }
+      } else if (data.startsWith("adm_rem_pg_ok|")) {
+        const [, svc, gStr, eStr, pStr = "0"] = data.split("|");
+        const gIdx = parseInt(gStr, 10), eIdx = parseInt(eStr, 10), curPage = parseInt(pStr, 10) || 0;
+        const groups = getServiceCountryGroups(await db.getCountryCounts(svc));
+        const grp = groups[gIdx];
+        const cKey = grp?.items?.[eIdx]?.[0];
+        if (!cKey) {
+          const view = await buildRemoveCountryExtrasView(db, svc, gIdx, platforms, 1, 0);
+          await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+        } else {
+          const pg = await db.getNumbersPage(svc, cKey, 12, curPage * 12);
           const del = await db.removeNumbersByIds(pg.rows.map((r) => r.id), svc, cKey, ctx);
           const view = await buildRemoveCountryNumbersView(db, svc, cKey, gIdx, eIdx, curPage, `✅ Deleted <b>${del}</b> numbers!`);
           if (view.total <= 0) {
@@ -7753,6 +8100,18 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           }
         }
       } else if (data.startsWith("adm_rem_cty|")) {
+        const [, svc, c] = data.split("|");
+        const cnt = await db.countCountryStock(svc, c);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `⚠️ <b>Confirm Delete Country</b>\n\n• <b>Service:</b> ${escapeHtml(svc)}\n• <b>Country:</b> ${escapeHtml(getCountryButtonLabel(c))}\n• <b>Numbers:</b> <b>${cnt}</b>টি\n\nডিলিট করতে কনফার্ম করুন:`,
+          ikb([
+            [btn(`✅ হ্যাঁ, ডিলিট করুন`, { callback_data: `adm_rem_cty_ok|${svc}|${c}`, style: "danger" })],
+            [btn("❌ বাতিল", { callback_data: `adm_rem_svc|${svc}|0|0`, style: "primary" })],
+          ])
+        );
+      } else if (data.startsWith("adm_rem_cty_ok|")) {
         const [, svc, c] = data.split("|"), rem = await db.removeNumbersByCountry(svc, c, ctx);
         const view = await buildRemoveServiceCountriesView(db, svc, platforms, 0, 0, `✅ Removed <b>${rem}</b> numbers.`);
         await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
@@ -7979,7 +8338,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx, true))) return new Response("OK");
       if (arg.startsWith("d_")) {
         const p = arg.slice(2), idx = p.indexOf("_");
-        if (idx > 0) { await deliverNumbersToUser(db, tg, chatId, null, uid, normalizeServiceName(p.slice(0, idx)), p.slice(idx + 1), walletConfig, platforms, ctx); return new Response("OK"); }
+        if (idx > 0) { await deliverNumbersToUser(db, tg, chatId, null, uid, normalizeServiceName(p.slice(0, idx)), p.slice(idx + 1), walletConfig, platforms, ctx, null, env); return new Response("OK"); }
       }
       await tg.sendMessage(chatId, `${tgEmoji("4918354603281482671", "👋")}ʜᴇʟʟᴏ &amp; ᴡᴇʟᴄᴏᴍᴇ <b>${escapeHtml(name)}</b>${tgEmoji("6192529992501437323", "💌")}\n${tgEmoji("6190485871536384315", "📞")}ɢᴇᴛ ꜰʀᴇᴇ ᴠɪʀᴛᴜᴀʟ ɴᴜᴍʙᴇʀꜱ\n${tgEmoji("6190482250878952084", "⚡️")}ꜰᴀꜱᴛ &amp; ꜱɪᴍᴘʟᴇ ꜱᴍꜱ ꜱᴇʀᴠɪᴄᴇ${tgEmoji("6190447113751504647", "✅")}`, { reply_markup: mainMenuKb(isAdminUser(uid, env, walletConfig), canShowClaimBonus(u, walletConfig), globalThis._appOrigin, uid) });
       return new Response("OK");
@@ -8009,6 +8368,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   // Reply-keyboard buttons
   if (text.includes("𝐆𝐞𝐭 𝐍𝐮𝐦𝐛𝐞𝐫") || text.toUpperCase().includes("GET NUMBER")) {
     if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx))) return new Response("OK");
+    if (!(await ensureMemberNumberApproved(uid, chatId, null, db, tg, env, walletConfig))) return new Response("OK");
     await tg.sendMessage(chatId, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, { reply_markup: servicesKbAvailable(await db.getAllNumbersSummary(), walletConfig, platforms) });
     return new Response("OK");
   }
@@ -8484,15 +8844,20 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.sendMessage(chatId, `❌ Failed to send message to <code>${tUid}</code>.`);
     }
   } else if (pa.action === "adm_bulk_default_limit" && isAdminUser(uid, env, walletConfig)) {
-    const val = parseInt(text.trim(), 10);
+    const parts = text.trim().split(/[\s|,]+/).filter(Boolean);
+    const val = parseInt(parts[0], 10);
+    const hasCd = parts.length >= 2 && !isNaN(parseInt(parts[1], 10));
+    const cdVal = hasCd ? Math.max(0, Math.min(1440, parseInt(parts[1], 10))) : null;
     if (isNaN(val) || val < 1 || val > 5000) {
-      await tg.sendMessage(chatId, "❌ Invalid limit. Enter a positive number (e.g. <code>30</code>) or /cancel.");
+      await tg.sendMessage(chatId, "❌ Invalid format. Enter <code>30</code> or <code>30 10</code> (limit + minutes) or /cancel.");
       return new Response("OK");
     }
     walletConfig.bulk_default_limit = val;
+    if (cdVal !== null) walletConfig.bulk_default_cooldown_mins = cdVal;
+    const finalDefCd = Math.max(0, Number(walletConfig.bulk_default_cooldown_mins || 0));
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
-    await tg.sendMessage(chatId, `✅ Default Bulk Number limit saved to <b>${val}</b>!`, { reply_markup: ikb([[btn("🟢 Back to Bulk Manage", { callback_data: "adm_bulk_settings_menu" })]]) });
+    await tg.sendMessage(chatId, `✅ Default Bulk Number settings updated!\n📦 <b>Default Limit:</b> <b>${val}</b> numbers\n⏱️ <b>Default Cooldown:</b> <b>${finalDefCd > 0 ? `${finalDefCd} min(s)` : "None (0m)"}</b>`, { reply_markup: ikb([[btn("🟢 Back to Bulk Manage", { callback_data: "adm_bulk_settings_menu" })]]) });
   } else if (pa.action === "adm_bulk_req_text" && isAdminUser(uid, env, walletConfig)) {
     walletConfig.bulk_request_prompt = text.trim().toLowerCase() === "reset" ? "" : text.trim();
     await db.saveWalletConfig(walletConfig);
@@ -8513,6 +8878,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     if (!tu) { await tg.sendMessage(chatId, "❌ User not found."); return new Response("OK"); }
     tu.bulk_enabled = true;
     tu.bulk_limit = val;
+    tu.num_approved = true;
     if (cdVal !== null) tu.bulk_cooldown_mins = cdVal;
     const finalCd = Math.max(0, Number(tu.bulk_cooldown_mins || 0));
     await db.saveUser(tu.uid, tu);
@@ -8546,15 +8912,17 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     if (!found.length) await tg.sendMessage(chatId, "❌ No matching user found.");
     else {
       const tu = found[0], stTxt = tu.banned ? "🚫 <b>BANNED</b>" : "🟢 <b>Active</b>";
+      const isNumAppr = Boolean(tu.num_approved) || Boolean(tu.bulk_enabled);
       const kb = ikb([
+        [btn(isNumAppr ? "🚫 Revoke Number Access" : "✅ Approve Member (Numbers)", { callback_data: `adm_user_num_tog|${tu.uid}`, style: isNumAppr ? "danger" : "success" })],
         [btn("➕ Add Balance", { callback_data: `adm_user_bal|add|${tu.uid}`, style: "success" })],
         [btn("➖ Deduct Balance", { callback_data: `adm_user_bal|sub|${tu.uid}`, style: "primary" })],
         [btn("🎁 Set Custom Reward (VIP)", { callback_data: `adm_user_reward|${tu.uid}`, style: "primary" })],
-        [btn(tu.bulk_enabled ? `🟢 Bulk: ON (Limit ${tu.bulk_limit || 0})` : "🔒 Enable Bulk & Set Limit", { callback_data: `adm_user_bulk|${tu.uid}`, style: tu.bulk_enabled ? "success" : "primary" })],
+        [btn(tu.bulk_enabled ? `🟢 Bulk: ON (Limit ${tu.bulk_limit || 0}${tu.bulk_cooldown_mins ? ` / ${tu.bulk_cooldown_mins}m` : ""})` : "🔒 Enable Bulk & Set Limit", { callback_data: `adm_user_bulk|${tu.uid}`, style: tu.bulk_enabled ? "success" : "primary" })],
         [btn("🔄 Reset Balance to ৳0", { callback_data: `adm_user_zero_confirm|${tu.uid}`, style: "danger" })],
         [btn(tu.banned ? "✅ Unban User" : "🚫 Ban User", { callback_data: `adm_user_ban_confirm|${tu.uid}`, style: tu.banned ? "success" : "danger" })],
       ]);
-      await tg.sendMessage(chatId, `<blockquote>👤 <b>User Found</b>\n\n🆔 <b>ID:</b> <code>${tu.uid}</code>\n📛 <b>Name:</b> ${escapeHtml(tu.name)}\n🔗 <b>Username:</b> ${tu.username ? "@" + escapeHtml(tu.username) : "N/A"}\n💰 <b>Balance:</b> <b>৳${Number(tu.balance || 0).toFixed(2)} BDT</b>\n📌 <b>Status:</b> ${stTxt}</blockquote>`, { reply_markup: kb });
+      await tg.sendMessage(chatId, `<blockquote>👤 <b>User Found</b>\n\n🆔 <b>ID:</b> <code>${tu.uid}</code>\n📛 <b>Name:</b> ${escapeHtml(tu.name)}\n🔗 <b>Username:</b> ${tu.username ? "@" + escapeHtml(tu.username) : "N/A"}\n🔑 <b>Number Access:</b> ${isNumAppr ? "🟢 Approved" : "🔒 Needs Approval"}\n💰 <b>Balance:</b> <b>৳${Number(tu.balance || 0).toFixed(2)} BDT</b>\n📌 <b>Status:</b> ${stTxt}</blockquote>`, { reply_markup: kb });
     }
   } else if (pa.action === "adm_lb_set_reward" && isAdminUser(uid, env, walletConfig)) {
     const lb = await db.getLeaderboard();
@@ -8691,7 +9059,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await tg.sendMessage(
       chatId,
       val > 0
-        ? `✅ Leaderboard minimum OTP requirement updated to <b>${val} OTPs/day</b>!\n\n🎯 এখন থেকে মিনিমাম <b>${val}টি OTP</b> আনলে তবেই বোনাস পাবে।`
+        ? `✅ Leaderboard minimum OTP updated to <b>${val} OTPs/day</b>!\n\n🎯 এখন থেকে মিনিমাম <b>${val}টি OTP</b> না হলে লিডারবোর্ডে উঠবে না ও বোনাস পাবে না।`
         : `✅ Leaderboard minimum OTP requirement removed (<b>No Limit</b>).`,
       { reply_markup: ikb([[btn("🎯 Min OTP Settings", { callback_data: "adm_lb_min_otp_menu", style: "primary" }), btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu" })]]) }
     );
@@ -9099,6 +9467,9 @@ export default {
         const walletConfig = await db.getWalletConfig(), platforms = await db.getPlatforms();
         if (!(await ensureMembership(sUid, sUid, null, db, tg, env, walletConfig))) {
           return new Response(JSON.stringify({ ok: true, joined_required: true }), { headers: { "Content-Type": "application/json" } });
+        }
+        if (!(await ensureMemberNumberApproved(sUid, sUid, null, db, tg, env, walletConfig))) {
+          return new Response(JSON.stringify({ ok: true, approval_required: true }), { headers: { "Content-Type": "application/json" } });
         }
         const summary = await db.getAllNumbersSummary();
         await tg.sendMessage(sUid, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.get_number, "📱")} Select a Service</b></blockquote>`, { reply_markup: servicesKbAvailable(summary, walletConfig, platforms) });
