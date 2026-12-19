@@ -823,6 +823,39 @@ function formatNumber(number, countryCode) {
   if (dialCode && clean.startsWith(dialCode)) return `+${clean}`;
   return `+${clean}`;
 }
+function findMatchedServiceRateObj(walletConfig, service) {
+  const sClean = String(service || "").trim().toLowerCase();
+  const svcRates = walletConfig?.service_rates || {};
+  for (const [k, v] of Object.entries(svcRates)) { if (k.toLowerCase() === sClean) return v; }
+  if (sClean) {
+    for (const [k, v] of Object.entries(svcRates)) { if (sClean.includes(k.toLowerCase()) || k.toLowerCase().includes(sClean)) return v; }
+  }
+  return null;
+}
+function lookupCountryRateInMap(cMap, countryCode) {
+  if (!cMap || typeof cMap !== "object") return { found: false, rate: null, key: "" };
+  const cClean = String(countryCode || "").trim().replace(/^\+/, "");
+  const [dialCode] = splitCountryProvider(countryCode);
+  const dClean = String(dialCode || "").trim().replace(/^\+/, "");
+  const candidates = [cClean, dClean, String(countryCode || "").trim()].filter(Boolean);
+  for (const cand of candidates) {
+    if (cand in cMap) return { found: true, rate: Number(cMap[cand]), key: cand };
+    const low = cand.toLowerCase();
+    for (const [k, v] of Object.entries(cMap)) {
+      if (String(k).toLowerCase() === low) return { found: true, rate: Number(v), key: k };
+    }
+  }
+  return { found: false, rate: null, key: "" };
+}
+function getCountryRateInfo(walletConfig, service, countryCode) {
+  const matched = findMatchedServiceRateObj(walletConfig, service);
+  const globalRate = (matched && typeof matched === "object") ? Number(matched.global ?? 0.5) : 0.5;
+  if (matched && typeof matched === "object" && countryCode && countryCode !== "AUTO") {
+    const res = lookupCountryRateInMap(matched.country, countryCode);
+    if (res.found) return { rate: res.rate, isCustom: true, globalRate, matchedKey: res.key };
+  }
+  return { rate: globalRate, isCustom: false, globalRate, matchedKey: "" };
+}
 function getRewardRate(walletConfig, service, countryCode, userData = null) {
   const sClean = String(service || "").trim().toLowerCase();
   // 1. Check VIP / Specific User Custom Service Rate
@@ -835,23 +868,7 @@ function getRewardRate(walletConfig, service, countryCode, userData = null) {
   if (userData?.custom_global_rate !== undefined && userData?.custom_global_rate !== null) {
     return Number(userData.custom_global_rate);
   }
-  const [dialCode] = splitCountryProvider(countryCode);
-  const svcRates = walletConfig.service_rates || {};
-  const cClean = String(countryCode || "").trim().replace(/^\+/, "");
-  const dClean = String(dialCode || "").trim().replace(/^\+/, "");
-  let matched = null;
-  for (const [k, v] of Object.entries(svcRates)) { if (k.toLowerCase() === sClean) { matched = v; break; } }
-  if (!matched && sClean) {
-    for (const [k, v] of Object.entries(svcRates)) { if (sClean.includes(k.toLowerCase()) || k.toLowerCase().includes(sClean)) { matched = v; break; } }
-  }
-  if (matched && typeof matched === "object") {
-    const cMap = matched.country || {};
-    if (cClean in cMap) return Number(cMap[cClean]);
-    if (dClean in cMap) return Number(cMap[dClean]);
-    if (countryCode in cMap) return Number(cMap[countryCode]);
-    return Number(matched.global ?? 0.5);
-  }
-  return 0.5;
+  return getCountryRateInfo(walletConfig, service, countryCode).rate;
 }
 function getCountryNumberLimit(walletConfig, ccode = null) {
   const limits = walletConfig.country_number_limits || {};
@@ -5796,6 +5813,42 @@ async function notifyAllUsersNewStock(db, tg, walletConfig, platforms, service, 
     `🔔 Stock Alert (${escapeHtml(service)} +${addedCount})`
   );
 }
+function buildServiceRateDetailView(svc, walletConfig, platforms) {
+  const matched = findMatchedServiceRateObj(walletConfig, svc) || { global: 0.5, country: {} };
+  const globalRate = Number(matched?.global ?? 0.5);
+  const cEntries = Object.entries(matched?.country || {});
+  const rows = [
+    [btn(`✏️ Set Global Rate (৳${globalRate.toFixed(2)})`, { callback_data: `adm_rate_g|${svc}`, style: "primary" })],
+    [btn("🌍 Add / Set Country Rate", { callback_data: `adm_rate_pc|${svc}`, style: "success" })],
+  ];
+  for (const [ck, rv] of cEntries) {
+    const cLabel = getCountryButtonLabel(ck);
+    rows.push([
+      btn(`${cLabel}: ৳${Number(rv).toFixed(2)}`, { callback_data: `adm_re|${svc}|${ck}`.slice(0, 64), style: "primary" }),
+      btn("🗑️ Reset", { callback_data: `adm_rr|${svc}|${ck}`.slice(0, 64), style: "danger" }),
+    ]);
+  }
+  rows.push([btn("🔙 Back", { callback_data: "adm_rate_settings", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  const cText = cEntries.length
+    ? cEntries.map(([ck, rv]) => `• <b>${escapeHtml(getCountryButtonLabel(ck))}:</b> <code>৳${Number(rv).toFixed(2)}</code>`).join("\n")
+    : "<i>কোনো আলাদা কান্ট্রি রেট সেট করা নেই (সব দেশে Global রেট প্রযোজ্য)।</i>";
+  const text = `💵 <b>${getDefaultServiceNormalIcon(svc, platforms)} ${escapeHtml(svc)} Reward Rates</b>\n\n• <b>Service Global Rate:</b> <code>৳${globalRate.toFixed(2)} BDT</code>\n\n<b>🌍 Custom Country Rates (${cEntries.length}):</b>\n${cText}`;
+  return { text, kb: ikb(rows) };
+}
+async function sendAddNumbersUploadPrompt(tg, chatId, walletConfig, svc, ccode, prov = "", showExtraBtn = false, prefixNote = "") {
+  const isAuto = !ccode || ccode === "AUTO";
+  const cLabel = isAuto ? "Auto-Detect" : getCountryButtonLabel(makeCountryProviderKey(ccode, prov));
+  const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
+  const rateInfo = !isAuto ? getCountryRateInfo(walletConfig, svc, ccode) : null;
+  const rateLine = rateInfo
+    ? `\n💰 <b>Reward Rate:</b> <code>৳${rateInfo.rate.toFixed(2)} BDT</code> ${rateInfo.isCustom ? "(Country Custom ✅)" : "(Service Default)"}`
+    : "";
+  const btns = [];
+  if (!isAuto) btns.push([btn(`💰 Set Country Rate (৳${rateInfo.rate.toFixed(2)})`, { callback_data: `adm_cr|${svc}|${ccode}`.slice(0, 64), style: "success" })]);
+  if (showExtraBtn) btns.push([btn("🏷️ Change Extra", { callback_data: "adm_extra_back", style: "primary" })]);
+  const msg = `${prefixNote ? `${prefixNote}\n\n` : ""}📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(svc)}</b> [<b>${escapeHtml(cLabel)}</b>]:${rateLine}\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`;
+  await tg.sendMessage(chatId, msg, btns.length ? { reply_markup: ikb(btns) } : {});
+}
 async function handleAddedNumbersComplete(db, tg, chatId, uid, u, walletConfig, platforms, service, grouped, added, ctx = null) {
   u.pending_action = null;
   await db.saveUser(uid, u);
@@ -5814,11 +5867,18 @@ async function handleAddedNumbersComplete(db, tg, chatId, uid, u, walletConfig, 
     notifyNote = "Skipped (0 added)";
   }
   const hasMv = Boolean(getMethodVideoEntry(walletConfig, service));
-  await tg.sendMessage(chatId, `✅ Added <b>${added}</b> numbers to <b>${escapeHtml(service)}</b>!\n📹 <b>Method Video:</b> ${hasMv ? "✅ Set" : "<i>Not Set (Optional)</i>"}\n🔔 <b>User Notification:</b> ${notifyNote}`, {
-    reply_markup: ikb([
-      [btn(`📹 ${hasMv ? "Change" : "Add"} ${service} Method Video`, { callback_data: `adm_mv_set|${service}`, style: "primary" })],
-      [btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
-    ]),
+  const cKeys = Object.keys(grouped || {});
+  const singleC = cKeys.length === 1 ? cKeys[0] : "";
+  const rateInfo = singleC ? getCountryRateInfo(walletConfig, service, singleC) : null;
+  const rateLine = rateInfo
+    ? `\n💰 <b>Reward Rate (${escapeHtml(getCountryButtonLabel(singleC))}):</b> <code>৳${rateInfo.rate.toFixed(2)} BDT</code> ${rateInfo.isCustom ? "(Country Custom ✅)" : "(Service Default)"}`
+    : "";
+  const rows = [];
+  if (singleC) rows.push([btn(`💰 Change Rate (${getCountryButtonLabel(singleC)}: ৳${rateInfo.rate.toFixed(2)})`, { callback_data: `adm_cr|${service}|${singleC}`.slice(0, 64), style: "success" })]);
+  rows.push([btn(`📹 ${hasMv ? "Change" : "Add"} ${service} Method Video`, { callback_data: `adm_mv_set|${service}`, style: "primary" })]);
+  rows.push([btn("👑 Admin Panel", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+  await tg.sendMessage(chatId, `✅ Added <b>${added}</b> numbers to <b>${escapeHtml(service)}</b>!${rateLine}\n📹 <b>Method Video:</b> ${hasMv ? "✅ Set" : "<i>Not Set (Optional)</i>"}\n🔔 <b>User Notification:</b> ${notifyNote}`, {
+    reply_markup: ikb(rows),
   });
 }
 async function ensureAdminUserRecord(db, uid, from = {}) {
@@ -8217,8 +8277,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         } else if (key === "AUTO") {
           u.pending_action = { action: "add_numbers_upload", service: ac.svc, provider: ac.prov || "", country: "AUTO" };
           await db.saveUser(uid, u);
-          const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
-          await tg.sendMessage(chatId, `📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(ac.svc)}</b> [Auto-Detect]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`);
+          await sendAddNumbersUploadPrompt(tg, chatId, walletConfig, ac.svc, "AUTO", ac.prov || "", false);
         } else {
           const idx = parseInt(key, 10);
           const item = Array.isArray(ac.typedItems) && !isNaN(idx) ? ac.typedItems[idx] : null;
@@ -8282,9 +8341,20 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const finalProv = chosenExtra ? "" : (ac.prov || "");
         u.pending_action = { action: "add_numbers_upload", service: ac.svc, provider: finalProv, country: finalCountry };
         await db.saveUser(uid, u);
-        const cLabel = getCountryButtonLabel(makeCountryProviderKey(finalCountry, finalProv));
-        const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
-        await tg.sendMessage(chatId, `📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(ac.svc)}</b> [${escapeHtml(cLabel)}]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`, { reply_markup: ikb([[btn("🏷️ Change Extra", { callback_data: "adm_extra_back", style: "primary" })]]) });
+        await sendAddNumbersUploadPrompt(tg, chatId, walletConfig, ac.svc, finalCountry, finalProv, true);
+      } else if (data.startsWith("adm_cr|")) {
+        const [, svc, ccode] = data.split("|");
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const returnToUpload = u.pending_action?.action === "add_numbers_upload";
+        const prov = u.pending_action?.provider || "";
+        const info = getCountryRateInfo(walletConfig, svc, ccode);
+        u.pending_action = { action: "adm_set_cty_rate", service: svc, country: ccode, provider: prov, returnToUpload };
+        await db.saveUser(uid, u);
+        const cLabel = getCountryButtonLabel(makeCountryProviderKey(ccode, prov));
+        await tg.sendMessage(
+          chatId,
+          `💰 <b>Set Country Reward Rate</b>\n\n• <b>Service:</b> ${escapeHtml(svc)}\n• <b>Country:</b> ${escapeHtml(cLabel)}\n• <b>Current Rate:</b> <code>৳${info.rate.toFixed(2)} BDT</code> ${info.isCustom ? "(Custom)" : "(Service Default)"}\n\nনতুন রেট (৳ BDT) লিখে পাঠান (যেমন <code>1.20</code> বা <code>0.80</code>), অথবা সার্ভিসের ডিফল্ট রেটে ফিরে যেতে <code>reset</code> লিখুন:\n\nSend /cancel to abort.`
+        );
       } else if (data.startsWith("adm_add_cty_type|")) {
         const [, svc, prov] = data.split("|"), u = await ensureAdminUserRecord(db, uid, call.from);
         u.pending_action = { action: "adm_add_cty_type", service: svc, provider: prov || "" }; await db.saveUser(uid, u);
@@ -8292,9 +8362,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       } else if (data.startsWith("adm_add_cty|")) {
         const [, svc, prov, ccode] = data.split("|"), u = await ensureAdminUserRecord(db, uid, call.from);
         u.pending_action = { action: "add_numbers_upload", service: svc, provider: prov || "", country: ccode || "AUTO" }; await db.saveUser(uid, u);
-        const cLabel = ccode && ccode !== "AUTO" ? `${getCountryDisplayName(ccode)} (+${ccode})` : "Auto-Detect";
-        const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
-        await tg.sendMessage(chatId, `📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(svc)}</b> [${escapeHtml(cLabel)}]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`);
+        await sendAddNumbersUploadPrompt(tg, chatId, walletConfig, svc, ccode || "AUTO", prov || "", false);
       } else if (data === "adm_remove") {
         const view = await buildRemoveNumbersHomeView(db, platforms);
         await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
@@ -8609,12 +8677,68 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           syncWithdrawNewsChannelPost(db, tg, finalRejected, u, walletConfig, true),
         ]);
       } else if (data === "adm_rate_settings") {
-        const rows = Object.keys(platforms).map((s) => [btn(`${getDefaultServiceNormalIcon(s, platforms)} ${s} (৳${walletConfig.service_rates?.[s]?.global ?? 0.5})`, { callback_data: `adm_rate_svc|${s}` })]);
+        const rows = Object.keys(platforms).map((s) => {
+          const cCnt = Object.keys(findMatchedServiceRateObj(walletConfig, s)?.country || {}).length;
+          const cTag = cCnt > 0 ? ` • ${cCnt} 🌍` : "";
+          return [btn(`${getDefaultServiceNormalIcon(s, platforms)} ${s} (৳${Number(findMatchedServiceRateObj(walletConfig, s)?.global ?? 0.5).toFixed(2)}${cTag})`, { callback_data: `adm_rate_svc|${s}` })];
+        });
         rows.push([btn("🔙 Back", { callback_data: "adm_reward_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-        await tg.safeEditMessage(chatId, msgId, "💵 <b>Select Service:</b>", ikb(rows));
+        await tg.safeEditMessage(chatId, msgId, "💵 <b>Select Service</b>\n\nযেকোনো সার্ভিসে ট্যাপ করে গ্লোবাল রেট বা আলাদা আলাদা কান্ট্রি রেট সেট করুন:", ikb(rows));
       } else if (data.startsWith("adm_rate_svc|")) {
-        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_rate", service: data.split("|")[1] }; await db.saveUser(uid, u); }
-        await tg.sendMessage(chatId, `💵 Enter new BDT rate for <b>${escapeHtml(data.split("|")[1])}</b>:`);
+        const svc = data.slice("adm_rate_svc|".length);
+        const view = buildServiceRateDetailView(svc, walletConfig, platforms);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data.startsWith("adm_rate_g|")) {
+        const svc = data.slice("adm_rate_g|".length);
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_rate", service: svc }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `💵 Enter new Global BDT rate for <b>${escapeHtml(svc)}</b>:\n\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_rate_pc|")) {
+        const svc = data.slice("adm_rate_pc|".length);
+        const [cmap, u] = await Promise.all([db.getCountryCounts(svc), ensureAdminUserRecord(db, uid, call.from)]);
+        const stockedKeys = Object.keys(cmap || {});
+        const savedKeys = getSelectedAdminCountries(walletConfig).map((c) => c.code);
+        const allKeys = [...new Set([...stockedKeys, ...savedKeys])];
+        u.rate_pick_ctx = { svc, codes: allKeys };
+        await db.saveUser(uid, u);
+        const rows = [[btn("✏️ Type Country Name / Code", { callback_data: `adm_rate_tc|${svc}`, style: "success" })]];
+        for (let i = 0; i < allKeys.length && i < 40; i += 2) {
+          rows.push(allKeys.slice(i, i + 2).map((ck, j) => {
+            const idx = i + j;
+            const info = getCountryRateInfo(walletConfig, svc, ck);
+            return btn(`${getCountryButtonLabel(ck)} (৳${info.rate.toFixed(2)})`, { callback_data: `adm_rate_pk|${idx}`, style: info.isCustom ? "success" : "primary" });
+          }));
+        }
+        rows.push([btn("🔙 Back", { callback_data: `adm_rate_svc|${svc}`, icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        await tg.safeEditMessage(chatId, msgId, `🌍 <b>Select Country for ${escapeHtml(svc)} Rate</b>\n\nযেকোনো কান্ট্রিতে ট্যাপ করুন অথবা <b>✏️ Type Country</b> চাপুন:`, ikb(rows));
+      } else if (data.startsWith("adm_rate_pk|")) {
+        const idx = parseInt(data.slice("adm_rate_pk|".length), 10);
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const rc = u.rate_pick_ctx || {};
+        const ck = rc.codes?.[idx];
+        if (!rc.svc || !ck) { await tg.safeEditMessage(chatId, msgId, "⚠️ Session expired.", ikb([[btn("💵 Back", { callback_data: "adm_rate_settings" })]])); return new Response("OK"); }
+        const info = getCountryRateInfo(walletConfig, rc.svc, ck);
+        u.pending_action = { action: "adm_set_cty_rate", service: rc.svc, country: ck, provider: "", returnToUpload: false };
+        await db.saveUser(uid, u);
+        await tg.sendMessage(chatId, `💰 <b>Set Country Rate</b>\n• <b>Service:</b> ${escapeHtml(rc.svc)}\n• <b>Country:</b> ${escapeHtml(getCountryButtonLabel(ck))}\n• <b>Current:</b> <code>৳${info.rate.toFixed(2)} BDT</code>\n\nনতুন রেট (৳ BDT) লিখুন অথবা ডিফল্টে ফিরতে <code>reset</code> লিখুন:\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_rate_tc|")) {
+        const svc = data.slice("adm_rate_tc|".length);
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        u.pending_action = { action: "adm_rate_type_cty", service: svc };
+        await db.saveUser(uid, u);
+        await tg.sendMessage(chatId, `✏️ <b>${escapeHtml(svc)}</b>-এর যে দেশের রেট সেট করতে চান, তার নাম বা কোড লিখুন (যেমন <code>Italy</code>, <code>39</code>, <code>Italy High</code>, বা <code>880</code>):\n\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_re|")) {
+        const [, svc, cKey] = data.split("|");
+        const u = await ensureAdminUserRecord(db, uid, call.from);
+        const info = getCountryRateInfo(walletConfig, svc, cKey);
+        u.pending_action = { action: "adm_set_cty_rate", service: svc, country: cKey, provider: "", returnToUpload: false };
+        await db.saveUser(uid, u);
+        await tg.sendMessage(chatId, `💰 <b>Edit Country Rate</b>\n• <b>Service:</b> ${escapeHtml(svc)}\n• <b>Country:</b> ${escapeHtml(getCountryButtonLabel(cKey))}\n• <b>Current:</b> <code>৳${info.rate.toFixed(2)} BDT</code>\n\nনতুন রেট (৳ BDT) লিখুন অথবা ডিফল্টে ফিরতে <code>reset</code> লিখুন:\nSend /cancel to abort.`);
+      } else if (data.startsWith("adm_rr|")) {
+        const [, svc, cKey] = data.split("|");
+        if (walletConfig.service_rates?.[svc]?.country) delete walletConfig.service_rates[svc].country[cKey];
+        await db.saveWalletConfig(walletConfig);
+        const view = buildServiceRateDetailView(svc, walletConfig, platforms);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
       } else if (data === "adm_announcement") {
         const u = await ensureAdminUserRecord(db, uid, call.from);
         u.pending_action = { action: "adm_announcement" }; await db.saveUser(uid, u);
@@ -8969,9 +9093,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       u.pending_action = { action: "add_numbers_upload", service: pa.service, provider: "", country: finalCountry };
       u.add_num_ctx = { ...(u.add_num_ctx || {}), countryBase: pa.countryBase, extraList: getCountryExtrasList(walletConfig, pa.countryBase) };
       await db.saveUser(uid, u);
-      const cLabel = getCountryButtonLabel(finalCountry);
-      const snTxt = walletConfig.stock_notify_enabled !== false ? "ON ✅ (সব ইউজারের কাছে যাবে)" : "OFF ❌";
-      await tg.sendMessage(chatId, `✅ Extra <b>${escapeHtml(added[0])}</b> সেভ করা হয়েছে!\n\n📤 Upload <b>.xlsx / .csv / .txt</b> or paste numbers for <b>${escapeHtml(pa.service)}</b> [${escapeHtml(cLabel)}]:\n🔔 <b>Auto Notify Users:</b> ${snTxt}\nSend /cancel to abort.`, { reply_markup: ikb([[btn("🏷️ Select Another Extra", { callback_data: "adm_extra_back", style: "primary" })]]) });
+      await sendAddNumbersUploadPrompt(tg, chatId, walletConfig, pa.service, finalCountry, "", true, `✅ Extra <b>${escapeHtml(added[0])}</b> সেভ করা হয়েছে!`);
     } else if (pa.mode === "add_numbers" && pa.service) {
       u.pending_action = null;
       const view = buildCountryExtraPickerView(pa.service, pa.provider || "", pa.countryBase, walletConfig, false);
@@ -9081,7 +9203,61 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       else walletConfig.service_rates[pa.service].global = val;
       await db.saveWalletConfig(walletConfig);
       u.pending_action = null; await db.saveUser(uid, u);
-      await tg.sendMessage(chatId, `✅ Rate for <b>${escapeHtml(pa.service)}</b> set to ৳${val.toFixed(2)}`);
+      await tg.sendMessage(chatId, `✅ Global Rate for <b>${escapeHtml(pa.service)}</b> set to ৳${val.toFixed(2)}`, { reply_markup: ikb([[btn("💵 Service Rate Menu", { callback_data: `adm_rate_svc|${pa.service}`, style: "primary" })]]) });
+    } else {
+      await tg.sendMessage(chatId, "❌ Invalid rate. Enter a valid number (e.g. <code>0.50</code>) or /cancel.");
+    }
+  } else if (pa.action === "adm_rate_type_cty" && isAdminUser(uid, env, walletConfig)) {
+    const qRaw = text.trim();
+    const worldCatalog = getWorldCountriesCatalog(walletConfig);
+    const matches = qRaw.includes("|") ? [] : searchAddCountries(worldCatalog, qRaw);
+    let cKey = matches[0]?.code || "";
+    if (!cKey) {
+      const parsed = parseTypedCountryInput(qRaw, msg.entities);
+      if (parsed.code) cKey = parsed.code;
+    }
+    if (!cKey) {
+      await tg.sendMessage(chatId, "❌ দেশটি খুঁজে পাওয়া যায়নি। দেশের নাম বা কোড লিখুন (যেমন <code>Italy</code> বা <code>39</code> বা <code>39#High</code>) অথবা /cancel দিন।");
+      return new Response("OK");
+    }
+    const info = getCountryRateInfo(walletConfig, pa.service, cKey);
+    u.pending_action = { action: "adm_set_cty_rate", service: pa.service, country: cKey, provider: "", returnToUpload: false };
+    await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `💰 <b>Set Country Rate</b>\n• <b>Service:</b> ${escapeHtml(pa.service)}\n• <b>Country:</b> ${escapeHtml(getCountryButtonLabel(cKey))}\n• <b>Current:</b> <code>৳${info.rate.toFixed(2)} BDT</code>\n\nনতুন রেট (৳ BDT) লিখুন অথবা ডিফল্টে ফিরতে <code>reset</code> লিখুন:\nSend /cancel to abort.`);
+  } else if (pa.action === "adm_set_cty_rate" && isAdminUser(uid, env, walletConfig)) {
+    const svc = pa.service || "", ccode = pa.country || "";
+    if (!svc || !ccode) { u.pending_action = null; await db.saveUser(uid, u); return new Response("OK"); }
+    const low = text.trim().toLowerCase();
+    const isReset = low === "reset" || low === "default";
+    const val = parseFloat(text);
+    if (!isReset && (isNaN(val) || val < 0)) {
+      await tg.sendMessage(chatId, "❌ সঠিক রেট লিখুন (যেমন <code>1.20</code> বা <code>0.75</code>), অথবা <code>reset</code> / /cancel দিন।");
+      return new Response("OK");
+    }
+    if (!walletConfig.service_rates) walletConfig.service_rates = {};
+    if (!walletConfig.service_rates[svc]) walletConfig.service_rates[svc] = { global: 0.5, country: {} };
+    if (!walletConfig.service_rates[svc].country || typeof walletConfig.service_rates[svc].country !== "object") walletConfig.service_rates[svc].country = {};
+    const cClean = String(ccode).trim().replace(/^\+/, "");
+    if (isReset) {
+      delete walletConfig.service_rates[svc].country[ccode];
+      delete walletConfig.service_rates[svc].country[cClean];
+    } else {
+      walletConfig.service_rates[svc].country[cClean] = val;
+    }
+    await db.saveWalletConfig(walletConfig);
+    const cLabel = getCountryButtonLabel(ccode);
+    const note = isReset
+      ? `✅ <b>${escapeHtml(svc)} [${escapeHtml(cLabel)}]</b>-এর কাস্টম রেট রিসেট হয়ে সার্ভিস ডিফল্ট (<code>৳${Number(walletConfig.service_rates[svc].global ?? 0.5).toFixed(2)}</code>) হয়েছে!`
+      : `✅ <b>${escapeHtml(svc)} [${escapeHtml(cLabel)}]</b>-এর রিওয়ার্ড রেট <b>৳${val.toFixed(2)} BDT</b> সেট হয়েছে!`;
+    if (pa.returnToUpload) {
+      u.pending_action = { action: "add_numbers_upload", service: svc, provider: pa.provider || "", country: ccode };
+      await db.saveUser(uid, u);
+      await sendAddNumbersUploadPrompt(tg, chatId, walletConfig, svc, ccode, pa.provider || "", Boolean(u.add_num_ctx?.countryBase), note);
+    } else {
+      u.pending_action = null;
+      await db.saveUser(uid, u);
+      const view = buildServiceRateDetailView(svc, walletConfig, platforms);
+      await tg.sendMessage(chatId, `${note}\n\n${view.text}`, { reply_markup: view.kb });
     }
   } else if (pa.action === "adm_set_ref_pct" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text);
