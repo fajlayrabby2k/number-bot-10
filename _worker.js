@@ -6385,13 +6385,9 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const feedPosts = mainFeed ? getMethodPosts(mainFeed) : [];
         const otherMethods = customList.filter((x) => x?.id && String(x.id) !== "m_main_feed");
         const rows = [
-          [btn("💬 Direct Chat Post (পোস্ট করুন)", { callback_data: "adm_cmv_chat", style: "success" })],
+          [btn(`💬 Direct Chat Post (${feedPosts.length})`, { callback_data: "adm_cmv_chat", style: "success" })],
           [btn("➕ New Named Method (Folder)", { callback_data: "adm_cmv_add", style: "primary" })],
         ];
-        if (feedPosts.length) {
-          rows.push(...buildMethodPostManageRows(mainFeed, 20));
-          rows.push([btn(`📢 Notify Users (${feedPosts.length} Posts)`, { callback_data: "adm_cmv_notify|m_main_feed", style: "success" })]);
-        }
         for (const item of otherMethods) {
           const cnt = getMethodPosts(item).length;
           const badge = cnt > 1 ? ` (${cnt})` : "";
@@ -6408,19 +6404,30 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(
           chatId,
           msgId,
-          `🎬 <b>Method Management</b> (Feed: ${feedPosts.length} • Folders: ${otherMethods.length})\n\n`
-          + `• <b>পোস্ট করতে:</b> উপরে <b>💬 Direct Chat Post</b> চাপুন (ভিডিও, ভয়েস, ছবি, ফাইল, টেক্সট)।\n`
-          + `• <b>দেখতে বা ডিলিট করতে:</b> নিচে আপনার সব পোস্ট তালিকাভুক্ত আছে—নামে ক্লিক করলে প্রিভিউ দেখতে পারবেন আর পাশের <b>🗑️ Delete</b> চাপলে ওই পোস্টটি ডিলিট হয়ে যাবে।`,
+          `🎬 <b>Method Management</b>\n\n`
+          + `• <b>💬 Direct Chat Post:</b> এর ভেতরে ঢুকেই সাধারণ চ্যাটের মতো <b>ভিডিও 🎥, ভয়েস 🎤, ফাইল 📁, ছবি 🖼️, টেক্সট 📝</b> পোস্ট, প্রিভিউ ও ডিলিট করতে পারবেন।\n`
+          + `• <b>সার্ভিস বাটন (নিচে):</b> নির্দিষ্ট সার্ভিসের নাম্বারের সাথে ভিডিও/মেথড সেট করার জন্য।`,
           ikb(rows)
         );
       } else if (data === "adm_cmv_chat") {
-        const u = await db.getUser(uid);
+        const [list, u] = await Promise.all([db.getFreshMethodLibrary(walletConfig), db.getUser(uid)]);
         if (u) { u.pending_action = { action: "adm_cmv_media", methodId: "m_main_feed", title: "🎬 Method Feed" }; await db.saveUser(uid, u); }
-        await tg.sendMessage(
-          chatId,
-          "💬 <b>Method Chat Mode চালু হয়েছে!</b>\n\nএখন সাধারণ চ্যাটের মতো এখানে যা খুশি পোস্ট করুন:\n🎥 <b>ভিডিও</b> • 🎤 <b>ভয়েস</b> • 🎵 <b>অডিও</b>\n📁 <b>ফাইল (APK/ZIP/PDF/TXT)</b> • 🖼️ <b>ছবি</b>\n📝 <b>টেক্সট / কন্টেন্ট</b> • 🔗 <b>লিংক</b>\n\nপোস্ট করা শেষ হলে নিচের Done চাপুন:",
-          { reply_markup: ikb([[btn("✅ Save & Finish", { callback_data: "adm_cmv_done|m_main_feed", style: "success" })]]) }
-        );
+        const mainFeed = list.find((x) => String(x?.id || "") === "m_main_feed");
+        const feedPosts = mainFeed ? getMethodPosts(mainFeed) : [];
+        const chatRows = [];
+        if (feedPosts.length) {
+          chatRows.push(...buildMethodPostManageRows(mainFeed, 25));
+          chatRows.push([btn("▶️ Preview All", { callback_data: "view_method|m_main_feed", style: "primary" }), btn(`📢 Notify Users (${feedPosts.length})`, { callback_data: "adm_cmv_notify|m_main_feed", style: "success" })]);
+          chatRows.push([btn("✅ Save & Finish", { callback_data: "adm_cmv_done|m_main_feed", style: "success" }), btn("🗑️ Clear All", { callback_data: "adm_cmv_del|m_main_feed", style: "danger" })]);
+        } else {
+          chatRows.push([btn("✅ Done", { callback_data: "adm_cmv_done|m_main_feed", style: "primary" })]);
+        }
+        chatRows.push([btn("🔙 Back to Method Menu", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        const chatTxt = `💬 <b>Direct Chat Post (${feedPosts.length}টি পোস্ট)</b>\n\n`
+          + `এখন সরাসরি এখানেই সাধারণ চ্যাটের মতো যা খুশি পাঠান:\n`
+          + `🎥 <b>ভিডিও</b> • 🎤 <b>ভয়েস</b> • 🎵 <b>অডিও</b> • 📁 <b>ফাইল</b> • 🖼️ <b>ছবি</b> • 📝 <b>টেক্সট</b>\n\n`
+          + (feedPosts.length ? `👇 <b>আপনার পোস্টগুলো:</b> (প্রিভিউ দেখতে নামে চাপুন, মুছতে পাশে <b>🗑️ Delete</b> চাপুন)` : `<i>এখনো কোনো পোস্ট দেওয়া হয়নি — এখনই নিচে মেসেজ/ভিডিও পাঠান!</i>`);
+        await tg.safeEditMessage(chatId, msgId, chatTxt, ikb(chatRows));
       } else if (data === "adm_cmv_add") {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_cmv_title" }; await db.saveUser(uid, u); }
         await tg.sendMessage(chatId, "🎬 <b>Add New Method</b>\n\nপ্রথমে মেথডটির <b>নাম/টাইটেল</b> লিখুন (যেমন: <code>Facebook Method #1</code> বা <code>Clone APK + Video</code>):\n\nSend /cancel to abort.");
@@ -6525,7 +6532,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           msgId,
           `⚠️ <b>Delete Method Post?</b>\n\n📂 <b>Method:</b> ${escapeHtml(item.title)}\n📌 <b>Post:</b> ${escapeHtml(formatMethodPostLabel(post, idx))}\n\nআপনি কি নিশ্চিতভাবে এই পোস্টটি ডিলিট করতে চান?`,
           ikb([
-            [btn("✅ হ্যাঁ, ডিলিট করুন", { callback_data: `adm_cmv_pdel_ok|${mId}|${idx}`, style: "danger" }), btn("❌ বাতিল", { callback_data: mId === "m_main_feed" ? "adm_method_videos_menu" : `adm_cmv_view|${mId}`, style: "primary" })],
+            [btn("✅ হ্যাঁ, ডিলিট করুন", { callback_data: `adm_cmv_pdel_ok|${mId}|${idx}`, style: "danger" }), btn("❌ বাতিল", { callback_data: mId === "m_main_feed" ? "adm_cmv_chat" : `adm_cmv_view|${mId}`, style: "primary" })],
           ])
         );
       } else if (data.startsWith("adm_cmv_pdel_ok|")) {
@@ -6544,9 +6551,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
             await db.saveMethodLibrary(list);
           }
         });
-        const backBtns = remaining > 0 && mId !== "m_main_feed"
-          ? [btn("📂 View Folder", { callback_data: `adm_cmv_view|${mId}`, style: "primary" }), btn("🔙 Method Menu", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]
-          : [btn("🔙 Back to Method Menu", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })];
+        const backBtns = mId === "m_main_feed"
+          ? [btn("💬 Back to Direct Chat Post", { callback_data: "adm_cmv_chat", style: "primary" }), btn("🔙 Method Menu", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]
+          : (remaining > 0
+            ? [btn("📂 View Folder", { callback_data: `adm_cmv_view|${mId}`, style: "primary" }), btn("🔙 Method Menu", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]
+            : [btn("🔙 Back to Method Menu", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(chatId, msgId, `🗑️ পোস্ট #${idx + 1} সফলভাবে ডিলিট করা হয়েছে!`, ikb([backBtns]));
       } else if (data.startsWith("adm_cmv_pop|")) {
         const mId = data.slice("adm_cmv_pop|".length);
