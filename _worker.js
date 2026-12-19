@@ -282,9 +282,13 @@ const EMOJI_TO_CUSTOM_TAG = {
 };
 
 const SERVICE_NORM_MAP = {
-  fb: "Facebook", facebook: "Facebook", wa: "WhatsApp", whatsapp: "WhatsApp",
-  g: "Google", google: "Google", tg: "Telegram", telegram: "Telegram",
-  ig: "Instagram", instagram: "Instagram", tt: "Tiktok", tiktok: "Tiktok", imo: "IMO",
+  fb: "Facebook", facebook: "Facebook", meta: "Facebook",
+  wa: "WhatsApp", whatsapp: "WhatsApp", "whatsapp business": "WhatsApp",
+  g: "Google", google: "Google", gmail: "Google", youtube: "Google",
+  tg: "Telegram", telegram: "Telegram",
+  ig: "Instagram", instagram: "Instagram",
+  tt: "Tiktok", tiktok: "Tiktok", "tik tok": "Tiktok", bytedance: "Tiktok",
+  imo: "IMO",
 };
 
 const DEFAULT_SERVICE_NORMAL_ICONS = {
@@ -1080,7 +1084,7 @@ class TelegramAPI {
   async call(method, payload = {}) {
     const post = async (bodyObj) => {
       const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
-      const tmr = ac ? setTimeout(() => ac.abort(), 8000) : null;
+      const tmr = ac ? setTimeout(() => ac.abort(), 4500) : null;
       try {
         const res = await fetch(`${this.baseUrl}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bodyObj), ...(ac ? { signal: ac.signal } : {}) });
         return await res.json().catch(() => ({ ok: false }));
@@ -1133,6 +1137,8 @@ class TelegramAPI {
     let r = await post(cleanPayload);
     if (!r?.ok && (method === "sendMessage" || method === "editMessageText")) {
       const desc = String(r?.description || "").toLowerCase();
+      // Only run formatting fallbacks for HTTP 400 Bad Request (never retry 403/429/network timeouts or unchanged edits)
+      if (Number(r?.error_code) !== 400 || desc.includes("not modified")) return r;
       const kbEmojiIds = [];
       if (cleanPayload?.reply_markup?.inline_keyboard) {
         for (const row of cleanPayload.reply_markup.inline_keyboard) {
@@ -1392,6 +1398,24 @@ class BotDB {
   savePlatforms(p) { return this.setKV("platforms", p); }
   getProviders() { return this.getKV("providers", ["RX SMS"]); }
   saveProviders(p) { return this.setKV("providers", p); }
+  async getMethodLibrary(walletConfig = null) {
+    if (!this._cache.has("method_library")) {
+      const mc = globalThis._methodLibCache;
+      if (mc && (Date.now() - mc.ts < 60000)) this._cache.set("method_library", mc.data);
+    }
+    let list = await this.getKV("method_library", null);
+    if (!Array.isArray(list)) {
+      list = Array.isArray(walletConfig?.custom_method_videos) ? _cloneFast(walletConfig.custom_method_videos) : [];
+    }
+    globalThis._methodLibCache = { ts: Date.now(), data: list };
+    return list;
+  }
+  saveMethodLibrary(list) {
+    const clean = Array.isArray(list) ? list : [];
+    this._cache.set("method_library", clean);
+    globalThis._methodLibCache = { ts: Date.now(), data: clean };
+    return this.setKV("method_library", clean);
+  }
   async getLeaderboard() {
     if (!this._cache.has("leaderboard")) {
       const lc = globalThis._lbKvCache;
@@ -1620,27 +1644,37 @@ class BotDB {
     const h = await this.getKV("traffic_stock_history", {});
     return (h && typeof h === "object" && !Array.isArray(h)) ? h : {};
   }
-  async recordTrafficStock(svc, cKey, count = 0) {
+  async _recordTrafficStockEntries(svc, countEntries = []) {
     const ns = normalizeServiceName(svc || "");
-    const baseC = splitCountryProvider(cKey || "")[0] || String(cKey || "");
-    if (!ns || !baseC) return;
-    const gKey = `${baseC}|${ns}`;
+    if (!ns || !countEntries.length) return;
     const hist = await this.getTrafficHistory();
-    const prev = hist[gKey] || { service: ns, country: baseC, added_count: 0, first_ts: 0, latest_ts: 0 };
     const now = nowTs();
-    hist[gKey] = {
-      service: ns,
-      country: baseC,
-      added_count: Number(prev.added_count || 0) + Math.max(0, Number(count || 0)),
-      first_ts: prev.first_ts ? Math.min(Number(prev.first_ts), now) : now,
-      latest_ts: now,
-    };
+    let changed = false;
+    for (const [cKey, cnt] of countEntries) {
+      const addCnt = Math.max(0, Number(cnt || 0));
+      const baseC = splitCountryProvider(cKey || "")[0] || String(cKey || "");
+      if (!baseC || !addCnt) continue;
+      const gKey = `${baseC}|${ns}`;
+      const prev = hist[gKey] || { service: ns, country: baseC, added_count: 0, first_ts: 0, latest_ts: 0 };
+      hist[gKey] = {
+        service: ns,
+        country: baseC,
+        added_count: Number(prev.added_count || 0) + addCnt,
+        first_ts: prev.first_ts ? Math.min(Number(prev.first_ts), now) : now,
+        latest_ts: now,
+      };
+      changed = true;
+    }
+    if (!changed) return;
     const ks = Object.keys(hist);
     if (ks.length > 180) {
       ks.sort((a, b) => (hist[b]?.latest_ts || 0) - (hist[a]?.latest_ts || 0));
       for (const dk of ks.slice(180)) delete hist[dk];
     }
     await this.setKV("traffic_stock_history", hist);
+  }
+  async recordTrafficStock(svc, cKey, count = 0) {
+    return this._recordTrafficStockEntries(svc, [[cKey, count]]);
   }
   async addNumbers(svc, cKey, list) {
     if (!list?.length) return 0;
@@ -1654,6 +1688,28 @@ class BotDB {
       }),
     ]);
     return list.length;
+  }
+  async addNumbersGrouped(svc, grouped) {
+    const entries = Object.entries(grouped || {}).filter(([, list]) => Array.isArray(list) && list.length > 0);
+    if (!entries.length) return 0;
+    const stmt = this.d1.prepare("INSERT INTO numbers (service, country_key, number) VALUES (?, ?, ?)");
+    const stmts = [];
+    const counts = [];
+    let total = 0;
+    for (const [cKey, list] of entries) {
+      counts.push([cKey, list.length]);
+      total += list.length;
+      for (const n of list) stmts.push(stmt.bind(svc, cKey, n));
+    }
+    for (let i = 0; i < stmts.length; i += 80) await this.d1.batch(stmts.slice(i, i + 80));
+    await Promise.all([
+      this._recordTrafficStockEntries(svc, counts).catch(() => {}),
+      this._updateNumSummary((sum) => {
+        if (!sum[svc]) sum[svc] = {};
+        for (const [cKey, cnt] of counts) sum[svc][cKey] = Number(sum[svc][cKey] || 0) + cnt;
+      }),
+    ]);
+    return total;
   }
   async removeNumbersByCountry(svc, cKey, ctx = null) {
     const r = await this.d1.prepare("DELETE FROM numbers WHERE service = ? AND country_key = ?").bind(svc, cKey).run();
@@ -1799,7 +1855,7 @@ class BotDB {
     const cleans = [], l6 = [], l4 = [];
     let maskPrefix = "", maskSuffix = "";
     if (hasMask) {
-      const m = rawStr.match(/^(\+?\d+)[^0-9]+(\d+)$/);
+      const m = rawStr.replace(/^\+/, "").match(/^(\d*)[^0-9]+(\d+)$/);
       if (m) {
         maskPrefix = m[1].replace(/[^\d]/g, "");
         maskSuffix = m[2].replace(/[^\d]/g, "");
@@ -1820,13 +1876,19 @@ class BotDB {
       const u = [...new Set(cleans)].slice(0, 30);
       const { results } = await this.d1.prepare(`SELECT * FROM sold WHERE (expires_at IS NULL OR expires_at > ?) AND clean_number IN (${u.map(() => "?").join(",")}) ORDER BY ts DESC`).bind(now, ...u).all();
       for (const r of results || []) map.set(r.id, r);
-      // Fallback ONLY for local-format numbers missing country dial prefix (must match full trailing digits, never partial last_4 collisions)
+      // Fallback ONLY for local-format numbers missing country dial prefix (require >=8 digits and valid dial-prefix boundary)
       if (!map.size && l6.length) {
         const u6 = [...new Set(l6)].slice(0, 20);
         const { results: r6 } = await this.d1.prepare(`SELECT * FROM sold WHERE (expires_at IS NULL OR expires_at > ?) AND last_6 IN (${u6.map(() => "?").join(",")}) ORDER BY ts DESC`).bind(now, ...u6).all();
         for (const r of r6 || []) {
           const sc = String(r.clean_number || "");
-          if (u.some((cand) => cand.length >= 7 && (sc === cand || sc.endsWith(cand) || cand.endsWith(sc)))) {
+          if (u.some((cand) => {
+            if (sc === cand) return true;
+            if (cand.length < 8 || sc.length < 8) return false;
+            if (sc.endsWith(cand)) return Boolean(COUNTRY_MAP[sc.slice(0, sc.length - cand.length)]);
+            if (cand.endsWith(sc)) return Boolean(COUNTRY_MAP[cand.slice(0, cand.length - sc.length)]);
+            return false;
+          })) {
             map.set(r.id, r);
           }
         }
@@ -1835,6 +1897,9 @@ class BotDB {
     }
     if (hasMask) {
       const sfx = maskSuffix || (l4[0] || "");
+      // Require strong prefix+suffix coverage so masked numbers cannot collide on bare last-4 digits
+      const validMask = (!maskPrefix && sfx.length >= 7) || (maskPrefix.length >= 2 && sfx.length >= 3 && (maskPrefix.length + sfx.length) >= 6);
+      if (!validMask) return [];
       if (sfx.length >= 6) {
         const { results } = await this.d1.prepare(`SELECT * FROM sold WHERE (expires_at IS NULL OR expires_at > ?) AND last_6 = ? ORDER BY ts DESC`).bind(now, sfx.slice(-6)).all();
         for (const r of results || []) {
@@ -2003,11 +2068,12 @@ function mainMenuKb(isAdmin = false, showClaimBonus = true, appOrigin = "", uid 
     ],
     [
       { text: "💬 Support", style: "danger" },
+      ...(isAdmin ? [{ text: "👑 Admin Panel", style: "primary" }] : []),
+    ],
+    [
+      { text: "🎬 Method", style: "primary" },
     ],
   ];
-  if (isAdmin) {
-    rows[3].push({ text: "👑 Admin Panel", style: "primary" });
-  }
   return rkb(rows);
 }
 function servicesKbAvailable(summary, walletConfig, platforms) {
@@ -2641,7 +2707,7 @@ function numbersMenuKb(walletConfig = {}) {
     [btn("➕ Add Numbers", { callback_data: "adm_add", style: "success" }), btn("➖ Remove Numbers", { callback_data: "adm_remove", style: "danger" })],
     [btn("🌐 Services (Add/Remove)", { callback_data: "adm_platforms_menu", style: "primary" }), btn("🌍 Manage Countries", { callback_data: "adm_countries_menu", style: "primary" })],
     [btn(`🔢 Numbers / Click: ${numLimit}`, { callback_data: "adm_num_limit_menu", style: "success" }), btn(`⏳ Hold Time: ${holdM}M`, { callback_data: "adm_set_hold_time", style: "primary" })],
-    [btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" }), btn("👥 OTP Group Link", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group, style: "primary" })],
+    [btn("🎬 Method (Video/File/Text)", { callback_data: "adm_method_videos_menu", style: "primary" }), btn("👥 OTP Group Link", { callback_data: "adm_otp_group_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.otp_group, style: "primary" })],
     [btn(`🔔 Stock Notify: ${snOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_stock_notify", style: snOn ? "success" : "danger" }), btn("🧹 Clear All Numbers", { callback_data: "adm_allremove", style: "danger" })],
     [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back, style: "danger" })],
   ]);
@@ -2740,9 +2806,9 @@ async function getUnjoinedChannels(userId, db, tg, env, walletConfig, force = fa
   const req = walletConfig.required_channels !== undefined ? walletConfig.required_channels : DEFAULT_REQUIRED_CHANNELS;
   if (!req?.length) return [];
   const chUpdatedAt = Number(walletConfig.channels_updated_at || 0);
-  if (!force) {
-    const u = await db.getUser(userId);
-    if (u?.joined && u.joined >= chUpdatedAt) return [];
+  const existingUser = await db.getUser(userId);
+  if (existingUser?.joined && existingUser.joined >= chUpdatedAt) {
+    if (!force || (nowTs() - Number(existingUser.joined)) < 120) return [];
   }
   const results = await Promise.all(req.map(async (ch) => {
     const entry = parseChannelEntry(ch);
@@ -2752,11 +2818,11 @@ async function getUnjoinedChannels(userId, db, tg, env, walletConfig, force = fa
     } catch { return ch; }
   }));
   const unjoined = results.filter(Boolean);
-  if (!unjoined.length) {
-    const u = await db.getUser(userId);
-    if (u) {
-      u.joined = nowTs();
-      const sp = db.saveUser(userId, u);
+  if (!unjoined.length && existingUser) {
+    const now = nowTs();
+    if (!existingUser.joined || existingUser.joined < chUpdatedAt || (now - Number(existingUser.joined)) >= 300) {
+      existingUser.joined = now;
+      const sp = db.saveUser(userId, existingUser);
       if (ctx?.waitUntil) ctx.waitUntil(sp); else await sp;
     }
   }
@@ -2778,6 +2844,96 @@ async function ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig, c
   if (msgId) await tg.safeEditMessage(chatId, msgId, prompt, ikb(rows));
   else await tg.sendMessage(chatId, prompt, { reply_markup: ikb(rows) });
   return false;
+}
+
+function getMethodPosts(item = {}) {
+  if (Array.isArray(item?.posts) && item.posts.length) return item.posts;
+  if (item && (item.file_id || item.text || item.url || (item.chat_id && item.message_id))) return [item];
+  return [];
+}
+function methodItemIcon(item = {}) {
+  const posts = getMethodPosts(item);
+  if (posts.length > 1) return "📂";
+  const first = posts[0] || item;
+  if (first.url && /^https?:\/\//i.test(String(first.url))) return "🔗";
+  if (first.type === "document") return "📁";
+  if (first.type === "photo") return "🖼️";
+  if (first.type === "text") return "📝";
+  return "🎥";
+}
+async function sendSingleMethodPost(tg, chatId, post, headerTitle = "") {
+  if (!post) return;
+  const titleHtml = headerTitle ? `<b>${methodItemIcon(post)} ${escapeHtml(headerTitle)}</b>` : "";
+  const capBody = post.caption ? (titleHtml ? `\n\n${escapeHtml(post.caption)}` : escapeHtml(post.caption)) : "";
+  const fullCaption = `${titleHtml}${capBody}`.trim().slice(0, 1020);
+  if (post.type === "text" && post.text) {
+    const raw = String(post.text);
+    const header = titleHtml ? `<blockquote>${titleHtml}</blockquote>\n\n` : "";
+    const maxChunk = 3800;
+    if ((header.length + raw.length) <= 4000) {
+      await tg.sendMessage(chatId, `${header}${escapeHtml(raw)}`);
+    } else {
+      await tg.sendMessage(chatId, `${header}${escapeHtml(raw.slice(0, maxChunk))}`);
+      for (let i = maxChunk; i < raw.length; i += maxChunk) {
+        await tg.sendMessage(chatId, escapeHtml(raw.slice(i, i + maxChunk)));
+      }
+    }
+    return;
+  }
+  if (post.file_id) {
+    const methodMap = { document: ["sendDocument", "document"], photo: ["sendPhoto", "photo"], video: ["sendVideo", "video"] };
+    const [sendM, field] = methodMap[post.type] || ["sendVideo", "video"];
+    const payload = { chat_id: chatId, [field]: post.file_id, ...(fullCaption ? { caption: fullCaption, parse_mode: "HTML" } : {}) };
+    const sr = await tg.call(sendM, payload);
+    if (sr?.ok) return;
+  }
+  if (post.chat_id && post.message_id) {
+    await tg.copyMessage(chatId, post.chat_id, post.message_id);
+    return;
+  }
+  if (post.url) {
+    const lbl = titleHtml || "🔗 <b>Method Link</b>";
+    await tg.sendMessage(chatId, lbl, { reply_markup: ikb([[btn("▶️ Open Link", { url: post.url, style: "primary" })]]) });
+  }
+}
+async function sendMethodItemToChat(tg, chatId, item) {
+  const posts = getMethodPosts(item);
+  if (!posts.length) return;
+  if (posts.length === 1) {
+    await sendSingleMethodPost(tg, chatId, posts[0], item.title || "Method");
+    return;
+  }
+  await tg.sendMessage(chatId, `<blockquote><b>📂 ${escapeHtml(item.title || "Method")} (${posts.length}টি পোস্ট)</b></blockquote>`);
+  for (const post of posts) {
+    await sendSingleMethodPost(tg, chatId, post, "");
+  }
+}
+function buildMethodHubPayload(walletConfig = {}, methodLib = []) {
+  const customList = Array.isArray(methodLib) ? methodLib : [];
+  const svcEnabled = walletConfig?.method_videos_enabled !== false;
+  const svcMap = svcEnabled && walletConfig?.method_videos && typeof walletConfig.method_videos === "object"
+    ? Object.entries(walletConfig.method_videos).filter(([k, u]) => k !== "__default__" && /^https?:\/\//i.test(String(u || "")))
+    : [];
+  const rows = [];
+  for (const item of customList) {
+    if (!item || !item.title) continue;
+    const posts = getMethodPosts(item);
+    if (!posts.length) continue;
+    const ico = methodItemIcon(item);
+    if (posts.length === 1 && posts[0].url && /^https?:\/\//i.test(String(posts[0].url))) {
+      rows.push([btn(`${ico} ${item.title}`, { url: String(posts[0].url), style: "primary" })]);
+    } else if (item.id) {
+      const badge = posts.length > 1 ? ` (${posts.length})` : "";
+      rows.push([btn(`${ico} ${item.title}${badge}`, { callback_data: `view_method|${item.id}`, style: "primary" })]);
+    }
+  }
+  for (const [svc, url] of svcMap) {
+    rows.push([btn(`📹 ${svc} Method`, { url: String(url), style: "success" })]);
+  }
+  if (!rows.length) {
+    return ["🎬 <b>Method Library</b>\n\n📹 <i>বর্তমানে কোনো মেথড (ভিডিও, ফাইল বা টেক্সট) যুক্ত করা হয়নি। অ্যাডমিন নতুন মেথড যোগ করলে এখানে দেখতে পাবেন।</i>", null];
+  }
+  return [`🎬 <b>Method Library (${rows.length})</b>\n\nনিচে থেকে যেকোনো মেথডে ক্লিক করে সরাসরি বটের মধ্যেই ভিডিও, ছবি, ফাইল (ডাউনলোড) বা গাইড দেখুন:`, ikb(rows)];
 }
 
 function getMethodVideoUrl(walletConfig, svc) {
@@ -2829,7 +2985,7 @@ async function deliverNumbersToUser(db, tg, chatId, msgId, uid, svc, ccode, wall
     soldItems.push({ number: fmt, clean_number: fmt.replace(/[^\d]/g, ""), service: svc, country: ccode, user_id: String(uid), ts: now, expires_at: exp });
   }
   const cachedCnt = globalThis._numSummaryCache?.data?.[svc]?.[ccode];
-  let hasMore = Number(cachedCnt || 0) > 0;
+  let hasMore = cachedCnt !== undefined ? Number(cachedCnt || 0) > 0 : null;
   const bgSaveOps = [db.addSoldBatch(soldItems)];
   if (user && (user.service !== svc || user.country !== ccode || (now - Number(user.last_seen || 0)) >= 180)) {
     user.service = svc; user.country = ccode; user.last_seen = now;
@@ -3256,7 +3412,7 @@ async function syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, dayKeys = [])
     const curSvcMap = lb.daily_service_payouts?.[dk] || {};
     const recordedSvcCount = Object.values(curSvcMap).reduce((s, d) => s + Number(d?.otps || 0), 0);
     const recordedPayout = Math.max(0, Number(lb.daily_payouts?.[dk] || 0));
-    if (dk < curTodayKey && recordedSvcCount > 0 && recordedSvcCount >= statCount && recordedPayout > 0) { syncMap.set(dk, nowMs); continue; }
+    if (recordedSvcCount > 0 && recordedSvcCount >= statCount && recordedPayout > 0) { syncMap.set(dk, nowMs); continue; }
     const startSec = Math.floor(Date.parse(`${dk}T00:00:00Z`) / 1000) - 6 * 3600;
     const endSec = startSec + 86400;
     const res = await db.d1.prepare("SELECT country, service, user_id FROM otp_events WHERE inbox = 1 AND ts >= ? AND ts < ?").bind(startSec, endSec).all().catch(() => null);
@@ -3296,9 +3452,29 @@ async function syncDailyOtpPayoutsFromEvents(db, lb, walletConfig, dayKeys = [])
   if (dirty) await db.saveLeaderboard(lb);
   return lb;
 }
-async function getLeaderboardAppData(db, uid, tg = null) {
+async function getLeaderboardAppData(db, uid, tg = null, forceFresh = false) {
   const now = nowTs();
   const curTodayKey = new Date((now + 6 * 3600) * 1000).toISOString().slice(0, 10);
+  const cachedLb = globalThis._lbBoardCache;
+  if (!forceFresh && cachedLb && (Date.now() - cachedLb.ts < 10000) && cachedLb.dayKey === curTodayKey) {
+    const uStr = uid ? String(uid) : "";
+    let meUser = uStr ? (cachedLb.userMap?.get(uStr) || null) : null;
+    if (uStr && !meUser) meUser = await db.getUser(uStr);
+    const cur = getUserCurrency(meUser, cachedLb.walletConfig);
+    return {
+      ...cachedLb.board,
+      currency: cur,
+      me: uid ? {
+        uid: uStr,
+        name: meUser?.name || "User",
+        balance: Number(meUser?.balance || 0),
+        currency: cur,
+        otps: cachedLb.aggStats[uStr] || 0,
+        rank: cachedLb.rankMap.get(uStr) ?? null,
+        tier: calculateUserLevel(cachedLb.lb, uid, cachedLb.board.cycle.cycle_key),
+      } : null,
+    };
+  }
   const payoutCtx = {};
   await checkAndAutoPayoutLeaderboard(db, tg, payoutCtx).catch(() => {});
   let lb = payoutCtx.lb, walletConfig = payoutCtx.walletConfig;
@@ -3333,7 +3509,7 @@ async function getLeaderboardAppData(db, uid, tg = null) {
     : cfg.bonus_pool;
   const minReq = Number(cfg.min_otps_for_bonus || 0);
   const sorted = Object.entries(aggStats)
-    .filter(([, c]) => Number(c || 0) > 0 && (minReq <= 0 || Number(c || 0) >= minReq))
+    .filter(([, c]) => Number(c || 0) > 0)
     .sort((a, b) => b[1] - a[1]);
   const rankMap = new Map();
   sorted.forEach(([uId], idx) => rankMap.set(String(uId), idx + 1));
@@ -3382,7 +3558,7 @@ async function getLeaderboardAppData(db, uid, tg = null) {
     requirements: cfg.requirements,
     top10,
   };
-  globalThis._lbBoardCache = { ts: Date.now(), dayKey: todayKey, lb, walletConfig, aggStats, rankMap, board };
+  globalThis._lbBoardCache = { ts: Date.now(), dayKey: todayKey, lb, walletConfig, aggStats, rankMap, board, userMap };
   const meUser = uid ? (userMap.get(String(uid)) || null) : null;
   const uStr = uid ? String(uid) : "";
   const cur = getUserCurrency(meUser, walletConfig);
@@ -3439,13 +3615,13 @@ async function formatLeaderboardMessage(db, uid, tg = null) {
       : (row.rank <= 5 && minReq > 0 && row.otps < minReq ? ` • 🔒 (${row.otps}/${minReq} OTP)` : "");
     lines.push(`${medals[row.rank - 1] || `#${row.rank}`} <b>#${row.rank} ${escapeHtml(row.name)}</b> — <b>${row.otps} OTPs</b>${bTag}`);
   }
-  if (!data.top10.length) lines.push(minReq > 0 ? `<i>এখনো কেউ মিনিমাম ${minReq} OTP পূর্ণ করেনি।</i>` : "<i>No OTP activity today yet.</i>");
+  if (!data.top10.length) lines.push("<i>No OTP activity today yet.</i>");
   const myOtps = data.me?.otps || 0;
   const rankStr = data.me?.rank ? `#${data.me.rank}` : "Unranked";
   const myEligTxt = minReq > 0
     ? (myOtps >= minReq
-      ? `\n✅ <i>লিডারবোর্ড ও বোনাসের জন্য উপযোগী (${myOtps}/${minReq}+ OTP)</i>`
-      : `\n🔒 <i>লিডারবোর্ডে উঠতে ও বোনাস পেতে আরও <b>${minReq - myOtps}</b>টি OTP লাগবে (মিনিমাম ${minReq})</i>`)
+      ? `\n✅ <i>বোনাসের জন্য উপযোগী (${myOtps}/${minReq}+ OTP)</i>`
+      : `\n🔒 <i>বোনাস পেতে আরও <b>${minReq - myOtps}</b>টি OTP লাগবে (মিনিমাম ${minReq})</i>`)
     : "";
   lines.push(`\n<blockquote>👤 <b>YOUR STATS (${rankStr}):</b> <b>${myOtps} OTPs</b>${myEligTxt}\n<i>Tap "🏆 Leaderboard" below to view the live dashboard!</i></blockquote>`);
   return [premiumizeText(lines.join("\n")), []];
@@ -3737,15 +3913,19 @@ function renderBoard(data){
       const myOtpVal = Number(data.me.otps || 0);
       const myNeed = minReq > 0 ? Math.max(0, minReq - myOtpVal) : 0;
       document.getElementById("stHint").textContent = data.me.rank
-        ? ("Rank #"+data.me.rank+" • "+myOtpVal+" OTP" + (minReq > 0 ? " • ✅ On Board" : ""))
-        : (minReq > 0 ? ("Today: "+myOtpVal+"/"+minReq+" OTP • 🔒 Need "+myNeed+" more to enter") : "0 OTP today • Get 1 OTP to join");
+        ? (minReq > 0
+          ? (myOtpVal >= minReq
+            ? ("Rank #"+data.me.rank+" • "+myOtpVal+" OTP • ✅ Bonus Eligible")
+            : ("Rank #"+data.me.rank+" • 🔒 Need "+myNeed+" more for bonus ("+myOtpVal+"/"+minReq+")"))
+          : ("Rank #"+data.me.rank+" • "+myOtpVal+" OTP"))
+        : (minReq > 0 ? ("Today: "+myOtpVal+"/"+minReq+" OTP • 🔒 Need "+myNeed+" more for bonus") : "0 OTP today • Get 1 OTP to join");
     }
     const top10 = data.top10 || [];
     const podEl = document.getElementById("podium");
     const listEl = document.getElementById("rankList");
     if (!top10.length){
       podEl.innerHTML = "";
-      listEl.innerHTML = '<div class="empty">' + (minReq > 0 ? ('No user reached ' + minReq + '+ OTPs today yet.') : 'No OTP activity today yet.') + '</div>';
+      listEl.innerHTML = '<div class="empty">No OTP activity today yet.</div>';
     } else {
       const order = [top10[1]||null, top10[0]||null, top10[2]||null];
       const cls = ["p2","p1","p3"];
@@ -3878,7 +4058,7 @@ function formatBdDayTag(ts, todayStartUtc) {
   const mos = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   return `${mos[d.getUTCMonth()]} ${d.getUTCDate()}`;
 }
-async function getTrafficAppData(db, walletConfig, platforms) {
+async function getTrafficAppData(db, walletConfig, platforms, ctx = null) {
   const now = nowTs();
   const bdDate = new Date((now + 6 * 3600) * 1000);
   const todayStartBdMs = Date.UTC(bdDate.getUTCFullYear(), bdDate.getUTCMonth(), bdDate.getUTCDate());
@@ -3890,12 +4070,13 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   const liveSpanStart = now - winSec;
   const todaySpan = Math.max(3600, now - todayStartUtc);
   const histSpan = Math.max(3600, now - historyStartUtc);
+  const pastScanCutoff = now - 30 * 86400;
 
   const nowMs = Date.now();
-  let pastData = (globalThis._trafficPastCache && (nowMs - globalThis._trafficPastCache.ts < 600000)) ? globalThis._trafficPastCache : null;
+  let pastData = (globalThis._trafficPastCache && (nowMs - globalThis._trafficPastCache.ts < 1800000)) ? globalThis._trafficPastCache : null;
   if (!pastData) {
     const kvPast = await db.getKV("traffic_past_summary", null);
-    if (kvPast && typeof kvPast === "object" && kvPast.ts && (nowMs - kvPast.ts < 600000)) {
+    if (kvPast && typeof kvPast === "object" && kvPast.ts && (nowMs - kvPast.ts < 1800000)) {
       pastData = kvPast;
       globalThis._trafficPastCache = kvPast;
     }
@@ -3904,8 +4085,8 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   const [evRes, pastQueriesRes, stockHist, summary] = await Promise.all([
     db.d1.prepare("SELECT id, ts, country, service, number FROM otp_events WHERE inbox = 1 AND ts >= ? ORDER BY ts DESC LIMIT 600").bind(historyStartUtc).all().catch(() => ({ results: [] })),
     needPast ? Promise.all([
-      db.d1.prepare("SELECT country, service, COUNT(*) as cnt, MIN(ts) as first_ts, MAX(ts) as latest_ts FROM otp_events WHERE inbox = 1 GROUP BY country, service").all().catch(() => ({ results: [] })),
-      db.d1.prepare("SELECT country, service, COUNT(*) as cnt, MIN(ts) as first_ts, MAX(ts) as latest_ts FROM sold GROUP BY country, service").all().catch(() => ({ results: [] })),
+      db.d1.prepare("SELECT country, service, COUNT(*) as cnt, MIN(ts) as first_ts, MAX(ts) as latest_ts FROM otp_events WHERE inbox = 1 AND ts >= ? GROUP BY country, service").bind(pastScanCutoff).all().catch(() => ({ results: [] })),
+      db.d1.prepare("SELECT country, service, COUNT(*) as cnt, MIN(ts) as first_ts, MAX(ts) as latest_ts FROM sold WHERE ts >= ? GROUP BY country, service").bind(pastScanCutoff).all().catch(() => ({ results: [] })),
     ]) : Promise.resolve(null),
     db.getTrafficHistory().catch(() => ({})),
     db.getAllNumbersSummary(false).catch(() => ({})),
@@ -3919,7 +4100,8 @@ async function getTrafficAppData(db, walletConfig, platforms) {
   if (needPast && pastQueriesRes) {
     pastData = { ts: nowMs, allEv: pastQueriesRes[0]?.results || [], sold: pastQueriesRes[1]?.results || [] };
     globalThis._trafficPastCache = pastData;
-    await db.setKV("traffic_past_summary", pastData).catch(() => {});
+    const kvSaveP = db.setKV("traffic_past_summary", pastData).catch(() => {});
+    if (ctx?.waitUntil) ctx.waitUntil(kvSaveP); else await kvSaveP;
   }
   const allEvRes = { results: pastData?.allEv || [] };
   const soldRes = { results: pastData?.sold || [] };
@@ -5076,7 +5258,18 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
   const cleanNum = rawInput.replace(/[^\d]/g, "");
   if (!cleanNum) return false;
   const codeStr = String(otpCode || "N/A").trim() || "N/A", now = nowTs();
-  const matches = await db.findActiveSoldByCandidates([cleanNum, `+${cleanNum}`], now, rawInput);
+  const rawMatches = await db.findActiveSoldByCandidates([cleanNum, `+${cleanNum}`], now, rawInput);
+  const hasMaskIn = /[*xX#]/.test(rawInput);
+  const matches = rawMatches.filter((r) => {
+    if (String(r.clean_number || "") === cleanNum) return true;
+    if (hasMaskIn || cleanNum.length < 7) return true;
+    const [mDial] = splitCountryProvider(r.country || "");
+    if (/^\d+$/.test(mDial) && !cleanNum.startsWith(mDial)) {
+      const [inDial] = extractCountryCode(cleanNum);
+      if (inDial !== "unknown" && inDial !== mDial) return false;
+    }
+    return true;
+  });
   const normInSvc = service && service !== "Unknown" ? normalizeServiceName(service) : "";
   const exactSvcMatch = normInSvc ? matches.find((r) => normalizeServiceName(r.service) === normInSvc) : null;
   const knownPlatSet = new Set([...Object.keys(platforms || {}), ...Object.values(SERVICE_NORM_MAP)].map((s) => s.toLowerCase()));
@@ -5127,7 +5320,7 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
         codes: prevCodes.slice(-30),
         events: prevEvents.slice(-40),
       };
-      userData.balance = Number(((userData.balance || 0) + rate).toFixed(2));
+      userData.balance = Number(((userData.balance || 0) + rate).toFixed(4));
     }
 
     const [dial] = splitCountryProvider(countryCode);
@@ -5490,7 +5683,7 @@ async function processUploadedNumbers(db, tg, chatId, uid, u, walletConfig, plat
     if (!grouped[ck]) grouped[ck] = [];
     grouped[ck].push(n);
   }
-  for (const [ck, list] of Object.entries(grouped)) added += await db.addNumbers(pa.service, ck, list);
+  added = await db.addNumbersGrouped(pa.service, grouped);
   if (added === 0 && skippedFiltered > 0) {
     u.pending_action = null;
     await db.saveUser(uid, u);
@@ -5508,7 +5701,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   }
   const cbData = update.callback_query?.data || "";
   const msgText = update.message?.text || "";
-  const needSummary = cbData === "get_number" || cbData.startsWith("svc|") || cbData.startsWith("country_list|") || cbData.startsWith("cty|") || cbData.startsWith("refresh|") || cbData === "bulk_menu" || cbData.startsWith("bulk_svc|") || msgText.includes("𝐆𝐞𝐭 𝐍𝐮𝐦𝐛𝐞𝐫") || msgText.toUpperCase().includes("GET NUMBER");
+  const needSummary = cbData === "get_number" || cbData.startsWith("svc|") || cbData.startsWith("country_list|") || cbData.startsWith("cty|") || cbData.startsWith("refresh|") || cbData === "bulk_menu" || cbData.startsWith("bulk_svc|") || cbData === "adm_remove" || cbData.startsWith("adm_rem_") || cbData === "refresh_traffic" || msgText.includes("𝐆𝐞𝐭 𝐍𝐮𝐦𝐛𝐞𝐫") || msgText.toUpperCase().includes("GET NUMBER") || msgText.includes("𝐋𝐢𝐯𝐞 𝐓𝐫𝐚𝐟𝐟𝐢𝐜") || msgText.toUpperCase().includes("LIVE TRAFFIC");
   const actorUid = update.callback_query?.from?.id || update.message?.from?.id || null;
   if (!globalThis._extraIdxReady && ctx?.waitUntil) ctx.waitUntil(db.ensureExtraIndexes());
   await db.preloadCore(actorUid, needSummary);
@@ -5845,11 +6038,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await sendWithdrawAmountPrompt(tg, chatId, msgId, u, m, walletConfig, true);
     } else if (data.startsWith("wd_quick|")) {
       const [, m, valStr] = data.split("|");
-      const u = await db.getUser(uid);
-      if (!u) return new Response("OK");
-      const cur = getUserCurrency(u, walletConfig), rate = getUsdRate(walletConfig);
-      const rawAmt = valStr === "all" ? (cur === "USD" ? Number((Number(u.balance || 0) / rate).toFixed(2)) : Number(Number(u.balance || 0).toFixed(2))) : parseFloat(valStr);
-      await submitWithdrawalRequest(db, tg, env, chatId, uid, u, m, rawAmt, cur, walletConfig, msgId);
+      await withKeyLock(`user:${uid}`, async () => {
+        const u = await db.getFreshUser(uid);
+        if (!u) return;
+        const cur = getUserCurrency(u, walletConfig), rate = getUsdRate(walletConfig);
+        const rawAmt = valStr === "all" ? (cur === "USD" ? Number((Number(u.balance || 0) / rate).toFixed(2)) : Number(Number(u.balance || 0).toFixed(2))) : parseFloat(valStr);
+        await submitWithdrawalRequest(db, tg, env, chatId, uid, u, m, rawAmt, cur, walletConfig, msgId);
+      });
     } else if (data.startsWith("my_wd_history|")) {
       const [, pStr, src] = data.split("|");
       const view = await buildUserWithdrawHistoryView(db, walletConfig, uid, parseInt(pStr, 10) || 0, src || "wallet");
@@ -5888,13 +6083,16 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.safeEditMessage(chatId, msgId, txt, leaderboardViewKb(globalThis._appOrigin, true, uid));
       }
     } else if (data.startsWith("claim_lb|")) {
-      const cid = data.split("|")[1], lb = await db.getLeaderboard(), cl = lb.claims?.[cid];
-      if (cl && String(cl.user_id) === uid && cl.status === "pending" && nowTs() <= (cl.expires_at || 0)) {
-        cl.status = "claimed"; await db.saveLeaderboard(lb);
-        const u = await db.getUser(uid); if (u) { u.balance = Number(((u.balance || 0) + Number(cl.amount || 0)).toFixed(2)); await db.saveUser(uid, u); }
-        const cur = getUserCurrency(u, walletConfig);
-        await tg.sendMessage(chatId, `🎉 Claimed ${fmtDualCurrency(cl.amount, cur, walletConfig)}!`);
-      } else await tg.sendMessage(chatId, "⚠️ Claim unavailable or expired.");
+      const cid = data.split("|")[1];
+      await withKeyLock(`user:${uid}`, async () => {
+        const lb = await db.getFreshLeaderboard(), cl = lb.claims?.[cid];
+        if (cl && String(cl.user_id) === uid && cl.status === "pending" && nowTs() <= (cl.expires_at || 0)) {
+          cl.status = "claimed"; await db.saveLeaderboard(lb);
+          const u = await db.getFreshUser(uid); if (u) { u.balance = Number(((u.balance || 0) + Number(cl.amount || 0)).toFixed(4)); await db.saveUser(uid, u); }
+          const cur = getUserCurrency(u, walletConfig);
+          await tg.sendMessage(chatId, `🎉 Claimed ${fmtDualCurrency(cl.amount, cur, walletConfig)}!`);
+        } else await tg.sendMessage(chatId, "⚠️ Claim unavailable or expired.");
+      });
     } else if (data === "refresh_claim_bonus") {
       const u = await db.getUser(uid);
       await tg.safeEditMessage(chatId, msgId, await formatClaimBonusMessage(db, uid, walletConfig), claimBonusKb(u, walletConfig));
@@ -5904,33 +6102,49 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.sendMessage(chatId, "🔴 Claim Bonus is currently disabled.");
         return new Response("OK");
       }
-      const [u, totalOtpsRaw] = await Promise.all([db.getUser(uid), db.getUserTotalOtps(uid)]);
-      if (!u) return new Response("OK");
-      const totalTiers = cfg.tiers.length;
-      const tierIdx = getUserBonusTier(u);
-      if (tierIdx >= totalTiers) {
-        await tg.safeEditMessage(chatId, msgId, "🏆 <b>বর্তমান সব বোনাস টার্গেট সম্পন্ন!</b>\n\nআপনার সব বোনাস ক্লেইম হয়ে গেছে। নতুন টার্গেট যুক্ত হলে আবার এখানেই দেখতে পাবেন!");
-        return new Response("OK");
-      }
-      const cur = cfg.tiers[tierIdx], uCur = getUserCurrency(u, walletConfig);
-      const totalOtps = Math.max(0, Number(totalOtpsRaw || 0));
-      if (totalOtps < cur.required_otps) {
-        await tg.sendMessage(chatId, `⏳ You need <b>${cur.required_otps - totalOtps}</b> more OTP(s) to claim Target #${tierIdx + 1} (${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)})!`);
-        return new Response("OK");
-      }
-      u.bonus_tier = tierIdx + 1;
-      u.bonus_claimed_otps = cur.required_otps;
-      u.balance = Number(((u.balance || 0) + cur.reward_bdt).toFixed(4));
-      u.bonus_total_earned = Number(((u.bonus_total_earned || 0) + cur.reward_bdt).toFixed(2));
-      await db.saveUser(uid, u);
-      if (u.bonus_tier >= totalTiers) {
-        await tg.safeEditMessage(chatId, msgId, `🎉 <b>Bonus Claimed (Target #${tierIdx + 1})!</b>\n\n💰 <b>Added:</b> +${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)}\n💵 <b>New Balance:</b> ${fmtDualCurrency(u.balance, uCur, walletConfig)}\n\n🏆 <i>বর্তমান টার্গেট সম্পন্ন হয়েছে! নতুন টার্গেট যোগ হলেই আবার ক্লেইম করতে পারবেন।</i>`);
-      } else {
-        await tg.safeEditMessage(chatId, msgId, `🎉 <b>Bonus Claimed (Target #${tierIdx + 1})!</b>\n\n💰 <b>Added:</b> +${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)}\n💵 <b>New Balance:</b> ${fmtDualCurrency(u.balance, uCur, walletConfig)}`, ikb([[btn(`🎯 Next Target (#${u.bonus_tier + 1})`, { callback_data: "refresh_claim_bonus", style: "success" })]]));
-      }
+      await withKeyLock(`bonus:${uid}`, async () => {
+        const [u, totalOtpsRaw] = await Promise.all([db.getFreshUser(uid), db.getUserTotalOtps(uid)]);
+        if (!u) return;
+        const totalTiers = cfg.tiers.length;
+        const tierIdx = getUserBonusTier(u);
+        if (tierIdx >= totalTiers) {
+          await tg.safeEditMessage(chatId, msgId, "🏆 <b>বর্তমান সব বোনাস টার্গেট সম্পন্ন!</b>\n\nআপনার সব বোনাস ক্লেইম হয়ে গেছে। নতুন টার্গেট যুক্ত হলে আবার এখানেই দেখতে পাবেন!");
+          return;
+        }
+        const cur = cfg.tiers[tierIdx], uCur = getUserCurrency(u, walletConfig);
+        const totalOtps = Math.max(0, Number(totalOtpsRaw || 0));
+        if (totalOtps < cur.required_otps) {
+          await tg.sendMessage(chatId, `⏳ You need <b>${cur.required_otps - totalOtps}</b> more OTP(s) to claim Target #${tierIdx + 1} (${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)})!`);
+          return;
+        }
+        u.bonus_tier = tierIdx + 1;
+        u.bonus_claimed_otps = cur.required_otps;
+        u.balance = Number(((u.balance || 0) + cur.reward_bdt).toFixed(4));
+        u.bonus_total_earned = Number(((u.bonus_total_earned || 0) + cur.reward_bdt).toFixed(2));
+        await db.saveUser(uid, u);
+        if (u.bonus_tier >= totalTiers) {
+          await tg.safeEditMessage(chatId, msgId, `🎉 <b>Bonus Claimed (Target #${tierIdx + 1})!</b>\n\n💰 <b>Added:</b> +${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)}\n💵 <b>New Balance:</b> ${fmtDualCurrency(u.balance, uCur, walletConfig)}\n\n🏆 <i>বর্তমান টার্গেট সম্পন্ন হয়েছে! নতুন টার্গেট যোগ হলেই আবার ক্লেইম করতে পারবেন।</i>`);
+        } else {
+          await tg.safeEditMessage(chatId, msgId, `🎉 <b>Bonus Claimed (Target #${tierIdx + 1})!</b>\n\n💰 <b>Added:</b> +${fmtDualCurrency(cur.reward_bdt, uCur, walletConfig)}\n💵 <b>New Balance:</b> ${fmtDualCurrency(u.balance, uCur, walletConfig)}`, ikb([[btn(`🎯 Next Target (#${u.bonus_tier + 1})`, { callback_data: "refresh_claim_bonus", style: "success" })]]));
+        }
+      });
     } else if (data === "start_live_support") {
       const u = await db.getUser(uid); if (u) { u.pending_action = { action: "live_support" }; await db.saveUser(uid, u); }
       await tg.sendMessage(chatId, "💬 Send your message for Admin Support (or /cancel):");
+    } else if (data === "open_method_hub") {
+      if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx))) return new Response("OK");
+      const methodLib = await db.getMethodLibrary(walletConfig);
+      const [mTxt, mKb] = buildMethodHubPayload(walletConfig, methodLib);
+      await tg.sendMessage(chatId, mTxt, mKb ? { reply_markup: mKb } : {});
+    } else if (data.startsWith("view_method|")) {
+      const mId = data.slice("view_method|".length);
+      const customList = await db.getMethodLibrary(walletConfig);
+      const item = customList.find((x) => String(x?.id || "") === mId);
+      if (!item) {
+        await tg.sendMessage(chatId, "⚠️ এই মেথডটি আর পাওয়া যাচ্ছে না।");
+        return new Response("OK");
+      }
+      await sendMethodItemToChat(tg, chatId, item);
     } else if (isAdminUser(uid, env, walletConfig)) {
       if (data === "adm_panel") await tg.safeEditMessage(chatId, msgId, "👑 <b>Admin Control Hub</b>", adminPanelKb(uid, env, walletConfig));
       else if (data === "adm_manage_admins_menu" && isSuperAdmin(uid, env)) {
@@ -5959,7 +6173,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           ikb([
             [btn("🌐 Services (Add/Remove)", { callback_data: "adm_platforms_menu", style: "success" }), btn(`🟢 Bulk Services (${allowedCnt}/${totSvcCnt})`, { callback_data: "adm_bulk_services_menu", style: "primary" })],
             [btn("🎨 Custom Emoji Icons", { callback_data: "adm_plat_icons_quick", style: "primary" }), btn("📦 Manage Providers", { callback_data: "adm_providers_menu" })],
-            [btn(`✨ Custom Emojis: ${ceOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_custom_emojis", style: ceOn ? "success" : "danger" }), btn("📹 Method Videos", { callback_data: "adm_method_videos_menu", style: "primary" })],
+            [btn(`✨ Custom Emojis: ${ceOn ? "ON ✅" : "OFF ❌"}`, { callback_data: "adm_toggle_custom_emojis", style: ceOn ? "success" : "danger" }), btn("🎬 Method (Video/File/Text)", { callback_data: "adm_method_videos_menu", style: "primary" })],
             [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
           ])
         );
@@ -5989,13 +6203,123 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       else if (data === "adm_method_videos_menu") {
         const enabled = walletConfig?.method_videos_enabled !== false;
         const mv = walletConfig?.method_videos || {};
+        const customList = await db.getMethodLibrary(walletConfig);
         const svcs = [...new Set([...Object.keys(platforms || {}), ...Object.keys(mv).filter((k) => k !== "__default__")])];
-        const rows = [[btn(enabled ? "🟢 Method Video: ON" : "🔴 Method Video: OFF", { callback_data: "adm_mv_toggle", style: enabled ? "success" : "danger" })]];
+        const rows = [
+          [btn("➕ Add Method (Video / File / Text)", { callback_data: "adm_cmv_add", style: "success" })],
+          [btn(enabled ? "🟢 Service Links: ON" : "🔴 Service Links: OFF", { callback_data: "adm_mv_toggle", style: enabled ? "success" : "danger" })],
+        ];
+        for (const item of customList) {
+          if (!item?.id) continue;
+          const cnt = getMethodPosts(item).length;
+          const badge = cnt > 1 ? ` (${cnt})` : "";
+          rows.push([btn(`${methodItemIcon(item)} ${item.title}${badge}`, { callback_data: `adm_cmv_view|${item.id}`, style: "primary" })]);
+        }
         for (let i = 0; i < svcs.length; i += 2) {
           rows.push(svcs.slice(i, i + 2).map((s) => btn(`${mv[s] ? "✅" : "📹"} ${s}`, { callback_data: `adm_mv_svc|${s}`, style: mv[s] ? "success" : "primary" })));
         }
-        rows.push([btn("🔙 Back", { callback_data: "adm_menu_platforms", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-        await tg.safeEditMessage(chatId, msgId, `📹 <b>Method Video Links</b>\n\nযেকোনো সার্ভিস সিলেক্ট করে তার <b>Method video</b> লিংক সেট করুন।\n<i>শুধুমাত্র যেসব সার্ভিসে লিংক যোগ করা হবে, কেবল সেই সার্ভিসের নাম্বার নেওয়ার সময় নিচে <code>📹 Service Method video</code> দেখাবে (ডিফল্ট কোনো ভিডিও দেখাবে না)।</i>`, ikb(rows));
+        rows.push([btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        await tg.safeEditMessage(
+          chatId,
+          msgId,
+          `🎬 <b>Method Library (${customList.length})</b>\n\n`
+          + `• সম্পূর্ণ আলাদা স্টোরেজ + Telegram সার্ভারে মিডিয়া (বট একদম সুপার ফাস্ট থাকবে)।\n`
+          + `• প্রতিটি মেথডের ভেতরে একসাথে <b>ভিডিও 🎥, নিচে টেক্সট 📝, ছবি 🖼️ ও ডাউনলোডযোগ্য ফাইল 📁</b> রাখতে পারবেন।`,
+          ikb(rows)
+        );
+      } else if (data === "adm_cmv_add") {
+        const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_cmv_title" }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, "🎬 <b>Add New Method</b>\n\nপ্রথমে মেথডটির <b>নাম/টাইটেল</b> লিখুন (যেমন: <code>Facebook Method #1</code> বা <code>Clone APK + Video</code>):\n\nSend /cancel to abort.");
+      } else if (data === "adm_cmv_done" || data.startsWith("adm_cmv_done|")) {
+        const mId = data.includes("|") ? data.slice("adm_cmv_done|".length) : "";
+        const u = await db.getUser(uid);
+        if (u) { u.pending_action = null; await db.saveUser(uid, u); }
+        const doneRows = [];
+        if (mId) doneRows.push([btn("📢 Notify Users", { callback_data: `adm_cmv_notify|${mId}`, style: "success" })]);
+        doneRows.push([btn("🎬 Method Library", { callback_data: "adm_method_videos_menu", style: "primary" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]);
+        await tg.safeEditMessage(chatId, msgId, "✅ <b>Method Saved!</b>\nইউজাররা এখন মেইন মেনুর একদম নিচে থাকা <b>🎬 Method</b> বাটনে চাপলেই এগুলো দেখতে ও ডাউনলোড করতে পারবে।\n\nচাইলে নিচের <b>📢 Notify Users</b> চাপলে সাথে সাথেই সব ইউজারের ইনবক্সে নোটিফিকেশন চলে যাবে:", ikb(doneRows));
+      } else if (data.startsWith("adm_cmv_notify|")) {
+        const mId = data.slice("adm_cmv_notify|".length);
+        const [list, curU] = await Promise.all([db.getMethodLibrary(walletConfig), db.getUser(uid)]);
+        if (curU?.pending_action?.action === "adm_cmv_media") {
+          curU.pending_action = null;
+          await db.saveUser(uid, curU);
+        }
+        const item = list.find((x) => String(x?.id || "") === mId);
+        if (!item) {
+          await tg.safeEditMessage(chatId, msgId, "⚠️ Method not found.", ikb([[btn("🔙 Back", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+          return new Response("OK");
+        }
+        const posts = getMethodPosts(item);
+        const notifTxt = `🔥 <b>New Method Added!</b>\n\n`
+          + `${methodItemIcon(item)} <b>Method:</b> <b>${escapeHtml(item.title)}</b>\n\n`
+          + `🎥 ভিডিও, ছবি, ফাইল ও টেক্সট গাইড এখন বটেই লাইভ আছে। নিচে ক্লিক করে এখনই দেখে নিন অথবা ফাইল ডাউনলোড করুন!`;
+        const openBtn = (posts.length === 1 && posts[0].url && /^https?:\/\//i.test(String(posts[0].url)))
+          ? btn(`▶️ ${item.title}`, { url: String(posts[0].url), style: "success" })
+          : btn(`👀 ${item.title} দেখুন`, { callback_data: `view_method|${item.id}`, style: "success" });
+        const notifKb = ikb([[openBtn], [btn("🎬 All Methods", { callback_data: "open_method_hub", style: "primary" })]]);
+        const runP = deliverToAllUsers(db, tg, (id) => tg.sendMessage(id, notifTxt, { reply_markup: notifKb }), chatId, `🎬 New Method (${escapeHtml(item.title)})`);
+        if (ctx?.waitUntil) ctx.waitUntil(runP); else await runP;
+        await tg.safeEditMessage(chatId, msgId, `🚀 <b>Notification Sending!</b>\n\n<b>${escapeHtml(item.title)}</b>-এর নোটিফিকেশন সব ইউজারের ইনবক্সে পাঠানো হচ্ছে। পাঠানো শেষ হলে রিপোর্ট চলে আসবে।`, ikb([[btn("📂 View Method", { callback_data: `adm_cmv_view|${item.id}`, style: "primary" }), btn("🎬 Method Library", { callback_data: "adm_method_videos_menu" })]]));
+      } else if (data.startsWith("adm_cmv_addmore|")) {
+        const mId = data.slice("adm_cmv_addmore|".length);
+        const customList = await db.getMethodLibrary(walletConfig);
+        const item = customList.find((x) => String(x?.id || "") === mId);
+        if (!item) {
+          await tg.safeEditMessage(chatId, msgId, "⚠️ Method not found.", ikb([[btn("🔙 Back", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+          return new Response("OK");
+        }
+        const u = await db.getUser(uid);
+        if (u) { u.pending_action = { action: "adm_cmv_media", methodId: item.id, title: item.title }; await db.saveUser(uid, u); }
+        await tg.sendMessage(chatId, `📂 <b>${escapeHtml(item.title)}</b>-এ নতুন পোস্ট যোগ করুন:\n\nএখন পরপর <b>ভিডিও 🎥, ফাইল 📁, ছবি 🖼️, টেক্সট 📝 বা লিংক 🔗</b> পাঠান। শেষ হলে নিচের Done চাপুন:`, { reply_markup: ikb([[btn("✅ Save & Finish", { callback_data: `adm_cmv_done|${item.id}`, style: "success" })]]) });
+      } else if (data.startsWith("adm_cmv_view|")) {
+        const mId = data.slice("adm_cmv_view|".length);
+        const customList = await db.getMethodLibrary(walletConfig);
+        const item = customList.find((x) => String(x?.id || "") === mId);
+        if (!item) {
+          await tg.safeEditMessage(chatId, msgId, "⚠️ Method item not found.", ikb([[btn("🔙 Back", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+          return new Response("OK");
+        }
+        const posts = getMethodPosts(item);
+        const postLines = posts.map((p, idx) => {
+          const ico = methodItemIcon(p);
+          const desc = p.url
+            ? escapeHtml(p.url)
+            : (p.type === "text"
+              ? escapeHtml(String(p.text || "").slice(0, 60)) + (String(p.text || "").length > 60 ? "..." : "")
+              : (p.file_name ? escapeHtml(p.file_name) : escapeHtml(String(p.type || "video").toUpperCase())));
+          return `${idx + 1}. ${ico} ${desc}`;
+        });
+        const kbRows = [
+          [btn("➕ Add Video / File / Text", { callback_data: `adm_cmv_addmore|${item.id}`, style: "success" }), btn("📢 Notify Users", { callback_data: `adm_cmv_notify|${item.id}`, style: "success" })],
+          [btn("▶️ Preview in Bot", { callback_data: `view_method|${item.id}`, style: "primary" })],
+        ];
+        if (posts.length > 1) kbRows.push([btn("↩️ Remove Last Post", { callback_data: `adm_cmv_pop|${item.id}`, style: "danger" })]);
+        kbRows.push([btn("🗑️ Delete Whole Method", { callback_data: `adm_cmv_del|${item.id}`, style: "danger" })]);
+        kbRows.push([btn("🔙 Back", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        await tg.safeEditMessage(chatId, msgId, `${methodItemIcon(item)} <b>${escapeHtml(item.title)}</b> (${posts.length}টি আইটেম)\n\n${postLines.join("\n") || "<i>Empty</i>"}`, ikb(kbRows));
+      } else if (data.startsWith("adm_cmv_pop|")) {
+        const mId = data.slice("adm_cmv_pop|".length);
+        const list = await db.getMethodLibrary(walletConfig);
+        const item = list.find((x) => String(x?.id || "") === mId);
+        if (item) {
+          const posts = getMethodPosts(item);
+          if (posts.length > 1) {
+            posts.pop();
+            item.posts = posts;
+            await db.saveMethodLibrary(list);
+          }
+        }
+        await tg.safeEditMessage(chatId, msgId, "↩️ শেষের পোস্টটি মুছে ফেলা হয়েছে।", ikb([[btn("📂 View Method", { callback_data: `adm_cmv_view|${mId}`, style: "primary" }), btn("🔙 Back", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+      } else if (data.startsWith("adm_cmv_del|")) {
+        const mId = data.slice("adm_cmv_del|".length);
+        const prev = await db.getMethodLibrary(walletConfig);
+        await db.saveMethodLibrary(prev.filter((x) => String(x?.id || "") !== mId));
+        if (Array.isArray(walletConfig?.custom_method_videos)) {
+          walletConfig.custom_method_videos = walletConfig.custom_method_videos.filter((x) => String(x?.id || "") !== mId);
+          await db.saveWalletConfig(walletConfig);
+        }
+        await tg.safeEditMessage(chatId, msgId, "🗑️ Method deleted successfully.", ikb([[btn("🔙 Back to Method Library", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_mv_toggle") {
         walletConfig.method_videos_enabled = walletConfig?.method_videos_enabled === false;
         await db.saveWalletConfig(walletConfig);
@@ -8138,7 +8462,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       let u = await db.getUser(uid);
       const name = [msg.from.first_name, msg.from.last_name].filter(Boolean).join(" ") || msg.from.username || "User";
       if (!u) {
-        u = { uid, name, username: msg.from.username || "", joined: nowTs(), last_seen: nowTs(), balance: 0, referred_by: null, referral_count: 0, referral_earnings: 0, referred_users: [], service: "Facebook", country: "", pending_action: null, wallets: {}, otps: {}, auto_withdraw_history: {} };
+        u = { uid, name, username: msg.from.username || "", joined: 0, last_seen: nowTs(), balance: 0, referred_by: null, referral_count: 0, referral_earnings: 0, referred_users: [], service: "Facebook", country: "", pending_action: null, wallets: {}, otps: {}, auto_withdraw_history: {} };
         if (arg.startsWith("ref_")) {
           const rId = arg.slice(4); const rU = await db.getUser(rId);
           if (rU && rId !== uid) {
@@ -8157,7 +8481,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
         }
       }
-      if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx, true))) return new Response("OK");
+      const forceJoinCheck = !u?.joined || (nowTs() - Number(u.joined || 0)) >= 180;
+      if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx, forceJoinCheck))) return new Response("OK");
       if (arg.startsWith("d_")) {
         const p = arg.slice(2), idx = p.indexOf("_");
         if (idx > 0) { await deliverNumbersToUser(db, tg, chatId, null, uid, normalizeServiceName(p.slice(0, idx)), p.slice(idx + 1), walletConfig, platforms, ctx); return new Response("OK"); }
@@ -8196,8 +8521,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   if (text.includes("𝐋𝐢𝐯𝐞 𝐓𝐫𝐚𝐟𝐟𝐢𝐜") || text.toUpperCase().includes("LIVE TRAFFIC") || text.toLowerCase() === "/traffic") {
     const tStats = await getTrafficStats(db, walletConfig);
     let res = await tg.sendMessage(chatId, tStats, { reply_markup: trafficViewKb(globalThis._appOrigin, false, uid) });
-    if (!res?.ok) res = await tg.sendMessage(chatId, tStats, { reply_markup: trafficViewKb(globalThis._appOrigin, true, uid) });
-    if (!res?.ok) await tg.sendMessage(chatId, tStats);
+    if (!res?.ok && Number(res?.error_code) === 400) res = await tg.sendMessage(chatId, tStats, { reply_markup: trafficViewKb(globalThis._appOrigin, true, uid) });
+    if (!res?.ok && Number(res?.error_code) === 400) await tg.sendMessage(chatId, tStats);
     return new Response("OK");
   }
   if (text.includes("𝐖𝐚𝐥𝐥𝐞𝐭") || text.toUpperCase().includes("WALLET")) {
@@ -8218,8 +8543,8 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   if (text.includes("𝐋𝐞𝐚𝐝𝐞𝐫𝐛𝐨𝐚𝐫𝐝") || text.toUpperCase().includes("LEADERBOARD")) {
     const [t] = await formatLeaderboardMessage(db, uid, tg);
     let res = await tg.sendMessage(chatId, t, { reply_markup: leaderboardViewKb(globalThis._appOrigin, false, uid) });
-    if (!res?.ok) res = await tg.sendMessage(chatId, t, { reply_markup: leaderboardViewKb(globalThis._appOrigin, true, uid) });
-    if (!res?.ok) await tg.sendMessage(chatId, t);
+    if (!res?.ok && Number(res?.error_code) === 400) res = await tg.sendMessage(chatId, t, { reply_markup: leaderboardViewKb(globalThis._appOrigin, true, uid) });
+    if (!res?.ok && Number(res?.error_code) === 400) await tg.sendMessage(chatId, t);
     return new Response("OK");
   }
   if (text.toUpperCase().includes("PROFILE STATUS") || text === "/profile" || text === "/me") {
@@ -8236,6 +8561,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     const supRows = [[supBtn]];
     if (mainChUrl) supRows.push([btn("📢 Main Channel", { url: mainChUrl })]);
     await tg.sendMessage(chatId, `<blockquote><b>${tgEmoji(CUSTOM_EMOJIS.support_pro, "❓")} Help & Support</b></blockquote>`, { reply_markup: ikb(supRows) });
+    return new Response("OK");
+  }
+  if (text.includes("𝐌𝐞𝐭𝐡𝐨𝐝") || text.toUpperCase() === "METHOD" || text === "🎬 Method" || text === "📹 Method" || text.toLowerCase() === "/method") {
+    if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx))) return new Response("OK");
+    const methodLib = await db.getMethodLibrary(walletConfig);
+    const [mTxt, mKb] = buildMethodHubPayload(walletConfig, methodLib);
+    await tg.sendMessage(chatId, mTxt, mKb ? { reply_markup: mKb } : {});
     return new Response("OK");
   }
   if ((text.includes("𝐀𝐝𝐦𝐢𝐧 𝐏𝐚𝐧𝐞𝐥") || text.toUpperCase().includes("ADMIN PANEL")) && isAdminUser(uid, env, walletConfig)) {
@@ -8457,7 +8789,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     }
   } else if (pa.action === "withdraw_amount") {
     const rawAmt = parseFloat(text), cur = pa.currency || getUserCurrency(u, walletConfig);
-    await submitWithdrawalRequest(db, tg, env, chatId, uid, u, pa.method, rawAmt, cur, walletConfig, null);
+    await withKeyLock(`user:${uid}`, async () => {
+      const freshU = await db.getFreshUser(uid);
+      if (freshU) await submitWithdrawalRequest(db, tg, env, chatId, uid, freshU, pa.method, rawAmt, cur, walletConfig, null);
+    });
   } else if (pa.action === "adm_set_rate" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text);
     if (!isNaN(val) && val >= 0) {
@@ -9068,6 +9403,70 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       `✅ Added ${entry.kind === "group" ? "👥 <b>Group</b>" : "📢 <b>Channel</b>"}: <code>${escapeHtml(entry.id)}</code>\n📊 <b>Total Force Join:</b> ${chNow}/2 Channels • ${grpNow}/1 Group${warnNote}\n\nসব নন-অ্যাডমিন ইউজার বট /start করলে এগুলোতে জয়েন না করা পর্যন্ত ঢুকতে পারবে না।`,
       { reply_markup: ikb([[btn("➕ Add Channel", { callback_data: "adm_add_ch_kind|channel", style: "success" }), btn("➕ Add Group", { callback_data: "adm_add_ch_kind|group", style: "success" })], [btn("🔒 Force Join Settings", { callback_data: "adm_channels_menu", style: "primary" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]]) }
     );
+  } else if (pa.action === "adm_cmv_title" && isAdminUser(uid, env, walletConfig)) {
+    const title = text.trim();
+    if (!title || title.length > 60) {
+      await tg.sendMessage(chatId, "❌ ১ থেকে ৬০ অক্ষরের মধ্যে একটি সুন্দর নাম লিখুন (অথবা /cancel):");
+      return new Response("OK");
+    }
+    const newId = `m_${nowTs()}_${Math.floor(Math.random() * 900 + 100)}`;
+    u.pending_action = { action: "adm_cmv_media", methodId: newId, title };
+    await db.saveUser(uid, u);
+    await tg.sendMessage(chatId, `📂 মেথড: <b>${escapeHtml(title)}</b>\n\nএখন একের পর এক যত খুশি মেথড কনটেন্ট পাঠান:\n🎥 <b>ভিডিও</b> (ক্যাপশনসহ/ছাড়া)\n📁 <b>যেকোনো ফাইল</b> (APK, ZIP, PDF, TXT)\n🖼️ <b>ছবি / স্ক্রিনশট</b>\n📝 <b>টেক্সট গাইড / নোট</b>\n🔗 বা <b>লিংক</b> (<code>https://...</code>)\n\nসব পাঠানো হয়ে গেলে নিচের <b>✅ Save &amp; Finish</b> চাপুন অথবা /cancel লিখুন।`);
+  } else if (pa.action === "adm_cmv_media" && isAdminUser(uid, env, walletConfig)) {
+    const title = String(pa.title || "Method");
+    const mId = String(pa.methodId || `m_${nowTs()}_${Math.floor(Math.random() * 900 + 100)}`);
+    const rawText = String(msg.text || msg.caption || "").trim();
+    const post = { id: `p_${nowTs()}_${Math.floor(Math.random() * 900 + 100)}` };
+    if (msg.video?.file_id) {
+      post.type = "video";
+      post.file_id = msg.video.file_id;
+      if (msg.caption) post.caption = String(msg.caption).trim();
+      post.chat_id = String(chatId);
+      post.message_id = msg.message_id;
+    } else if (msg.document?.file_id) {
+      post.type = "document";
+      post.file_id = msg.document.file_id;
+      if (msg.document.file_name) post.file_name = String(msg.document.file_name);
+      if (msg.caption) post.caption = String(msg.caption).trim();
+      post.chat_id = String(chatId);
+      post.message_id = msg.message_id;
+    } else if (Array.isArray(msg.photo) && msg.photo.length) {
+      post.type = "photo";
+      post.file_id = msg.photo[msg.photo.length - 1].file_id;
+      if (msg.caption) post.caption = String(msg.caption).trim();
+      post.chat_id = String(chatId);
+      post.message_id = msg.message_id;
+    } else if (rawText && /^https?:\/\/\S+$/i.test(rawText)) {
+      post.type = "url";
+      post.url = rawText;
+    } else if (rawText) {
+      post.type = "text";
+      post.text = rawText;
+    } else {
+      await tg.sendMessage(chatId, "❌ দয়া করে একটি <b>ভিডিও, ফাইল, ছবি, টেক্সট</b> অথবা <code>https://</code> লিংক পাঠান (অথবা <b>Done</b> / /cancel)।");
+      return new Response("OK");
+    }
+    const list = await db.getMethodLibrary(walletConfig);
+    let target = list.find((x) => String(x?.id || "") === mId);
+    if (!target) {
+      target = { id: mId, title, posts: [] };
+      list.push(target);
+    } else if (!Array.isArray(target.posts)) {
+      target.posts = getMethodPosts(target);
+    }
+    target.posts.push(post);
+    await db.saveMethodLibrary(list);
+    if (pa.methodId !== mId) {
+      u.pending_action = { action: "adm_cmv_media", methodId: mId, title };
+      await db.saveUser(uid, u);
+    }
+    const kindLabels = { video: "🎥 Video", document: "📁 Downloadable File", photo: "🖼️ Photo", text: "📝 Text Guide", url: "🔗 Link" };
+    await tg.sendMessage(
+      chatId,
+      `✅ <b>${escapeHtml(title)}</b>-এ পোস্ট #${target.posts.length} (${kindLabels[post.type] || "Item"}) যুক্ত হয়েছে!\n\nচাইলে এর নিচে আরও <b>টেক্সট, ছবি, ফাইল বা ভিডিও</b> পাঠাতে পারেন — অথবা শেষ করতে <b>✅ Save &amp; Finish</b> চাপুন:`,
+      { reply_markup: ikb([[btn("✅ Save & Finish", { callback_data: `adm_cmv_done|${mId}`, style: "success" }), btn("📢 Notify Users", { callback_data: `adm_cmv_notify|${mId}`, style: "success" })], [btn("▶️ Preview", { callback_data: `view_method|${mId}`, style: "primary" }), btn("🎬 Method Library", { callback_data: "adm_method_videos_menu" })]]) }
+    );
   } else if (pa.action === "adm_set_method_video" && isAdminUser(uid, env, walletConfig)) {
     const link = text.trim();
     if (!/^https?:\/\/\S+$/i.test(link)) {
@@ -9265,7 +9664,7 @@ export default {
           }
         }
         const [walletConfig, platforms] = await Promise.all([db.getWalletConfig(), db.getPlatforms()]);
-        const data = await getTrafficAppData(db, walletConfig, platforms);
+        const data = await getTrafficAppData(db, walletConfig, platforms, ctx);
         const json = JSON.stringify(data);
         if (data?.ok) globalThis._trafficApiCache = { ts: nowMs, json };
         return new Response(json, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
