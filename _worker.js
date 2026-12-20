@@ -2950,16 +2950,21 @@ async function sendSingleMethodPost(tg, chatId, post, headerTitle = "") {
     await tg.sendMessage(chatId, lbl, { reply_markup: ikb([[btn("▶️ Open Link", { url: post.url, style: "primary" })]]) });
   }
 }
-async function sendMethodItemToChat(tg, chatId, item) {
+async function sendMethodItemToChat(tg, chatId, item, showServiceBack = false) {
   const posts = getMethodPosts(item);
   if (!posts.length) return;
   if (posts.length === 1) {
     await sendSingleMethodPost(tg, chatId, posts[0], item.title || "Method");
-    return;
+  } else {
+    await tg.sendMessage(chatId, `<blockquote><b>📂 ${escapeHtml(item.title || "Method")} (${posts.length}টি পোস্ট)</b></blockquote>`);
+    for (const post of posts) {
+      await sendSingleMethodPost(tg, chatId, post, "");
+    }
   }
-  await tg.sendMessage(chatId, `<blockquote><b>📂 ${escapeHtml(item.title || "Method")} (${posts.length}টি পোস্ট)</b></blockquote>`);
-  for (const post of posts) {
-    await sendSingleMethodPost(tg, chatId, post, "");
+  if (showServiceBack) {
+    await tg.sendMessage(chatId, "📌 অন্য সার্ভিসের মেথড দেখতে চাইলে নিচের বাটনে চাপুন:", {
+      reply_markup: ikb([[btn("🔙 Back to Method Services", { callback_data: "open_method_hub", icon_custom_emoji_id: CUSTOM_EMOJIS.back, style: "primary" })]]),
+    });
   }
 }
 function extractMethodPostFromMsg(msg, chatId) {
@@ -3078,54 +3083,49 @@ function buildServiceMethodBtn(walletConfig, svc) {
   }
   return btn(`📹 ${svc} Method video`, { callback_data: `view_svc_method|${svc}`, style: "primary" });
 }
-function buildMethodHubPayload(walletConfig = {}, methodLib = [], isAdmin = false) {
+function buildMethodHubPayload(walletConfig = {}, methodLib = [], isAdmin = false, platforms = {}) {
   const customList = Array.isArray(methodLib) ? methodLib : [];
   const svcEnabled = walletConfig?.method_videos_enabled !== false;
-  const svcMap = svcEnabled && walletConfig?.method_videos && typeof walletConfig.method_videos === "object"
-    ? Object.keys(walletConfig.method_videos).filter((k) => k !== "__default__" && Boolean(getMethodVideoEntry(walletConfig, k)))
-    : [];
   const rows = [];
+  const shownSvcSet = new Set();
   for (const item of customList) {
-    if (!item || !item.title) continue;
+    if (!item || !item.id) continue;
     const posts = getMethodPosts(item);
     if (!posts.length) continue;
-    const ico = methodItemIcon(item);
-    if (posts.length === 1 && posts[0].url && /^https?:\/\//i.test(String(posts[0].url))) {
-      rows.push([btn(`${ico} ${item.title}`, { url: String(posts[0].url), style: "primary" })]);
-    } else if (item.id) {
+    const mId = String(item.id);
+    if (mId.startsWith("svc_")) {
+      const svc = item.service || mId.slice(4);
+      shownSvcSet.add(svc.toLowerCase());
       const badge = posts.length > 1 ? ` (${posts.length})` : "";
-      rows.push([btn(`${ico} ${item.title}${badge}`, { callback_data: `view_method|${item.id}`, style: "primary" })]);
+      const [bTxt, bOpts] = serviceBtnProps(svc, platforms, { callback_data: `view_method|${mId}`, style: "primary" }, badge);
+      rows.push([btn(bTxt, bOpts)]);
+    } else if (posts.length === 1 && posts[0].url && /^https?:\/\//i.test(String(posts[0].url))) {
+      rows.push([btn(`${methodItemIcon(item)} ${item.title || "Method"}`, { url: String(posts[0].url), style: "primary" })]);
+    } else {
+      const badge = posts.length > 1 ? ` (${posts.length})` : "";
+      rows.push([btn(`${methodItemIcon(item)} ${item.title || "Method"}${badge}`, { callback_data: `view_method|${mId}`, style: "primary" })]);
     }
   }
-  for (const svc of svcMap) {
-    const entry = getMethodVideoEntry(walletConfig, svc);
-    if (!entry) continue;
-    rows.push([
-      entry.url && /^https?:\/\//i.test(String(entry.url))
-        ? btn(`📹 ${svc} Method`, { url: String(entry.url), style: "success" })
-        : btn(`${methodItemIcon(entry)} ${svc} Method`, { callback_data: `view_svc_method|${svc}`, style: "success" }),
-    ]);
+  if (svcEnabled && walletConfig?.method_videos && typeof walletConfig.method_videos === "object") {
+    for (const svc of Object.keys(walletConfig.method_videos)) {
+      if (svc === "__default__" || shownSvcSet.has(svc.toLowerCase())) continue;
+      const entry = getMethodVideoEntry(walletConfig, svc);
+      if (!entry) continue;
+      const [bTxt, bOpts] = serviceBtnProps(svc, platforms, entry.url && /^https?:\/\//i.test(String(entry.url)) ? { url: String(entry.url), style: "success" } : { callback_data: `view_svc_method|${svc}`, style: "success" }, " Method");
+      rows.push([btn(bTxt, bOpts)]);
+    }
   }
   const hasContent = rows.length > 0;
   if (isAdmin) rows.push([btn("✏️ Post / Manage Method (Admin)", { callback_data: "adm_method_videos_menu", style: "success" })]);
   if (!hasContent) {
-    return ["🎬 <b>Method</b>\n\n📹 <i>বর্তমানে কোনো মেথড পোস্ট যুক্ত করা হয়নি। অ্যাডমিন পোস্ট যোগ করলে এখানে দেখতে পাবেন।</i>", rows.length ? ikb(rows) : null];
+    return ["🎬 <b>Method</b>\n\n📹 <i>বর্তমানে কোনো সার্ভিসের মেথড যুক্ত করা হয়নি। অ্যাডমিন পোস্ট যোগ করলে এখানে দেখতে পাবেন।</i>", rows.length ? ikb(rows) : null];
   }
-  return [`🎬 <b>Method (${rows.length - (isAdmin ? 1 : 0)})</b>\n\nনিচে থেকে যেকোনো মেথডে ক্লিক করে সরাসরি বটের মধ্যেই ভিডিও, ভয়েস, ছবি, ফাইল (ডাউনলোড) বা গাইড দেখুন:`, ikb(rows)];
+  return [`🎬 <b>Select Service Method (${rows.length - (isAdmin ? 1 : 0)})</b>\n\nআপনি কোন সার্ভিসের মেথড (ভিডিও, ভয়েস, ছবি, ফাইল ও গাইড) দেখতে চান তা নিচ থেকে সিলেক্ট করুন:`, ikb(rows)];
 }
-async function openMethodHubForUser(db, tg, chatId, uid, env, walletConfig) {
+async function openMethodHubForUser(db, tg, chatId, uid, env, walletConfig, platforms = {}) {
   const methodLib = await db.getMethodLibrary(walletConfig);
-  const svcEnabled = walletConfig?.method_videos_enabled !== false;
-  const hasSvcLinks = svcEnabled && Object.keys(walletConfig?.method_videos || {}).some((k) => k !== "__default__" && Boolean(getMethodVideoEntry(walletConfig, k)));
   const isAdm = isAdminUser(uid, env, walletConfig);
-  if (methodLib.length === 1 && methodLib[0]?.id === "m_main_feed" && !hasSvcLinks && getMethodPosts(methodLib[0]).length > 0) {
-    await sendMethodItemToChat(tg, chatId, methodLib[0]);
-    if (isAdm) {
-      await tg.sendMessage(chatId, "👑 <b>Admin Control:</b>", { reply_markup: ikb([[btn("✏️ Post More / Manage Method", { callback_data: "adm_method_videos_menu", style: "success" })]]) });
-    }
-    return;
-  }
-  const [mTxt, mKb] = buildMethodHubPayload(walletConfig, methodLib, isAdm);
+  const [mTxt, mKb] = buildMethodHubPayload(walletConfig, methodLib, isAdm, platforms);
   await tg.sendMessage(chatId, mTxt, mKb ? { reply_markup: mKb } : {});
 }
 
@@ -6359,7 +6359,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.sendMessage(chatId, "💬 Send your message for Admin Support (or /cancel):");
     } else if (data === "open_method_hub") {
       if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx))) return new Response("OK");
-      await openMethodHubForUser(db, tg, chatId, uid, env, walletConfig);
+      await openMethodHubForUser(db, tg, chatId, uid, env, walletConfig, platforms);
     } else if (data.startsWith("view_svc_method|")) {
       const svc = data.slice("view_svc_method|".length);
       const entry = getMethodVideoEntry(walletConfig, svc);
@@ -6376,7 +6376,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await tg.sendMessage(chatId, "⚠️ এই মেথডটি আর পাওয়া যাচ্ছে না।");
         return new Response("OK");
       }
-      await sendMethodItemToChat(tg, chatId, item);
+      await sendMethodItemToChat(tg, chatId, item, true);
     } else if (isAdminUser(uid, env, walletConfig)) {
       if (data === "adm_panel") await tg.safeEditMessage(chatId, msgId, "👑 <b>Admin Control Hub</b>", adminPanelKb(uid, env, walletConfig));
       else if (data === "adm_manage_admins_menu" && isSuperAdmin(uid, env)) {
@@ -6441,34 +6441,64 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           await db.saveUser(uid, curU);
         }
         const svcs = [...new Set([...Object.keys(platforms || {}), ...Object.keys(mv).filter((k) => k !== "__default__")])];
-        const mainFeed = customList.find((x) => String(x?.id || "") === "m_main_feed");
-        const feedPosts = mainFeed ? getMethodPosts(mainFeed) : [];
-        const otherMethods = customList.filter((x) => x?.id && String(x.id) !== "m_main_feed");
-        const rows = [
-          [btn(`💬 Direct Chat Post (${feedPosts.length})`, { callback_data: "adm_cmv_chat", style: "success" })],
-          [btn("➕ New Named Method (Folder)", { callback_data: "adm_cmv_add", style: "primary" })],
-        ];
-        for (const item of otherMethods) {
+        const rows = [];
+        for (let i = 0; i < svcs.length; i += 2) {
+          rows.push(svcs.slice(i, i + 2).map((s) => {
+            const mId = `svc_${s}`;
+            const item = customList.find((x) => String(x?.id || "") === mId);
+            const cnt = item ? getMethodPosts(item).length : 0;
+            const hasAny = cnt > 0 || Boolean(mv[s]);
+            const suffix = cnt > 0 ? ` (${cnt})` : (mv[s] ? " 🔗" : "");
+            const [bTxt, bOpts] = serviceBtnProps(s, platforms, { callback_data: `adm_cmv_svc|${s}`, style: hasAny ? "success" : "primary" }, suffix);
+            return btn(bTxt, bOpts);
+          }));
+        }
+        const legacyItems = customList.filter((x) => x?.id && !String(x.id).startsWith("svc_") && getMethodPosts(x).length > 0);
+        for (const item of legacyItems) {
           const cnt = getMethodPosts(item).length;
-          const badge = cnt > 1 ? ` (${cnt})` : "";
           rows.push([
-            btn(`${methodItemIcon(item)} ${item.title}${badge}`, { callback_data: `adm_cmv_view|${item.id}`, style: "primary" }),
-            btn("🗑️ Delete", { callback_data: `adm_cmv_del|${item.id}`, style: "danger" }),
+            btn(`${methodItemIcon(item)} ${item.title}${cnt > 1 ? ` (${cnt})` : ""}`, { callback_data: item.id === "m_main_feed" ? "adm_cmv_chat" : `adm_cmv_view|${item.id}`, style: "primary" }),
+            btn("🗑️", { callback_data: `adm_cmv_del|${item.id}`, style: "danger" }),
           ]);
         }
-        rows.push([btn(enabled ? "🟢 Number-Page Videos: ON" : "🔴 Number-Page Videos: OFF", { callback_data: "adm_mv_toggle", style: enabled ? "success" : "danger" })]);
-        for (let i = 0; i < svcs.length; i += 2) {
-          rows.push(svcs.slice(i, i + 2).map((s) => btn(`${mv[s] ? "✅" : "📹"} ${s}`, { callback_data: `adm_mv_svc|${s}`, style: mv[s] ? "success" : "primary" })));
-        }
+        rows.push([btn("➕ New Custom Method Folder", { callback_data: "adm_cmv_add", style: "primary" }), btn(enabled ? "🟢 Number Button: ON" : "🔴 Number Button: OFF", { callback_data: "adm_mv_toggle", style: enabled ? "success" : "danger" })]);
         rows.push([btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
         await tg.safeEditMessage(
           chatId,
           msgId,
-          `🎬 <b>Method Management</b>\n\n`
-          + `• <b>💬 Direct Chat Post:</b> এর ভেতরে ঢুকেই সাধারণ চ্যাটের মতো <b>ভিডিও 🎥, ভয়েস 🎤, ফাইল 📁, ছবি 🖼️, টেক্সট 📝</b> পোস্ট, প্রিভিউ ও ডিলিট করতে পারবেন।\n`
-          + `• <b>সার্ভিস বাটন (নিচে):</b> নির্দিষ্ট সার্ভিসের নাম্বারের সাথে ভিডিও/মেথড সেট করার জন্য।`,
+          `🎬 <b>Method Management — Select Service</b>\n\n`
+          + `প্রথমে নিচ থেকে <b>সার্ভিস সিলেক্ট করুন</b> (যেমন Facebook, Telegram, Tiktok):\n`
+          + `• এরপর ওই সার্ভিসের ভেতরে সরাসরি <b>ভিডিও 🎥, টেক্সট 📝, ইমেজ 🖼️, ভয়েস 🎤 ও ফাইল 📁</b> পোস্ট, প্রিভিউ এবং ডিলিট করতে পারবেন।\n`
+          + `• ইউজাররাও <b>🎬 Method</b>-এ গিয়ে সার্ভিস বেছে সেই সার্ভিসের মেথড দেখতে পাবে।`,
           ikb(rows)
         );
+      } else if (data.startsWith("adm_cmv_svc|")) {
+        const svc = data.slice("adm_cmv_svc|".length);
+        const mId = `svc_${svc}`;
+        const [list, u] = await Promise.all([db.getFreshMethodLibrary(walletConfig), db.getUser(uid)]);
+        if (u) {
+          u.pending_action = { action: "adm_cmv_media", methodId: mId, title: `${svc} Method`, service: svc };
+          await db.saveUser(uid, u);
+        }
+        const item = list.find((x) => String(x?.id || "") === mId);
+        const posts = item ? getMethodPosts(item) : [];
+        const hasNumVid = Boolean(getMethodVideoEntry(walletConfig, svc));
+        const rows = [];
+        if (posts.length) {
+          rows.push(...buildMethodPostManageRows(item, 25));
+          rows.push([btn("▶️ Preview All", { callback_data: `view_method|${mId}`, style: "primary" }), btn(`📢 Notify Users (${posts.length})`, { callback_data: `adm_cmv_notify|${mId}`, style: "success" })]);
+          rows.push([btn("✅ Save & Finish", { callback_data: `adm_cmv_done|${mId}`, style: "success" }), btn("🗑️ Clear All", { callback_data: `adm_cmv_del|${mId}`, style: "danger" })]);
+        } else {
+          rows.push([btn("✅ Done", { callback_data: `adm_cmv_done|${mId}`, style: "primary" })]);
+        }
+        rows.push([btn(`📹 Number-Page Video${hasNumVid ? " ✅" : ""}`, { callback_data: `adm_mv_svc|${svc}`, style: hasNumVid ? "success" : "primary" })]);
+        rows.push([btn("🔙 Back to Services", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        const svcHeader = `${getPlatformEmojiHtml(svc, platforms)} <b>${escapeHtml(svc)} Method (${posts.length}টি পোস্ট)</b>`;
+        const txt = `${svcHeader}\n\n`
+          + `এখন সরাসরি এখানে <b>${escapeHtml(svc)}</b>-এর জন্য যা খুশি পাঠান:\n`
+          + `🎥 <b>ভিডিও</b> • 📝 <b>টেক্সট</b> • 🖼️ <b>ইমেজ</b> • 🎤 <b>ভয়েস</b> • 📁 <b>ফাইল</b>\n\n`
+          + (posts.length ? `👇 <b>${escapeHtml(svc)}-এর পোস্টগুলো:</b> (প্রিভিউ দেখতে নামে চাপুন, মুছতে পাশে <b>🗑️ Delete</b> চাপুন)` : `<i>এখনো ${escapeHtml(svc)}-এর জন্য কোনো পোস্ট দেওয়া হয়নি — এখনই নিচে মেসেজ/ভিডিও পাঠান!</i>`);
+        await tg.safeEditMessage(chatId, msgId, txt, ikb(rows));
       } else if (data === "adm_cmv_chat") {
         const [list, u] = await Promise.all([db.getFreshMethodLibrary(walletConfig), db.getUser(uid)]);
         if (u) { u.pending_action = { action: "adm_cmv_media", methodId: "m_main_feed", title: "🎬 Method Feed" }; await db.saveUser(uid, u); }
@@ -6498,12 +6528,17 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const hasPosts = mId && list.some((x) => String(x?.id || "") === mId && getMethodPosts(x).length > 0);
         const doneRows = [];
         if (hasPosts) doneRows.push([btn("📢 Notify Users", { callback_data: `adm_cmv_notify|${mId}`, style: "success" })]);
-        doneRows.push([btn("🎬 Method Library", { callback_data: "adm_method_videos_menu", style: "primary" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]);
+        if (mId.startsWith("svc_")) {
+          const svc = mId.slice(4);
+          doneRows.push([btn(`📂 ${svc} Method`, { callback_data: `adm_cmv_svc|${svc}`, style: "primary" }), btn("🔙 Services", { callback_data: "adm_method_videos_menu" })]);
+        } else {
+          doneRows.push([btn("🎬 Method Services", { callback_data: "adm_method_videos_menu", style: "primary" }), btn("👑 Admin Panel", { callback_data: "adm_panel" })]);
+        }
         await tg.safeEditMessage(
           chatId,
           msgId,
           hasPosts
-            ? "✅ <b>Method Saved!</b>\nইউজাররা এখন মেইন মেনুর <b>🎬 Method</b> বাটনে চাপলেই এগুলো দেখতে ও ডাউনলোড করতে পারবে।\n\nচাইলে নিচের <b>📢 Notify Users</b> চাপলে সাথে সাথেই সব ইউজারের ইনবক্সে নোটিফিকেশন চলে যাবে:"
+            ? "✅ <b>Method Saved!</b>\nইউজাররা এখন <b>🎬 Method</b>-এ গিয়ে এই সার্ভিস সিলেক্ট করলেই ভিডিও, ভয়েস, ছবি, টেক্সট ও ফাইল দেখতে পারবে।\n\nচাইলে নিচের <b>📢 Notify Users</b> চাপলে সাথে সাথেই সব ইউজারের ইনবক্সে নোটিফিকেশন চলে যাবে:"
             : "ℹ️ কোনো পোস্ট যোগ করা হয়নি, তাই মেথড সেভ করা হয়নি।",
           ikb(doneRows)
         );
@@ -6522,14 +6557,15 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const posts = getMethodPosts(item);
         const notifTxt = `🔥 <b>New Method Added!</b>\n\n`
           + `${methodItemIcon(item)} <b>Method:</b> <b>${escapeHtml(item.title)}</b>\n\n`
-          + `🎥 ভিডিও, ছবি, ফাইল ও টেক্সট গাইড এখন বটেই লাইভ আছে। নিচে ক্লিক করে এখনই দেখে নিন অথবা ফাইল ডাউনলোড করুন!`;
+          + `🎥 ভিডিও, ভয়েস, ছবি, ফাইল ও টেক্সট গাইড এখন বটেই লাইভ আছে। নিচে ক্লিক করে এখনই দেখে নিন!`;
         const openBtn = (posts.length === 1 && posts[0].url && /^https?:\/\//i.test(String(posts[0].url)))
           ? btn(`▶️ ${item.title}`, { url: String(posts[0].url), style: "success" })
           : btn(`👀 ${item.title} দেখুন`, { callback_data: `view_method|${item.id}`, style: "success" });
         const notifKb = ikb([[openBtn], [btn("🎬 All Methods", { callback_data: "open_method_hub", style: "primary" })]]);
         const runP = deliverToAllUsers(db, tg, (id) => tg.sendMessage(id, notifTxt, { reply_markup: notifKb }), chatId, `🎬 New Method (${escapeHtml(item.title)})`);
         if (ctx?.waitUntil) ctx.waitUntil(runP); else await runP;
-        await tg.safeEditMessage(chatId, msgId, `🚀 <b>Notification Sending!</b>\n\n<b>${escapeHtml(item.title)}</b>-এর নোটিফিকেশন সব ইউজারের ইনবক্সে পাঠানো হচ্ছে। পাঠানো শেষ হলে রিপোর্ট চলে আসবে।`, ikb([[btn("📂 View Method", { callback_data: `adm_cmv_view|${item.id}`, style: "primary" }), btn("🎬 Method Library", { callback_data: "adm_method_videos_menu" })]]));
+        const viewCb = item.id.startsWith("svc_") ? `adm_cmv_svc|${item.id.slice(4)}` : (item.id === "m_main_feed" ? "adm_cmv_chat" : `adm_cmv_view|${item.id}`);
+        await tg.safeEditMessage(chatId, msgId, `🚀 <b>Notification Sending!</b>\n\n<b>${escapeHtml(item.title)}</b>-এর নোটিফিকেশন সব ইউজারের ইনবক্সে পাঠানো হচ্ছে। পাঠানো শেষ হলে রিপোর্ট চলে আসবে।`, ikb([[btn("📂 View Method", { callback_data: viewCb, style: "primary" }), btn("🎬 Method Services", { callback_data: "adm_method_videos_menu" })]]));
       } else if (data.startsWith("adm_cmv_addmore|")) {
         const mId = data.slice("adm_cmv_addmore|".length);
         const customList = await db.getMethodLibrary(walletConfig);
@@ -6587,12 +6623,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
           await tg.safeEditMessage(chatId, msgId, "⚠️ পোস্টটি পাওয়া যায়নি।", ikb([[btn("🔙 Back", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
           return new Response("OK");
         }
+        const pdelBackCb = mId.startsWith("svc_") ? `adm_cmv_svc|${mId.slice(4)}` : (mId === "m_main_feed" ? "adm_cmv_chat" : `adm_cmv_view|${mId}`);
         await tg.safeEditMessage(
           chatId,
           msgId,
           `⚠️ <b>Delete Method Post?</b>\n\n📂 <b>Method:</b> ${escapeHtml(item.title)}\n📌 <b>Post:</b> ${escapeHtml(formatMethodPostLabel(post, idx))}\n\nআপনি কি নিশ্চিতভাবে এই পোস্টটি ডিলিট করতে চান?`,
           ikb([
-            [btn("✅ হ্যাঁ, ডিলিট করুন", { callback_data: `adm_cmv_pdel_ok|${mId}|${idx}`, style: "danger" }), btn("❌ বাতিল", { callback_data: mId === "m_main_feed" ? "adm_cmv_chat" : `adm_cmv_view|${mId}`, style: "primary" })],
+            [btn("✅ হ্যাঁ, ডিলিট করুন", { callback_data: `adm_cmv_pdel_ok|${mId}|${idx}`, style: "danger" }), btn("❌ বাতিল", { callback_data: pdelBackCb, style: "primary" })],
           ])
         );
       } else if (data.startsWith("adm_cmv_pdel_ok|")) {
@@ -6611,11 +6648,13 @@ async function handleTelegramUpdate(update, env, ctx = null) {
             await db.saveMethodLibrary(list);
           }
         });
-        const backBtns = mId === "m_main_feed"
-          ? [btn("💬 Back to Direct Chat Post", { callback_data: "adm_cmv_chat", style: "primary" }), btn("🔙 Method Menu", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]
-          : (remaining > 0
-            ? [btn("📂 View Folder", { callback_data: `adm_cmv_view|${mId}`, style: "primary" }), btn("🔙 Method Menu", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]
-            : [btn("🔙 Back to Method Menu", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        const backBtns = mId.startsWith("svc_")
+          ? [btn(`📂 Back to ${mId.slice(4)} Method`, { callback_data: `adm_cmv_svc|${mId.slice(4)}`, style: "primary" }), btn("🔙 Services", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]
+          : (mId === "m_main_feed"
+            ? [btn("💬 Back to Direct Chat Post", { callback_data: "adm_cmv_chat", style: "primary" }), btn("🔙 Method Menu", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]
+            : (remaining > 0
+              ? [btn("📂 View Folder", { callback_data: `adm_cmv_view|${mId}`, style: "primary" }), btn("🔙 Method Menu", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]
+              : [btn("🔙 Back to Method Menu", { callback_data: "adm_method_videos_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]));
         await tg.safeEditMessage(chatId, msgId, `🗑️ পোস্ট #${idx + 1} সফলভাবে ডিলিট করা হয়েছে!`, ikb([backBtns]));
       } else if (data.startsWith("adm_cmv_pop|")) {
         const mId = data.slice("adm_cmv_pop|".length);
@@ -8972,7 +9011,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   }
   if (text.includes("𝐌𝐞𝐭𝐡𝐨𝐝") || text.toUpperCase() === "METHOD" || text === "🎬 Method" || text === "📹 Method" || text.toLowerCase() === "/method") {
     if (!(await ensureMembership(uid, chatId, null, db, tg, env, walletConfig, ctx))) return new Response("OK");
-    await openMethodHubForUser(db, tg, chatId, uid, env, walletConfig);
+    await openMethodHubForUser(db, tg, chatId, uid, env, walletConfig, platforms);
     return new Response("OK");
   }
   if ((text.includes("𝐀𝐝𝐦𝐢𝐧 𝐏𝐚𝐧𝐞𝐥") || text.toUpperCase().includes("ADMIN PANEL")) && isAdminUser(uid, env, walletConfig)) {
@@ -9877,6 +9916,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   } else if (pa.action === "adm_cmv_media" && isAdminUser(uid, env, walletConfig)) {
     const title = String(pa.title || "Method");
     const mId = String(pa.methodId || `m_${nowTs()}_${Math.floor(Math.random() * 900 + 100)}`);
+    const svcName = pa.service || (mId.startsWith("svc_") ? mId.slice(4) : "");
     const post = extractMethodPostFromMsg(msg, chatId);
     if (!post) {
       await tg.sendMessage(chatId, "❌ দয়া করে একটি <b>ভিডিও, ভয়েস, অডিও, ফাইল, ছবি, টেক্সট</b> অথবা <code>https://</code> লিংক পাঠান (অথবা <b>Done</b> / /cancel)।");
@@ -9886,24 +9926,26 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       const list = await db.getFreshMethodLibrary(walletConfig);
       let target = list.find((x) => String(x?.id || "") === mId);
       if (!target) {
-        target = { id: mId, title, posts: [] };
+        target = { id: mId, title, ...(svcName ? { service: svcName } : {}), posts: [] };
         list.push(target);
-      } else if (!Array.isArray(target.posts)) {
-        target.posts = getMethodPosts(target);
+      } else {
+        if (svcName && !target.service) target.service = svcName;
+        if (!Array.isArray(target.posts)) target.posts = getMethodPosts(target);
       }
       target.posts.push(post);
       await db.saveMethodLibrary(list);
       return target.posts.length;
     });
     if (pa.methodId !== mId) {
-      u.pending_action = { action: "adm_cmv_media", methodId: mId, title };
+      u.pending_action = { action: "adm_cmv_media", methodId: mId, title, ...(svcName ? { service: svcName } : {}) };
       await db.saveUser(uid, u);
     }
     const kindLabels = { video: "🎥 Video", voice: "🎤 Voice", audio: "🎵 Audio", video_note: "⭕ Video Note", sticker: "✨ Sticker", document: "📁 File", photo: "🖼️ Photo", text: "📝 Text", url: "🔗 Link" };
+    const manageCb = svcName ? `adm_cmv_svc|${svcName}` : (mId === "m_main_feed" ? "adm_cmv_chat" : `adm_cmv_view|${mId}`);
     await tg.sendMessage(
       chatId,
       `✅ <b>${escapeHtml(title)}</b>-এ পোস্ট #${postCount} (${kindLabels[post.type] || "Item"}) যুক্ত হয়েছে!\n\nআরও <b>ভয়েস, ভিডিও, ফাইল, ছবি বা টেক্সট</b> পাঠান অথবা শেষ করতে <b>✅ Save &amp; Finish</b> চাপুন:`,
-      { reply_markup: ikb([[btn("✅ Save & Finish", { callback_data: `adm_cmv_done|${mId}`, style: "success" }), btn("📢 Notify Users", { callback_data: `adm_cmv_notify|${mId}`, style: "success" })], [btn("▶️ Preview", { callback_data: `view_method|${mId}`, style: "primary" }), btn("🎬 Method Menu", { callback_data: "adm_method_videos_menu" })]]) }
+      { reply_markup: ikb([[btn("✅ Save & Finish", { callback_data: `adm_cmv_done|${mId}`, style: "success" }), btn("📢 Notify Users", { callback_data: `adm_cmv_notify|${mId}`, style: "success" })], [btn("▶️ Preview", { callback_data: `view_method|${mId}`, style: "primary" }), btn("📂 Manage Posts", { callback_data: manageCb, style: "primary" })], [btn("🔙 Services", { callback_data: "adm_method_videos_menu" })]]) }
     );
   } else if (pa.action === "adm_set_method_video" && isAdminUser(uid, env, walletConfig)) {
     const svc = pa.service || "";
