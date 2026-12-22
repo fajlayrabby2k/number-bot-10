@@ -1948,7 +1948,9 @@ class BotDB {
     const now = nowTs();
     await this.d1.prepare("UPDATE sold SET expires_at = ? WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?)").bind(now - 1, String(uid), now).run();
   }
-  async findActiveSoldByCandidates(cands, now, rawInput = "") {
+  async findActiveSoldByCandidates(cands, now, rawInput = "", includeExpired = false) {
+    const expClause = includeExpired ? "1=1" : "(expires_at IS NULL OR expires_at > ?)";
+    const expBind = includeExpired ? [] : [now];
     const rawStr = String(rawInput || "").trim();
     const hasMask = /[*xX#]/.test(rawStr);
     const cleans = [], l6 = [], l4 = [];
@@ -1973,12 +1975,12 @@ class BotDB {
     const map = new Map();
     if (!hasMask && cleans.length) {
       const u = [...new Set(cleans)].slice(0, 30);
-      const { results } = await this.d1.prepare(`SELECT * FROM sold WHERE (expires_at IS NULL OR expires_at > ?) AND clean_number IN (${u.map(() => "?").join(",")}) ORDER BY ts DESC`).bind(now, ...u).all();
+      const { results } = await this.d1.prepare(`SELECT * FROM sold WHERE ${expClause} AND clean_number IN (${u.map(() => "?").join(",")}) ORDER BY ts DESC`).bind(...expBind, ...u).all();
       for (const r of results || []) map.set(r.id, r);
       // Fallback ONLY for local-format numbers missing country dial prefix (require >=8 digits and valid dial-prefix boundary)
       if (!map.size && l6.length) {
         const u6 = [...new Set(l6)].slice(0, 20);
-        const { results: r6 } = await this.d1.prepare(`SELECT * FROM sold WHERE (expires_at IS NULL OR expires_at > ?) AND last_6 IN (${u6.map(() => "?").join(",")}) ORDER BY ts DESC`).bind(now, ...u6).all();
+        const { results: r6 } = await this.d1.prepare(`SELECT * FROM sold WHERE ${expClause} AND last_6 IN (${u6.map(() => "?").join(",")}) ORDER BY ts DESC`).bind(...expBind, ...u6).all();
         for (const r of r6 || []) {
           const sc = String(r.clean_number || "");
           if (u.some((cand) => {
@@ -2000,14 +2002,14 @@ class BotDB {
       const validMask = (!maskPrefix && sfx.length >= 7) || (maskPrefix.length >= 2 && sfx.length >= 3 && (maskPrefix.length + sfx.length) >= 6);
       if (!validMask) return [];
       if (sfx.length >= 6) {
-        const { results } = await this.d1.prepare(`SELECT * FROM sold WHERE (expires_at IS NULL OR expires_at > ?) AND last_6 = ? ORDER BY ts DESC`).bind(now, sfx.slice(-6)).all();
+        const { results } = await this.d1.prepare(`SELECT * FROM sold WHERE ${expClause} AND last_6 = ? ORDER BY ts DESC`).bind(...expBind, sfx.slice(-6)).all();
         for (const r of results || []) {
           const sc = String(r.clean_number || "");
           if ((!maskPrefix || sc.startsWith(maskPrefix)) && sc.endsWith(sfx)) map.set(r.id, r);
         }
       }
       if (!map.size && sfx.length >= 4) {
-        const { results } = await this.d1.prepare(`SELECT * FROM sold WHERE (expires_at IS NULL OR expires_at > ?) AND last_4 = ? ORDER BY ts DESC`).bind(now, sfx.slice(-4)).all();
+        const { results } = await this.d1.prepare(`SELECT * FROM sold WHERE ${expClause} AND last_4 = ? ORDER BY ts DESC`).bind(...expBind, sfx.slice(-4)).all();
         for (const r of results || []) {
           const sc = String(r.clean_number || "");
           if ((!maskPrefix || sc.startsWith(maskPrefix)) && sc.endsWith(sfx)) map.set(r.id, r);
@@ -2016,7 +2018,7 @@ class BotDB {
     }
     return [...map.values()];
   }
-  cleanupExpiredSold() { globalThis._activeLast4Cache = null; const c = nowTs() - 7200; return this.d1.prepare("DELETE FROM sold WHERE expires_at IS NOT NULL AND expires_at < ? AND ts < ?").bind(c, c).run(); }
+  cleanupExpiredSold() { globalThis._activeLast4Cache = null; const c = nowTs() - 86400; return this.d1.prepare("DELETE FROM sold WHERE expires_at IS NOT NULL AND expires_at < ? AND ts < ?").bind(c, c).run(); }
 
   addOtpEvent(ev) {
     return this.d1.prepare("INSERT INTO otp_events (ts, country, service, user_id, inbox, number, code, sms, digits, lang, duplicate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
@@ -2033,12 +2035,28 @@ class BotDB {
     const lockRes = await this.d1.prepare("INSERT OR IGNORE INTO seen_api_msgs (msg_key, ts) VALUES (?, ?)").bind(`otp_arch_${agg.max_id}`, nowTs()).run().catch(() => null);
     if ((lockRes?.meta?.changes || 0) === 1) {
       this._cache.delete("otp_lifetime_archived");
-      const cur = await this.getKV("otp_lifetime_archived", { sent: 0, miss: 0, last_id: 0 });
+      this._cache.delete("otp_user_archived_map");
+      const [cur, uArch, uRows] = await Promise.all([
+        this.getKV("otp_lifetime_archived", { sent: 0, miss: 0, last_id: 0 }),
+        this.getKV("otp_user_archived_map", {}),
+        this.d1.prepare("SELECT user_id, COUNT(*) as cnt FROM otp_events WHERE id <= ? AND ts < ? AND inbox = 1 AND user_id IS NOT NULL AND user_id != 'No User' GROUP BY user_id").bind(agg.max_id, cutoff).all().catch(() => ({ results: [] })),
+      ]);
       if (Number(agg.max_id) > Number(cur.last_id || 0)) {
         cur.sent = Number(cur.sent || 0) + Number(agg.sent_cnt || 0);
         cur.miss = Number(cur.miss || 0) + Number(agg.miss_cnt || 0);
         cur.last_id = Number(agg.max_id);
         await this.setKV("otp_lifetime_archived", cur);
+        const nextMap = (uArch && typeof uArch === "object") ? { ...uArch } : {};
+        let uDirty = false;
+        for (const row of uRows?.results || []) {
+          const uk = String(row.user_id || "").trim();
+          const c = Number(row.cnt || 0);
+          if (uk && c > 0) {
+            nextMap[uk] = Number(nextMap[uk] || 0) + c;
+            uDirty = true;
+          }
+        }
+        if (uDirty) await this.setKV("otp_user_archived_map", nextMap);
       }
     }
     return this.d1.prepare("DELETE FROM otp_events WHERE id <= ? AND ts < ?").bind(agg.max_id, cutoff).run();
@@ -2144,22 +2162,40 @@ class BotDB {
 
   setSupportMap(msgId, uid) { return this.d1.prepare("INSERT INTO support_map (msg_id, user_id, ts) VALUES (?, ?, ?) ON CONFLICT(msg_id) DO UPDATE SET user_id=excluded.user_id, ts=excluded.ts").bind(String(msgId), String(uid), nowTs()).run(); }
   async getSupportMap(msgId) { const r = await this.d1.prepare("SELECT user_id FROM support_map WHERE msg_id = ?").bind(String(msgId)).first(); return r ? r.user_id : null; }
+  _sumUserLbOtps(lb, uidStr) {
+    let total = 0;
+    for (const dMap of Object.values(lb?.daily_stats || {})) {
+      total += Number(dMap?.[uidStr] || 0);
+    }
+    return total;
+  }
   async getUserTotalOtps(uid) {
-    const r = await this.d1.prepare("SELECT COUNT(*) as cnt FROM otp_events WHERE user_id = ? AND inbox = 1").bind(String(uid)).first();
-    return Number(r?.cnt || 0);
+    const sUid = String(uid);
+    const [r, uArch, lb] = await Promise.all([
+      this.d1.prepare("SELECT COUNT(*) as cnt FROM otp_events WHERE user_id = ? AND inbox = 1").bind(sUid).first(),
+      this.getKV("otp_user_archived_map", {}),
+      this.getLeaderboard(),
+    ]);
+    const archPlusLive = Number(uArch?.[sUid] || 0) + Number(r?.cnt || 0);
+    return Math.max(archPlusLive, this._sumUserLbOtps(lb, sUid));
   }
   async getUserProfileStats(uid) {
     const sUid = String(uid), now = nowTs();
-    const [soldRow, otpRow, wdRow] = await Promise.all([
+    const [soldRow, otpRow, wdRow, uArch, lb] = await Promise.all([
       this.d1.prepare("SELECT COUNT(*) as cnt FROM sold WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?)").bind(sUid, now).first(),
       this.d1.prepare("SELECT COUNT(*) as cnt FROM otp_events WHERE user_id = ? AND inbox = 1").bind(sUid).first(),
-      this.d1.prepare("SELECT COUNT(*) as cnt, COALESCE(SUM(CASE WHEN status = 'completed' THEN amount ELSE 0 END), 0) as paid FROM withdrawals WHERE user_id = ?").bind(sUid).first(),
+      this.d1.prepare("SELECT COUNT(*) as cnt, SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as paid_cnt, COALESCE(SUM(CASE WHEN status = 'completed' THEN amount ELSE 0 END), 0) as paid, COALESCE(SUM(CASE WHEN status != 'rejected' THEN amount ELSE 0 END), 0) as withdrawn_or_pending FROM withdrawals WHERE user_id = ?").bind(sUid).first(),
+      this.getKV("otp_user_archived_map", {}),
+      this.getLeaderboard(),
     ]);
+    const archPlusLive = Number(uArch?.[sUid] || 0) + Number(otpRow?.cnt || 0);
     return {
       activeNumbers: Number(soldRow?.cnt || 0),
-      totalOtps: Number(otpRow?.cnt || 0),
+      totalOtps: Math.max(archPlusLive, this._sumUserLbOtps(lb, sUid)),
       totalWithdrawals: Number(wdRow?.cnt || 0),
+      paidWithdrawals: Number(wdRow?.paid_cnt || 0),
       totalPaid: Number(wdRow?.paid || 0),
+      totalWithdrawnOrPending: Number(wdRow?.withdrawn_or_pending || 0),
     };
   }
 }
@@ -2990,9 +3026,17 @@ async function ensureMembership(uid, chatId, msgId, db, tg, env, walletConfig, c
 }
 
 function getMethodPosts(item = {}) {
-  if (Array.isArray(item?.posts) && item.posts.length) return item.posts;
-  if (item && (item.file_id || item.text || item.url || (item.chat_id && item.message_id))) return [item];
-  return [];
+  let posts = [];
+  if (Array.isArray(item?.posts) && item.posts.length) posts = item.posts;
+  else if (item && (item.file_id || item.text || item.url || (item.chat_id && item.message_id))) posts = [item];
+  if (posts.length > 1 && !item?.manual_order) {
+    const firstChat = String(posts[0]?.chat_id || "");
+    const allSameChatMid = firstChat && posts.every((p) => String(p?.chat_id || "") === firstChat && Number(p?.message_id || 0) > 0);
+    if (allSameChatMid) {
+      return [...posts].sort((a, b) => Number(a.message_id || 0) - Number(b.message_id || 0));
+    }
+  }
+  return posts;
 }
 function methodItemIcon(item = {}) {
   const posts = getMethodPosts(item);
@@ -3274,7 +3318,7 @@ function buildMethodHubPayload(walletConfig = {}, methodLib = [], isAdmin = fals
   return [`🎬 <b>Select Service Method (${rows.length - (isAdmin ? 1 : 0)})</b>\n\nআপনি কোন সার্ভিসের মেথড (ভিডিও, ভয়েস, ছবি, ফাইল ও গাইড) দেখতে চান তা নিচ থেকে সিলেক্ট করুন:`, ikb(rows)];
 }
 async function openMethodHubForUser(db, tg, chatId, uid, env, walletConfig, platforms = {}) {
-  const methodLib = await db.getMethodLibrary(walletConfig);
+  const methodLib = await db.getFreshMethodLibrary(walletConfig);
   const isAdm = isAdminUser(uid, env, walletConfig);
   const [mTxt, mKb] = buildMethodHubPayload(walletConfig, methodLib, isAdm, platforms);
   await tg.sendMessage(chatId, mTxt, mKb ? { reply_markup: mKb } : {});
@@ -4439,18 +4483,40 @@ async function buildOtpMissedLogView(db, walletConfig) {
   const startMins = getOtpLogDayStartMins(walletConfig);
   const dayStartUtc = computeOtpLogDayStartUtc(nowTs(), startMins);
   const startLabel = formatBdMinutesLabel(startMins);
-  const [cntRow, missRows, activeSet, arch] = await Promise.all([
+  const [cntRow, missRows, activeSet, arch, lb] = await Promise.all([
     db.d1.prepare("SELECT SUM(CASE WHEN ts >= ? AND inbox = 1 THEN 1 ELSE 0 END) as sent_today, SUM(CASE WHEN ts >= ? AND inbox = 0 THEN 1 ELSE 0 END) as miss_today, SUM(CASE WHEN inbox = 1 THEN 1 ELSE 0 END) as sent_all, SUM(CASE WHEN inbox = 0 THEN 1 ELSE 0 END) as miss_all FROM otp_events").bind(dayStartUtc, dayStartUtc).first(),
-    db.d1.prepare("SELECT ts, service, number, code FROM otp_events WHERE inbox = 0 AND ts >= ? ORDER BY ts DESC LIMIT 15").bind(dayStartUtc).all(),
+    db.d1.prepare("SELECT ts, service, number, code, user_id, lang FROM otp_events WHERE inbox = 0 AND ts >= ? ORDER BY ts DESC LIMIT 15").bind(dayStartUtc).all(),
     db.getActiveSoldLast4Set(nowTs(), true),
     db.getKV("otp_lifetime_archived", { sent: 0, miss: 0 }),
+    db.getLeaderboard(),
   ]);
+  let lbSentAll = 0;
+  for (const dMap of Object.values(lb?.daily_stats || {})) {
+    for (const c of Object.values(dMap || {})) lbSentAll += Number(c || 0);
+  }
   const sentToday = Number(cntRow?.sent_today || 0);
   const missToday = Number(cntRow?.miss_today || 0);
-  const sentLifetime = Number(arch?.sent || 0) + Number(cntRow?.sent_all || 0);
+  const sentLifetime = Math.max(Number(arch?.sent || 0) + Number(cntRow?.sent_all || 0), lbSentAll);
   const missLifetime = Number(arch?.miss || 0) + Number(cntRow?.miss_all || 0);
   const mList = missRows?.results || [];
-  const lines = mList.map((r, i) => `${i + 1}. <code>${escapeHtml(r.number)}</code> • <b>${escapeHtml(r.service || "?")}</b> • <code>${escapeHtml(r.code || "N/A")}</code> (${formatBdClock(r.ts)})`);
+  const missUids = [...new Set(mList.map((r) => String(r.user_id || "")).filter((id) => id && id !== "No User"))];
+  const missUMap = missUids.length ? await db.getUsersBatch(missUids) : new Map();
+  const formatMissReason = (tag) => {
+    const t = String(tag || "");
+    if (t.startsWith("svc:")) return `🔀 Svc Mismatch (held ${escapeHtml(t.slice(4))})`;
+    if (t.startsWith("exp:")) return `⏰ Expired (${escapeHtml(t.slice(4))})`;
+    if (t === "ext") return "🌐 Outside Bot";
+    return "❓ Unmatched";
+  };
+  const lines = mList.map((r, i) => {
+    const uStr = String(r.user_id || "");
+    const uObj = uStr && uStr !== "No User" ? missUMap.get(uStr) : null;
+    const who = uStr && uStr !== "No User"
+      ? (uObj?.username ? `@${escapeHtml(uObj.username)}` : `${escapeHtml(uObj?.name || "User")} (<code>${escapeHtml(uStr)}</code>)`)
+      : "<i>No Bot User</i>";
+    const why = formatMissReason(r.lang);
+    return `${i + 1}. <code>${escapeHtml(r.number)}</code> • <b>${escapeHtml(r.service || "?")}</b> • <code>${escapeHtml(r.code || "N/A")}</code> (${formatBdClock(r.ts)})\n   👤 ${who} • <i>${why}</i>`;
+  });
   const text = `📊 <b>OTP Sent vs Missed Log</b>\n\n`
     + `📅 <b>Today (শুরু: ${escapeHtml(startLabel)} → এখন):</b>\n`
     + `• ✅ <b>Today Delivered:</b> <b>${sentToday}</b>\n`
@@ -4485,7 +4551,7 @@ function trafficViewKb(appOrigin = "", plain = false, uid = "") {
 }
 
 function getTrafficSpeedConfig(walletConfig = {}) {
-  const windowMins = Math.max(1, Math.min(120, Math.round(Number(walletConfig?.live_traffic_window ?? 60))));
+  const windowMins = Math.max(1, Math.min(1440, Math.round(Number(walletConfig?.live_traffic_window ?? 60))));
   const fastMin = Math.max(2, Math.round(Number(walletConfig?.live_traffic_fast ?? 6)));
   const medMin = Math.max(1, Math.min(fastMin - 1, Math.round(Number(walletConfig?.live_traffic_med ?? 3))));
   return { windowMins, fastMin, medMin };
@@ -5355,6 +5421,7 @@ async function formatProfileStatusMessage(db, uid, walletConfig, platforms) {
   ]);
   const u = user || {};
   const bal = Number(u.balance || 0);
+  const totalEarned = Number((bal + Number(stats.totalWithdrawnOrPending || 0)).toFixed(2));
   const cur = getUserCurrency(u, walletConfig);
   const curBadge = cur === "USD" ? "🇺🇸 USD ($)" : "🇧🇩 BDT (৳)";
   const joinedStr = u.joined ? new Date(u.joined * 1000).toISOString().slice(0, 16).replace("T", " ") : "N/A";
@@ -5378,12 +5445,13 @@ async function formatProfileStatusMessage(db, uid, walletConfig, platforms) {
     `📅 <b>Joined:</b> <code>${joinedStr}</code>\n` +
     `🕒 <b>Last Active:</b> <code>${seenStr}</code>\n\n` +
     `💰 <b>Balance:</b> ${fmtDualCurrency(bal, cur, walletConfig)}\n` +
+    `📈 <b>Total Earned (Lifetime):</b> ${fmtDualCurrency(totalEarned, cur, walletConfig)}\n` +
     `📩 <b>Total OTPs Received:</b> <b>${stats.totalOtps}</b>\n` +
     `📱 <b>Active Numbers:</b> <b>${stats.activeNumbers}</b>\n` +
     `⚙️ <b>Last Selection:</b> ${curSvc} • ${curCty}\n\n` +
     `🏆 <b>Leaderboard Tier:</b> ${lvlNames[lvl] || "Regular"} (<b>${cycleOtps}</b> OTPs this cycle)\n` +
     `👥 <b>Referrals:</b> <b>${u.referral_count || 0}</b> • <b>Ref Earned:</b> <b>${fmtCurrency(u.referral_earnings || 0, cur, walletConfig, { code: true })}</b>\n` +
-    `💸 <b>Withdrawals:</b> <b>${stats.totalWithdrawals}</b> (Paid: <b>${fmtCurrency(stats.totalPaid, cur, walletConfig, { code: true })}</b>)\n${wdRecentLines.length ? `${wdRecentLines.join("\n")}\n` : ""}\n` +
+    `💸 <b>Withdrawals:</b> <b>${stats.totalWithdrawals}</b> times (Paid: <b>${fmtCurrency(stats.totalPaid, cur, walletConfig, { code: true })}</b>)\n${wdRecentLines.length ? `${wdRecentLines.join("\n")}\n` : ""}\n` +
     `<b>💳 Saved Wallets:</b>\n${wList.length ? wList.join("\n") : "  <i>None configured</i>"}`
   );
 }
@@ -5729,14 +5797,29 @@ async function deliverVerifiedOtp(db, tg, walletConfig, platforms, number, servi
   const doFilter = Boolean(walletConfig.number_filter?.enabled && cleanNum.length >= 7 && cleanNum !== codeStr);
 
   if (!matched) {
-    const [cc] = extractCountryCode(cleanNum);
-    const missOps = [db.addOtpEvent({ ts: now, country: cc, service, user_id: "No User", inbox: 0, number: cleanNum, code: codeStr, sms: smsBody })];
-    if (doFilter) {
-      missOps.push(db.addFilteredNumber({ clean: cleanNum, number: cleanNum, ts: now, service, country: "", code: codeStr }));
-      missOps.push(db.removeNumbersByCleanList(new Set([cleanNum])));
+    const missLockKey = `otp_miss_lock|${cleanNum}|${codeStr}|${fnvHash(smsBody)}`;
+    const missLockRes = await db.d1.prepare("INSERT OR IGNORE INTO seen_api_msgs (msg_key, ts) VALUES (?, ?)").bind(missLockKey, now).run().catch(() => null);
+    if ((missLockRes?.meta?.changes || 0) === 1) {
+      let missUid = "No User", missReasonTag = "ext";
+      if (matches.length > 0 && matches[0]?.user_id) {
+        missUid = String(matches[0].user_id);
+        missReasonTag = `svc:${String(matches[0].service || "?")}`;
+      } else {
+        const histMatches = await db.findActiveSoldByCandidates([cleanNum, `+${cleanNum}`], now, rawInput, true).catch(() => []);
+        if (histMatches.length > 0 && histMatches[0]?.user_id) {
+          missUid = String(histMatches[0].user_id);
+          missReasonTag = `exp:${String(histMatches[0].service || "?")}`;
+        }
+      }
+      const [cc] = extractCountryCode(cleanNum);
+      const missOps = [db.addOtpEvent({ ts: now, country: cc, service, user_id: missUid, inbox: 0, number: cleanNum, code: codeStr, sms: smsBody, lang: missReasonTag })];
+      if (doFilter) {
+        missOps.push(db.addFilteredNumber({ clean: cleanNum, number: cleanNum, ts: now, service, country: "", code: codeStr }));
+        missOps.push(db.removeNumbersByCleanList(new Set([cleanNum])));
+      }
+      const missP = Promise.all(missOps).catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(missP); else await missP;
     }
-    const missP = Promise.all(missOps).catch(() => {});
-    if (ctx?.waitUntil) ctx.waitUntil(missP); else await missP;
     return false;
   }
 
@@ -6713,7 +6796,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await openMethodHubForUser(db, tg, chatId, uid, env, walletConfig, platforms);
     } else if (data.startsWith("view_svc_method|")) {
       const svc = data.slice("view_svc_method|".length);
-      const customList = await db.getMethodLibrary(walletConfig);
+      const customList = await db.getFreshMethodLibrary(walletConfig);
       const svcItem = findMethodItemForService(customList, svc);
       if (svcItem) {
         await sendMethodItemToChat(tg, chatId, svcItem, true);
@@ -6730,7 +6813,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       });
     } else if (data.startsWith("view_method|")) {
       const mId = data.slice("view_method|".length);
-      const customList = await db.getMethodLibrary(walletConfig);
+      const customList = await db.getFreshMethodLibrary(walletConfig);
       const item = customList.find((x) => String(x?.id || "") === mId);
       if (!item) {
         await tg.sendMessage(chatId, "⚠️ এই মেথডটি আর পাওয়া যাচ্ছে না।");
@@ -7774,6 +7857,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       }
       else if (data === "adm_menu_stats") await tg.safeEditMessage(chatId, msgId, "📊 <b>Traffic & Stats</b>", ikb([[btn("📊 Stats", { callback_data: "adm_stats" }), btn("🔍 Search User", { callback_data: "adm_search_user" })], [btn("⚡ Traffic Speed Settings", { callback_data: "adm_traffic_speed_menu", style: "success" }), btn("🏆 Leaderboard Manage", { callback_data: "adm_lb_settings_menu", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_panel", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       else if (data === "adm_traffic_speed_menu") {
+        const au = await db.getUser(uid); if (au?.pending_action?.action === "adm_set_traffic_speed") { au.pending_action = null; await db.saveUser(uid, au); }
         const { windowMins, fastMin, medMin } = getTrafficSpeedConfig(walletConfig);
         await tg.safeEditMessage(
           chatId,
@@ -7797,21 +7881,32 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         const u = await db.getUser(uid); if (u) { u.pending_action = { action: "adm_set_traffic_speed", field }; await db.saveUser(uid, u); }
         const curVal = field === "window" ? windowMins : (field === "fast" ? fastMin : medMin);
         const title = field === "window" ? "⏱️ Time Window (Minutes)" : (field === "fast" ? "🟢 ⚡ Fast Threshold (Min OTPs)" : "🔵 ⚡ Medium Threshold (Min OTPs)");
-        const presets = field === "window" ? [5, 10, 15, 20, 30, 60] : (field === "fast" ? [4, 6, 10, 15, 25, 40] : [2, 3, 5, 8, 12, 20]);
+        const presets = field === "window" ? [5, 10, 15, 20, 30, 60, 120, 240] : (field === "fast" ? [4, 6, 10, 15, 25, 40] : [2, 3, 5, 8, 12, 20]);
+        const presetRows = field === "window"
+          ? [presets.slice(0, 4), presets.slice(4)]
+          : [presets.slice(0, 3), presets.slice(3)];
         await tg.safeEditMessage(
           chatId,
           msgId,
-          `${title}\n\n• <b>Current:</b> <b>${curVal}${field === "window" ? "m" : "+ OTP"}</b>\n\nনিচের বাটন থেকে বাছাই করুন অথবা নিজের মতো সংখ্যা লিখে পাঠান (বাতিল করতে /cancel):`,
+          `${title}\n\n• <b>Current:</b> <b>${curVal}${field === "window" ? "m" : "+ OTP"}</b>\n\nনিচের বাটন থেকে বাছাই করুন অথবা <b>✏️ Custom</b> চেপে / সরাসরি সংখ্যা লিখে পাঠান (বাতিল করতে /cancel):`,
           ikb([
-            presets.slice(0, 3).map((v) => btn(field === "window" ? `${v}m` : `${v}+`, { callback_data: `adm_ts_val|${field}|${v}`, style: v === curVal ? "success" : "primary" })),
-            presets.slice(3).map((v) => btn(field === "window" ? `${v}m` : `${v}+`, { callback_data: `adm_ts_val|${field}|${v}`, style: v === curVal ? "success" : "primary" })),
+            ...presetRows.map((row) => row.map((v) => btn(field === "window" ? `${v}m` : `${v}+`, { callback_data: `adm_ts_val|${field}|${v}`, style: v === curVal ? "success" : "primary" }))),
+            [btn(field === "window" ? "✏️ Custom (মিনিট লিখুন)" : "✏️ Custom (সংখ্যা লিখুন)", { callback_data: `adm_ts_custom|${field}`, style: "primary" })],
             [btn("🔙 Back", { callback_data: "adm_traffic_speed_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
           ])
         );
+      } else if (data.startsWith("adm_ts_custom|")) {
+        const field = data.split("|")[1] || "window";
+        const u = await db.getFreshUser(uid);
+        if (u) { u.pending_action = { action: "adm_set_traffic_speed", field }; await db.saveUser(uid, u); }
+        const hint = field === "window"
+          ? "⏱️ <b>Custom Time Window (Minutes)</b> লিখুন (১ থেকে ১৪৪০ মিনিট):\n\nযেমন: <code>90</code>, <code>120</code>, <code>180</code>, <code>240</code> বা <code>360</code>\nবাতিল করতে /cancel দিন।"
+          : `✏️ <b>Custom ${field === "fast" ? "Fast" : "Medium"} OTP Threshold</b> লিখে পাঠান (যেমন <code>6</code> বা <code>10</code>):\nবাতিল করতে /cancel দিন।`;
+        await tg.sendMessage(chatId, hint);
       } else if (data.startsWith("adm_ts_val|")) {
         const [, field, rawV] = data.split("|");
         const val = Math.max(1, Math.round(parseFloat(rawV) || 1));
-        if (field === "window") { walletConfig.live_traffic_window = Math.min(120, val); walletConfig.ts_window_explicit = true; walletConfig.ts_window_60_init = true; }
+        if (field === "window") { const wv = Math.min(1440, val); walletConfig.live_traffic_window = wv; walletConfig.live_traffic_minutes = wv; walletConfig.ts_window_explicit = true; walletConfig.ts_window_60_init = true; }
         else if (field === "fast") {
           walletConfig.live_traffic_fast = Math.max(2, val);
           if (Number(walletConfig.live_traffic_med ?? 3) >= walletConfig.live_traffic_fast) walletConfig.live_traffic_med = Math.max(1, walletConfig.live_traffic_fast - 1);
@@ -8531,11 +8626,11 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         await db.saveUser(uid, u);
         await tg.sendMessage(chatId, "⏰ <b>Custom Day Start Time (Bangladesh Time)</b> লিখুন:\n\nযেমন:\n• <code>6:00 AM</code> অথবা <code>6</code> (সকাল ৬টা BD)\n• <code>12:00 AM</code> অথবা <code>0</code> (রাত ১২টা BD)\n• <code>8:00 PM</code> অথবা <code>20:00</code> (রাত ৮টা BD)\n• <code>4:30 AM</code>\n\nবাতিল করতে /cancel দিন।");
       } else if (data === "adm_otp_repoll") {
-        await db.d1.prepare("DELETE FROM seen_api_msgs WHERE msg_key NOT LIKE 'otp_lock|%' AND msg_key NOT LIKE 'api_cd|%' AND msg_key NOT LIKE 'api_slow|%'").run().catch(() => {});
+        await db.d1.prepare("DELETE FROM seen_api_msgs WHERE msg_key NOT LIKE 'otp_lock|%' AND msg_key NOT LIKE 'otp_miss_lock|%' AND msg_key NOT LIKE 'api_cd|%' AND msg_key NOT LIKE 'api_slow|%'").run().catch(() => {});
         if (globalThis._seenApiMem) globalThis._seenApiMem.clear();
         const logs = [];
         const [activeSet, cnt] = await Promise.all([db.getActiveSoldLast4Set(nowTs(), true), pollOtpInboxApis(db, tg, walletConfig, platforms, true, logs, ctx)]);
-        await tg.safeEditMessage(chatId, msgId, `♻️ <b>Safe Re-Poll Complete!</b>\n\n• <b>Newly Delivered:</b> <b>${cnt}</b>\n• <b>Active Unexpired Numbers:</b> <b>${activeSet.size}</b>\n<i>(আগে ডেলিভারি হওয়া ৫২+ ওটিপিগুলো otp_lock দিয়ে সুরক্ষিত থাকায় কোনো ডাবল ডেলিভারি হয়নি)</i>\n\n${logs.length ? logs.join("\n") : ""}`, ikb([[btn("📊 Sent vs Missed Log", { callback_data: "adm_otp_missed", style: "primary" }), btn("🔙 Back", { callback_data: "adm_menu_otp", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        await tg.safeEditMessage(chatId, msgId, `♻️ <b>Safe Re-Poll Complete!</b>\n\n• <b>Newly Delivered:</b> <b>${cnt}</b>\n• <b>Active Unexpired Numbers:</b> <b>${activeSet.size}</b>\n<i>(আগে ডেলিভারি হওয়া ও মিসড লগ সুরক্ষিত থাকায় কোনো ডাবল এন্ট্রি হয়নি)</i>\n\n${logs.length ? logs.join("\n") : ""}`, ikb([[btn("📊 Sent vs Missed Log", { callback_data: "adm_otp_missed", style: "primary" }), btn("🔙 Back", { callback_data: "adm_menu_otp", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
       } else if (data === "adm_toggle_check_otp_btn") {
         walletConfig.show_check_otp_btn = walletConfig.show_check_otp_btn === false;
         await db.saveWalletConfig(walletConfig);
@@ -10182,7 +10277,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.sendMessage(chatId, "❌ Invalid number. Enter a positive integer (e.g. <code>10</code> or <code>25</code>) or /cancel.");
       return new Response("OK");
     }
-    if (pa.field === "window") { walletConfig.live_traffic_window = Math.min(120, val); walletConfig.ts_window_explicit = true; walletConfig.ts_window_60_init = true; }
+    if (pa.field === "window") { const wv = Math.min(1440, val); walletConfig.live_traffic_window = wv; walletConfig.live_traffic_minutes = wv; walletConfig.ts_window_explicit = true; walletConfig.ts_window_60_init = true; }
     else if (pa.field === "fast") {
       walletConfig.live_traffic_fast = Math.max(2, val);
       if (Number(walletConfig.live_traffic_med ?? 3) >= walletConfig.live_traffic_fast) walletConfig.live_traffic_med = Math.max(1, walletConfig.live_traffic_fast - 1);
