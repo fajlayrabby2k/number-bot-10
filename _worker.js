@@ -336,6 +336,7 @@ const DEFAULT_WALLET_CONFIG = {
   bulk_default_limit: 30, bulk_default_cooldown_mins: 0,
   default_number_limit: 2, country_number_limits: {},
   otp_inbox_api: { enabled: true, interval_seconds: 5, last_run: 0, apis: [] },
+  otp_log_day_start_mins: 0,
   sub_admins: {},
 };
 
@@ -2025,7 +2026,23 @@ class BotDB {
     const { results } = await this.d1.prepare("SELECT * FROM otp_events WHERE ts >= ? ORDER BY ts DESC LIMIT ?").bind(sinceTs, limit).all();
     return results || [];
   }
-  cleanupOldOtpEvents() { return this.d1.prepare("DELETE FROM otp_events WHERE ts < ?").bind(nowTs() - 7 * 86400).run(); }
+  async cleanupOldOtpEvents() {
+    const cutoff = nowTs() - 7 * 86400;
+    const agg = await this.d1.prepare("SELECT MAX(id) as max_id, SUM(CASE WHEN inbox = 1 THEN 1 ELSE 0 END) as sent_cnt, SUM(CASE WHEN inbox = 0 THEN 1 ELSE 0 END) as miss_cnt FROM otp_events WHERE ts < ?").bind(cutoff).first().catch(() => null);
+    if (!agg?.max_id) return;
+    const lockRes = await this.d1.prepare("INSERT OR IGNORE INTO seen_api_msgs (msg_key, ts) VALUES (?, ?)").bind(`otp_arch_${agg.max_id}`, nowTs()).run().catch(() => null);
+    if ((lockRes?.meta?.changes || 0) === 1) {
+      this._cache.delete("otp_lifetime_archived");
+      const cur = await this.getKV("otp_lifetime_archived", { sent: 0, miss: 0, last_id: 0 });
+      if (Number(agg.max_id) > Number(cur.last_id || 0)) {
+        cur.sent = Number(cur.sent || 0) + Number(agg.sent_cnt || 0);
+        cur.miss = Number(cur.miss || 0) + Number(agg.miss_cnt || 0);
+        cur.last_id = Number(agg.max_id);
+        await this.setKV("otp_lifetime_archived", cur);
+      }
+    }
+    return this.d1.prepare("DELETE FROM otp_events WHERE id <= ? AND ts < ?").bind(agg.max_id, cutoff).run();
+  }
 
   addWithdrawal(w) {
     const { id, user_id, method, amount, account, status, ts, type, ...extra } = w;
@@ -2700,38 +2717,56 @@ async function buildRemoveCountryNumbersView(db, svc, cKey, gIdx, eIdx, page = 0
   );
   return { text, kb: ikb(rows), total: res.total };
 }
+function getMinWithdrawableInCurrency(minW, cur, rate) {
+  const m = Math.max(0, Number(minW ?? 10));
+  if (cur === "USD") return Math.ceil((m / Math.max(1, rate)) * 100 - 1e-9) / 100;
+  return Math.ceil(m - 1e-9);
+}
+function getMaxWithdrawableInCurrency(balBdt, cur, rate) {
+  const b = Math.max(0, Number(balBdt || 0));
+  if (cur === "USD") return Math.floor((b / Math.max(1, rate)) * 100 + 1e-9) / 100;
+  return Math.floor(b + 1e-9);
+}
 async function sendWithdrawAmountPrompt(tg, chatId, msgId, u, m, walletConfig, edit = false) {
   const cur = getUserCurrency(u, walletConfig), rate = getUsdRate(walletConfig);
   const balBdt = Number(u?.balance || 0);
   const minW = Number(walletConfig.withdraw_methods?.[m]?.min_withdraw ?? 10);
   const acc = String(u?.wallets?.[m] || "").trim();
-  const minDisplay = cur === "USD" ? fmtCurrency(minW, "USD", walletConfig) : `৳${minW}`;
-  const balInCur = cur === "USD" ? Number((balBdt / rate).toFixed(2)) : Number(balBdt.toFixed(2));
-  const minInCur = cur === "USD" ? Number((minW / rate).toFixed(2)) : minW;
-  const presetsCur = cur === "USD" ? [minInCur, 1, 2, 5, 10] : [minW, 50, 100, 200, 500];
+  const minInCur = getMinWithdrawableInCurrency(minW, cur, rate);
+  const maxInCur = getMaxWithdrawableInCurrency(balBdt, cur, rate);
+  const minDisplay = cur === "USD" ? `$${minInCur.toFixed(2)}` : `৳${minInCur}`;
+  const canWd = maxInCur >= minInCur && maxInCur > 0 && balBdt >= minW - 0.001;
+  const presetsCur = cur === "USD"
+    ? [minInCur, 1, 2, 5, 10, 20]
+    : [...new Set([minInCur, 20, 40, 50, 60, 80, 100, 200, 500])].sort((a, b) => a - b);
   const quickBtns = [];
   const seenQ = new Set();
   for (const val of presetsCur) {
     const vStr = cur === "USD" ? val.toFixed(2) : String(Math.round(val));
     if (seenQ.has(vStr)) continue;
-    if (val >= minInCur - 0.001 && val <= balInCur + 0.001 && balBdt >= minW - 0.001) {
+    if (canWd && val >= minInCur - 0.001 && val < maxInCur - 0.001) {
       seenQ.add(vStr);
       const lbl = cur === "USD" ? `⚡ $${vStr}` : `⚡ ৳${vStr}`;
       quickBtns.push(btn(lbl, { callback_data: `wd_quick|${m}|${vStr}`, style: "success" }));
     }
-    if (quickBtns.length >= 3) break;
+    if (quickBtns.length >= 7) break;
   }
-  if (balBdt >= minW - 0.001) {
-    const maxLbl = cur === "USD" ? `💸 All ($${balInCur.toFixed(2)})` : `💸 All (৳${balInCur.toFixed(2)})`;
+  if (canWd) {
+    const maxLbl = cur === "USD" ? `💸 All ($${maxInCur.toFixed(2)})` : `💸 All (৳${maxInCur})`;
     quickBtns.push(btn(maxLbl, { callback_data: `wd_quick|${m}|all`, style: "success" }));
   }
   const rows = [];
-  for (let i = 0; i < quickBtns.length; i += 2) rows.push(quickBtns.slice(i, i + 2));
+  for (let i = 0; i < quickBtns.length; i += 3) rows.push(quickBtns.slice(i, i + 3));
+  if (canWd) rows.push([btn("✏️ Custom Amount লিখুন", { callback_data: `wd_custom|${m}`, style: "primary" })]);
   rows.push([btn(`✏️ Change ${m} Number`, { callback_data: `set_w|${m}|wd`, style: "primary" }), btn("🔙 Back", { callback_data: "withdraw_menu", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
-  const tip = balBdt >= minW - 0.001
-    ? "নিচের <b>এক-ক্লিক বাটনে</b> চাপুন অথবা আপনার পছন্দের <b>অ্যামাউন্ট লিখে সেন্ড করুন</b>:"
-    : `⚠️ উইথড্র করার জন্য আপনার ন্যূনতম <b>${minDisplay}</b> ব্যালেন্স থাকতে হবে।`;
-  const txt = `💸 <b>Withdraw via ${escapeHtml(m)}</b>\n\n📱 <b>Wallet Number:</b> <code>${escapeHtml(acc)}</code>\n💰 <b>Your Balance:</b> ${fmtDualCurrency(balBdt, cur, walletConfig)}\n📌 <b>Min Withdraw:</b> <b>${minDisplay}</b>\n\n${tip}`;
+  const exAmt = cur === "USD" ? maxInCur.toFixed(2) : String(Math.min(maxInCur, minInCur + 2));
+  const wdAvailLine = cur === "BDT" && (balBdt - maxInCur) > 0.009
+    ? `\n✅ <b>Withdrawable (পয়েন্ট ছাড়া):</b> <b>৳${maxInCur}</b>`
+    : "";
+  const tip = canWd
+    ? `নিচের বাটনে চাপুন, অথবা <b>✏️ Custom Amount</b>-এ চেপে / সরাসরি মেসেজে আপনার পছন্দের অ্যামাউন্ট লিখে পাঠান (যেমন: <code>${exAmt}</code>)${cur === "BDT" ? "। <i>(দশমিক/পয়েন্ট ছাড়া পূর্ণসংখ্যা)</i>" : "।"}`
+    : `⚠️ উইথড্র করার জন্য আপনার ন্যূনতম <b>${minDisplay}</b>${cur === "BDT" ? " (পূর্ণসংখ্যা)" : ""} ব্যালেন্স থাকতে হবে।`;
+  const txt = `💸 <b>Withdraw via ${escapeHtml(m)}</b>\n\n📱 <b>Wallet Number:</b> <code>${escapeHtml(acc)}</code>\n💰 <b>Your Balance:</b> ${fmtDualCurrency(balBdt, cur, walletConfig)}${wdAvailLine}\n📌 <b>Min Withdraw:</b> <b>${minDisplay}</b>\n\n${tip}`;
   if (edit && msgId) await tg.safeEditMessage(chatId, msgId, txt, ikb(rows));
   else await tg.sendMessage(chatId, txt, { reply_markup: ikb(rows) });
 }
@@ -2751,13 +2786,24 @@ async function submitWithdrawalRequest(db, tg, env, chatId, uid, u, method, rawA
   }
   const rate = getUsdRate(walletConfig);
   const minW = Number(walletConfig.withdraw_methods?.[method]?.min_withdraw ?? 10);
-  const bdtAmt = cur === "USD" ? Number((rawAmt * rate).toFixed(2)) : rawAmt;
-  if (isNaN(rawAmt) || rawAmt <= 0 || bdtAmt < (minW - 0.001) || bdtAmt > (Number(u.balance || 0) + 0.001)) {
-    const errTxt = `❌ Invalid <b>${cur}</b> amount!\n📌 <b>Min:</b> ${fmtCurrency(minW, cur, walletConfig, { code: true })} • <b>Balance:</b> ${fmtDualCurrency(u.balance || 0, cur, walletConfig)}`;
-    if (editMsgId) await tg.sendMessage(chatId, errTxt); else await tg.sendMessage(chatId, errTxt);
+  const balBdt = Number(u.balance || 0);
+  const minInCur = getMinWithdrawableInCurrency(minW, cur, rate);
+  const maxInCur = getMaxWithdrawableInCurrency(balBdt, cur, rate);
+  if (cur === "BDT" && !isNaN(rawAmt) && rawAmt > 0 && Math.abs(rawAmt - Math.round(rawAmt)) > 1e-6) {
+    const sug = maxInCur >= minInCur ? maxInCur : minInCur;
+    await tg.sendMessage(chatId, `⚠️ <b>পয়েন্ট (দশমিক) উইথড্র করা যাবে না!</b>\nঅনুগ্রহ করে দশমিক ছাড়া শুধু পূর্ণসংখ্যা লিখুন (যেমন: <code>${sug}</code>)।\n\n📌 <b>Min Withdraw:</b> <b>৳${minInCur}</b>\n✅ <b>Withdrawable Balance:</b> <b>৳${maxInCur}</b>`);
     return false;
   }
-  const finalBdt = Math.min(Number(u.balance || 0), bdtAmt);
+  const normalizedRaw = cur === "BDT" ? Math.round(rawAmt) : rawAmt;
+  const bdtAmt = cur === "USD" ? Number((normalizedRaw * rate).toFixed(2)) : normalizedRaw;
+  if (isNaN(normalizedRaw) || normalizedRaw <= 0 || bdtAmt < (minW - 0.001) || bdtAmt > (balBdt + 0.001)) {
+    const errTxt = cur === "BDT"
+      ? `❌ Invalid amount!\n📌 <b>Min:</b> <code>৳${minInCur}</code> • <b>Withdrawable:</b> <code>৳${maxInCur}</code>`
+      : `❌ Invalid <b>${cur}</b> amount!\n📌 <b>Min:</b> <code>$${minInCur.toFixed(2)}</code> • <b>Withdrawable:</b> <code>$${maxInCur.toFixed(2)}</code>`;
+    await tg.sendMessage(chatId, errTxt);
+    return false;
+  }
+  const finalBdt = cur === "BDT" ? normalizedRaw : Math.min(balBdt, bdtAmt);
   u.balance = Math.max(0, Number((Number(u.balance || 0) - finalBdt).toFixed(4)));
   u.pending_action = null;
   await db.saveUser(uid, u);
@@ -4350,6 +4396,76 @@ function formatBdClock(ts) {
   const ap = h >= 12 ? "PM" : "AM";
   h = h % 12 || 12;
   return `${h}:${m} ${ap}`;
+}
+
+function getOtpLogDayStartMins(walletConfig) {
+  const m = Number(walletConfig?.otp_log_day_start_mins ?? 0);
+  return Number.isFinite(m) && m >= 0 && m < 1440 ? Math.floor(m) : 0;
+}
+
+function formatBdMinutesLabel(startMins) {
+  const total = ((Math.floor(Number(startMins || 0)) % 1440) + 1440) % 1440;
+  let h = Math.floor(total / 60);
+  const m = String(total % 60).padStart(2, "0");
+  const ap = h >= 12 ? "PM" : "AM";
+  h = h % 12 || 12;
+  return `${h}:${m} ${ap} BD`;
+}
+
+function computeOtpLogDayStartUtc(nowSec, startMins) {
+  const offsetSec = (((Math.floor(Number(startMins || 0)) % 1440) + 1440) % 1440) * 60;
+  const shifted = new Date((nowSec + 6 * 3600 - offsetSec) * 1000);
+  return Math.floor(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) / 1000) - 6 * 3600 + offsetSec;
+}
+
+function parseBdClockInput(raw) {
+  const m = /^\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*$/i.exec(String(raw || "").replace(/\./g, ""));
+  if (!m) return null;
+  let h = parseInt(m[1], 10);
+  const min = m[2] != null ? parseInt(m[2], 10) : 0;
+  const ap = m[3] ? m[3].toLowerCase() : "";
+  if (min < 0 || min > 59) return null;
+  if (ap) {
+    if (h < 1 || h > 12) return null;
+    if (ap === "am") h = h === 12 ? 0 : h;
+    else h = h === 12 ? 12 : h + 12;
+  } else if (h < 0 || h > 23) {
+    return null;
+  }
+  return h * 60 + min;
+}
+
+async function buildOtpMissedLogView(db, walletConfig) {
+  const startMins = getOtpLogDayStartMins(walletConfig);
+  const dayStartUtc = computeOtpLogDayStartUtc(nowTs(), startMins);
+  const startLabel = formatBdMinutesLabel(startMins);
+  const [cntRow, missRows, activeSet, arch] = await Promise.all([
+    db.d1.prepare("SELECT SUM(CASE WHEN ts >= ? AND inbox = 1 THEN 1 ELSE 0 END) as sent_today, SUM(CASE WHEN ts >= ? AND inbox = 0 THEN 1 ELSE 0 END) as miss_today, SUM(CASE WHEN inbox = 1 THEN 1 ELSE 0 END) as sent_all, SUM(CASE WHEN inbox = 0 THEN 1 ELSE 0 END) as miss_all FROM otp_events").bind(dayStartUtc, dayStartUtc).first(),
+    db.d1.prepare("SELECT ts, service, number, code FROM otp_events WHERE inbox = 0 AND ts >= ? ORDER BY ts DESC LIMIT 15").bind(dayStartUtc).all(),
+    db.getActiveSoldLast4Set(nowTs(), true),
+    db.getKV("otp_lifetime_archived", { sent: 0, miss: 0 }),
+  ]);
+  const sentToday = Number(cntRow?.sent_today || 0);
+  const missToday = Number(cntRow?.miss_today || 0);
+  const sentLifetime = Number(arch?.sent || 0) + Number(cntRow?.sent_all || 0);
+  const missLifetime = Number(arch?.miss || 0) + Number(cntRow?.miss_all || 0);
+  const mList = missRows?.results || [];
+  const lines = mList.map((r, i) => `${i + 1}. <code>${escapeHtml(r.number)}</code> • <b>${escapeHtml(r.service || "?")}</b> • <code>${escapeHtml(r.code || "N/A")}</code> (${formatBdClock(r.ts)})`);
+  const text = `📊 <b>OTP Sent vs Missed Log</b>\n\n`
+    + `📅 <b>Today (শুরু: ${escapeHtml(startLabel)} → এখন):</b>\n`
+    + `• ✅ <b>Today Delivered:</b> <b>${sentToday}</b>\n`
+    + `• ⚠️ <b>Today Missed (Unmatched):</b> <b>${missToday}</b>\n\n`
+    + `🌐 <b>Lifetime (সর্বমোট):</b>\n`
+    + `• ✅ <b>Lifetime Delivered:</b> <b>${sentLifetime}</b>\n`
+    + `• ⚠️ <b>Lifetime Missed:</b> <b>${missLifetime}</b>\n\n`
+    + `📱 <b>Active Unexpired Numbers Now:</b> <b>${activeSet.size}</b>\n\n`
+    + (lines.length ? `👇 <b>আজকের শেষ ${lines.length}টি মিস হওয়া/আনম্যাচড OTP:</b>\n${lines.join("\n")}\n\n<i>নোট: নাম্বার হোল্ড টাইম শেষ হওয়ার পর এলে, সার্ভিস না মিললে, অথবা বটের বাইরে ওই নাম্বারে ওটিপি এলে এখানে দেখায়।</i>` : `✅ <i>${escapeHtml(startLabel)}-এর পর এখন পর্যন্ত কোনো মিস হওয়া OTP পাওয়া যায়নি।</i>`);
+  const kb = ikb([
+    [btn("🔄 Poll APIs Now", { callback_data: "adm_otp_api_poll", style: "success" }), btn("♻️ Re-Poll Recent", { callback_data: "adm_otp_repoll", style: "primary" })],
+    [btn(`⏰ Day Start: ${startLabel}`, { callback_data: "adm_otp_log_time", style: "primary" })],
+    [btn("🔙 Back", { callback_data: "adm_menu_otp", icon_custom_emoji_id: CUSTOM_EMOJIS.back })],
+  ]);
+  return { text, kb };
 }
 
 function trafficViewKb(appOrigin = "", plain = false, uid = "") {
@@ -6388,6 +6504,10 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.sendMessage(chatId, cnt > 0 ? `✅ Delivered <b>${cnt}</b> new OTP(s) to inbox!` : "⏳ Watching panel for your OTP... It will arrive in your inbox automatically as soon as it lands!");
     } else if (data === "refresh_wallet" || data === "wallet_back") {
       const u = await db.getUser(uid);
+      if (u?.pending_action?.action === "withdraw_amount" || u?.pending_action?.action === "set_wallet") {
+        u.pending_action = null;
+        await db.saveUser(uid, u);
+      }
       await tg.safeEditMessage(chatId, msgId, await formatWalletMessage(db, uid, walletConfig), walletViewKb(walletConfig, u));
     } else if (data === "refresh_profile" || data === "profile_back") {
       const u = await db.getUser(uid);
@@ -6448,9 +6568,15 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     } else if (data === "withdraw_menu") {
       if (walletConfig.withdraw_enabled === false) { await tg.sendMessage(chatId, "🔴 <b>Withdraw System is currently OFF!</b>\n\nঅ্যাডমিন উইথড্র সাময়িকভাবে বন্ধ রেখেছেন, চালু হলেই উইথড্র করতে পারবেন।"); return new Response("OK"); }
       const u = await db.getUser(uid), cur = getUserCurrency(u, walletConfig);
+      if (u?.pending_action?.action === "withdraw_amount" || u?.pending_action?.action === "set_wallet") {
+        u.pending_action = null;
+        await db.saveUser(uid, u);
+      }
       const mBtns = Object.entries(walletConfig.withdraw_methods || {}).map(([m, d]) => {
         const hasW = Boolean(String(u?.wallets?.[m] || "").trim());
-        return btn(`${wdMethodIcon(m)} ${m} (${fmtCurrency(d.min_withdraw || 10, cur, walletConfig)}) ${hasW ? "✅" : "⚠️"}`, { callback_data: `wd_method|${m}`, style: hasW ? "success" : "primary" });
+        const minInCur = getMinWithdrawableInCurrency(d.min_withdraw ?? 10, cur, getUsdRate(walletConfig));
+        const minLbl = cur === "USD" ? `$${minInCur.toFixed(2)}` : `৳${minInCur}`;
+        return btn(`${wdMethodIcon(m)} ${m} (${minLbl}) ${hasW ? "✅" : "⚠️"}`, { callback_data: `wd_method|${m}`, style: hasW ? "success" : "primary" });
       });
       const rows = [];
       for (let i = 0; i < mBtns.length; i += 2) rows.push(mBtns.slice(i, i + 2));
@@ -6458,7 +6584,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.safeEditMessage(chatId, msgId, `💸 <b>Select Withdrawal Method</b> (${cur === "USD" ? "🇺🇸 USD $" : "🇧🇩 BDT ৳"})\n💰 <b>Balance:</b> ${fmtDualCurrency(u?.balance || 0, cur, walletConfig)}\n\n<i>যেকোনো মেথডে ট্যাপ করুন (নাম্বার সেট না থাকলে সাথে সাথে সেট করে নেওয়া যাবে):</i>`, ikb(rows));
     } else if (data.startsWith("wd_method|")) {
       if (walletConfig.withdraw_enabled === false) { await tg.sendMessage(chatId, "🔴 <b>Withdraw System is currently OFF!</b>\n\nঅ্যাডমিন উইথড্র সাময়িকভাবে বন্ধ রেখেছেন।"); return new Response("OK"); }
-      const m = data.split("|")[1], u = await db.getUser(uid);
+      const m = data.split("|")[1], u = await db.getFreshUser(uid);
       if (!u?.wallets?.[m]) {
         u.pending_action = { action: "set_wallet", method: m, next_withdraw: true };
         await db.saveUser(uid, u);
@@ -6468,13 +6594,32 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       const cur = getUserCurrency(u, walletConfig);
       u.pending_action = { action: "withdraw_amount", method: m, currency: cur }; await db.saveUser(uid, u);
       await sendWithdrawAmountPrompt(tg, chatId, msgId, u, m, walletConfig, true);
+    } else if (data.startsWith("wd_custom|")) {
+      if (walletConfig.withdraw_enabled === false) { await tg.sendMessage(chatId, "🔴 <b>Withdraw System is currently OFF!</b>\n\nঅ্যাডমিন উইথড্র সাময়িকভাবে বন্ধ রেখেছেন।"); return new Response("OK"); }
+      const m = data.split("|")[1], u = await db.getFreshUser(uid);
+      if (!u) return new Response("OK");
+      const cur = getUserCurrency(u, walletConfig), rate = getUsdRate(walletConfig);
+      const minW = Number(walletConfig.withdraw_methods?.[m]?.min_withdraw ?? 10);
+      const minInCur = getMinWithdrawableInCurrency(minW, cur, rate);
+      const maxInCur = getMaxWithdrawableInCurrency(Number(u.balance || 0), cur, rate);
+      if (maxInCur < minInCur || maxInCur <= 0) {
+        const minStr = cur === "USD" ? `$${minInCur.toFixed(2)}` : `৳${minInCur}`;
+        await tg.sendMessage(chatId, `⚠️ আপনার উইথড্রযোগ্য ব্যালেন্স সর্বনিম্ন <b>${minStr}</b>-এর কম।`);
+        return new Response("OK");
+      }
+      u.pending_action = { action: "withdraw_amount", method: m, currency: cur };
+      await db.saveUser(uid, u);
+      const minLbl = cur === "USD" ? `$${minInCur.toFixed(2)}` : `৳${minInCur}`;
+      const maxLbl = cur === "USD" ? `$${maxInCur.toFixed(2)}` : `৳${maxInCur}`;
+      const exAmt = cur === "USD" ? maxInCur.toFixed(2) : String(Math.min(maxInCur, minInCur + 2));
+      await tg.sendMessage(chatId, `✏️ <b>Custom Amount (${escapeHtml(m)})</b>\n\nআপনি কত উইথড্র করতে চান লিখে পাঠান${cur === "BDT" ? " (পয়েন্ট/দশমিক ছাড়া পূর্ণসংখ্যায়)" : ""}:\n• <b>সর্বনিম্ন:</b> <code>${minLbl}</code>\n• <b>সর্বোচ্চ (Withdrawable):</b> <code>${maxLbl}</code>\n\nউদাহরণ: <code>${exAmt}</code> লিখুন (বাতিল করতে /cancel দিন)`);
     } else if (data.startsWith("wd_quick|")) {
       const [, m, valStr] = data.split("|");
       await withKeyLock(`user:${uid}`, async () => {
         const u = await db.getFreshUser(uid);
         if (!u) return;
         const cur = getUserCurrency(u, walletConfig), rate = getUsdRate(walletConfig);
-        const rawAmt = valStr === "all" ? (cur === "USD" ? Number((Number(u.balance || 0) / rate).toFixed(2)) : Number(Number(u.balance || 0).toFixed(2))) : parseFloat(valStr);
+        const rawAmt = valStr === "all" ? getMaxWithdrawableInCurrency(Number(u.balance || 0), cur, rate) : parseFloat(valStr);
         await submitWithdrawalRequest(db, tg, env, chatId, uid, u, m, rawAmt, cur, walletConfig, msgId);
       });
     } else if (data.startsWith("my_wd_history|")) {
@@ -8357,23 +8502,34 @@ async function handleTelegramUpdate(update, env, ctx = null) {
         ]);
         await tg.safeEditMessage(chatId, msgId, `📥 <b>OTP System & Inbox</b>\n\n⚡ <b>Direct Webhook URL (&lt;1s Push):</b>\n<code>https://number-bot-10.pages.dev/api/otp</code>\n<i>(Supports GET &amp; POST: number, sms, service, code, secret)</i>\n\n🔄 <b>Auto-Watch Fast Poll:</b> Active (2s poll on Get Number / Activity / /cron)\n🔌 <b>Configured REST APIs:</b> ${apis.length}\n📩 <b>User Check OTP Button:</b> ${showCheckBtn ? "🟢 Visible" : "🔴 Hidden"}${diagLine}`, kb);
       } else if (data === "adm_otp_missed") {
-        const bdNow = new Date((nowTs() + 6 * 3600) * 1000);
-        const bdMidnightUtc = Math.floor(Date.UTC(bdNow.getUTCFullYear(), bdNow.getUTCMonth(), bdNow.getUTCDate()) / 1000) - 6 * 3600;
-        const [cntRow, missRows, activeSet] = await Promise.all([
-          db.d1.prepare("SELECT SUM(CASE WHEN inbox = 1 THEN 1 ELSE 0 END) as sent_cnt, SUM(CASE WHEN inbox = 0 THEN 1 ELSE 0 END) as miss_cnt FROM otp_events WHERE ts >= ?").bind(bdMidnightUtc).first(),
-          db.d1.prepare("SELECT ts, service, number, code FROM otp_events WHERE inbox = 0 AND ts >= ? ORDER BY ts DESC LIMIT 15").bind(bdMidnightUtc - 86400).all(),
-          db.getActiveSoldLast4Set(nowTs(), true),
-        ]);
-        const sentToday = Number(cntRow?.sent_cnt || 0);
-        const missToday = Number(cntRow?.miss_cnt || 0);
-        const mList = missRows?.results || [];
-        const lines = mList.map((r, i) => `${i + 1}. <code>${escapeHtml(r.number)}</code> • <b>${escapeHtml(r.service || "?")}</b> • <code>${escapeHtml(r.code || "N/A")}</code> (${formatBdClock(r.ts)})`);
-        const msgTxt = `📊 <b>Today's OTP Log (BD Time)</b>\n\n`
-          + `✅ <b>Delivered to Bot:</b> <b>${sentToday}</b>\n`
-          + `⚠️ <b>Unmatched / Missed (No Active User):</b> <b>${missToday}</b>\n`
-          + `📱 <b>Active Unexpired Numbers Now:</b> <b>${activeSet.size}</b>\n\n`
-          + (lines.length ? `👇 <b>শেষ ${lines.length}টি মিস হওয়া/আনম্যাচড OTP:</b>\n${lines.join("\n")}\n\n<i>নোট: নাম্বার হোল্ড টাইম শেষ হওয়ার পর এলে, সার্ভিস না মিললে, অথবা বটের বাইরে ওই নাম্বারে ওটিপি এলে এখানে দেখায়।</i>` : `✅ <i>সম্প্রতি কোনো মিস হওয়া OTP পাওয়া যায়নি।</i>`);
-        await tg.safeEditMessage(chatId, msgId, msgTxt, ikb([[btn("🔄 Poll APIs Now", { callback_data: "adm_otp_api_poll", style: "success" }), btn("♻️ Re-Poll Recent", { callback_data: "adm_otp_repoll", style: "primary" })], [btn("🔙 Back", { callback_data: "adm_menu_otp", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]]));
+        const view = await buildOtpMissedLogView(db, walletConfig);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data === "adm_otp_log_time") {
+        const curMins = getOtpLogDayStartMins(walletConfig);
+        const curLabel = formatBdMinutesLabel(curMins);
+        const presets = [
+          [0, "🕛 12:00 AM (BD রাত ১২টা)"], [240, "🕓 4:00 AM BD"],
+          [300, "🕔 5:00 AM BD"], [360, "🕕 6:00 AM BD (UTC 00:00)"],
+          [600, "🕙 10:00 AM BD"], [1200, "🕗 8:00 PM BD"],
+        ];
+        const rows = [];
+        for (let i = 0; i < presets.length; i += 2) {
+          rows.push(presets.slice(i, i + 2).map(([m, lbl]) => btn(m === curMins ? `✅ ${lbl}` : lbl, { callback_data: `adm_otp_log_set|${m}`, style: m === curMins ? "success" : "primary" })));
+        }
+        rows.push([btn("✏️ Custom Time লিখুন (BD)", { callback_data: "adm_otp_log_custom", style: "primary" })]);
+        rows.push([btn("🔙 Back to Log", { callback_data: "adm_otp_missed", icon_custom_emoji_id: CUSTOM_EMOJIS.back })]);
+        await tg.safeEditMessage(chatId, msgId, `⏰ <b>Sent vs Missed Log — Day Start Time (BD)</b>\n\nবর্তমান সেটিংস: <b>${escapeHtml(curLabel)}</b>\n\nআপনার SMS প্যানেলের নতুন দিন যেই বাংলাদেশ সময়ে শুরু হয় সেটি বেছে নিন — সেই সময় অনুযায়ী <b>Today Delivered</b> ও <b>Today Missed</b> হিসাব হবে:`, ikb(rows));
+      } else if (data.startsWith("adm_otp_log_set|")) {
+        const mins = Math.max(0, Math.min(1439, parseInt(data.split("|")[1], 10) || 0));
+        walletConfig = await db.getFreshWalletConfig();
+        walletConfig.otp_log_day_start_mins = mins;
+        await db.saveWalletConfig(walletConfig);
+        const view = await buildOtpMissedLogView(db, walletConfig);
+        await tg.safeEditMessage(chatId, msgId, view.text, view.kb);
+      } else if (data === "adm_otp_log_custom") {
+        u.pending_action = { action: "adm_otp_log_custom" };
+        await db.saveUser(uid, u);
+        await tg.sendMessage(chatId, "⏰ <b>Custom Day Start Time (Bangladesh Time)</b> লিখুন:\n\nযেমন:\n• <code>6:00 AM</code> অথবা <code>6</code> (সকাল ৬টা BD)\n• <code>12:00 AM</code> অথবা <code>0</code> (রাত ১২টা BD)\n• <code>8:00 PM</code> অথবা <code>20:00</code> (রাত ৮টা BD)\n• <code>4:30 AM</code>\n\nবাতিল করতে /cancel দিন।");
       } else if (data === "adm_otp_repoll") {
         await db.d1.prepare("DELETE FROM seen_api_msgs WHERE msg_key NOT LIKE 'otp_lock|%' AND msg_key NOT LIKE 'api_cd|%' AND msg_key NOT LIKE 'api_slow|%'").run().catch(() => {});
         if (globalThis._seenApiMem) globalThis._seenApiMem.clear();
@@ -9384,7 +9540,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   }
 
   // Pending actions & file upload
-  const u = await db.getUser(uid), pa = u?.pending_action;
+  const u = await db.getFreshUser(uid), pa = u?.pending_action;
   if (!pa) return new Response("OK");
 
   if (msg.document && pa.action === "adm_backup_import" && isAdminUser(uid, env, walletConfig)) {
@@ -9584,10 +9740,15 @@ async function handleTelegramUpdate(update, env, ctx = null) {
       await tg.sendMessage(chatId, `✅ Saved <b>${escapeHtml(pa.method)}</b>: <code>${escapeHtml(acc)}</code>`, { reply_markup: ikb([[btn("💸 Withdraw Now", { callback_data: `wd_method|${pa.method}`, style: "success" }), btn("💰 Back to Wallet", { callback_data: "wallet_back", style: "primary" })]]) });
     }
   } else if (pa.action === "withdraw_amount") {
-    const rawAmt = parseFloat(text), cur = pa.currency || getUserCurrency(u, walletConfig);
+    const cleanedAmt = String(text || "").replace(/,/g, "");
+    const amtMatch = /^\s*(?:৳|bdt|tk|\$|usd)?\s*([\d]+(?:\.\d+)?)\s*(?:৳|bdt|tk|taka|টাকা|\$|usd)?\s*$/i.exec(cleanedAmt);
+    const rawAmt = amtMatch ? parseFloat(amtMatch[1]) : NaN;
     await withKeyLock(`user:${uid}`, async () => {
       const freshU = await db.getFreshUser(uid);
-      if (freshU) await submitWithdrawalRequest(db, tg, env, chatId, uid, freshU, pa.method, rawAmt, cur, walletConfig, null);
+      if (freshU) {
+        const cur = getUserCurrency(freshU, walletConfig) || pa.currency;
+        await submitWithdrawalRequest(db, tg, env, chatId, uid, freshU, pa.method, rawAmt, cur, walletConfig, null);
+      }
     });
   } else if (pa.action === "adm_set_rate" && isAdminUser(uid, env, walletConfig)) {
     const val = parseFloat(text);
@@ -10446,6 +10607,18 @@ async function handleTelegramUpdate(update, env, ctx = null) {
     await db.saveWalletConfig(walletConfig);
     u.pending_action = null; await db.saveUser(uid, u);
     await tg.sendMessage(chatId, `✅ OTP Source Chat ID updated to: <code>${escapeHtml(cid)}</code>`, { reply_markup: adminPanelKb(uid, env, walletConfig) });
+  } else if (pa.action === "adm_otp_log_custom" && isAdminUser(uid, env, walletConfig)) {
+    const parsedMins = parseBdClockInput(text);
+    if (parsedMins === null) {
+      await tg.sendMessage(chatId, "❌ সময়টি বোঝা যায়নি। উদাহরণ: <code>6:00 AM</code>, <code>12:00 AM</code>, <code>8:30 PM</code>, বা <code>14:00</code>। আবার লিখুন বা /cancel দিন।");
+      return new Response("OK");
+    }
+    walletConfig = await db.getFreshWalletConfig();
+    walletConfig.otp_log_day_start_mins = parsedMins;
+    await db.saveWalletConfig(walletConfig);
+    u.pending_action = null; await db.saveUser(uid, u);
+    const view = await buildOtpMissedLogView(db, walletConfig);
+    await tg.sendMessage(chatId, `✅ Day Start Time সেট করা হয়েছে: <b>${escapeHtml(formatBdMinutesLabel(parsedMins))}</b>\n\n${view.text}`, { reply_markup: view.kb });
   } else if (pa.action === "adm_add_subadmin" && isSuperAdmin(uid, env)) {
     const sid = text.trim();
     if (!/^\d{5,16}$/.test(sid)) { await tg.sendMessage(chatId, "❌ Invalid User ID. Send numeric Telegram User ID or /cancel."); return new Response("OK"); }
