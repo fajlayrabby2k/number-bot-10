@@ -6132,7 +6132,7 @@ async function handleTelegramUpdate(update, env, ctx = null) {
   const actorUid = update.callback_query?.from?.id || update.message?.from?.id || null;
   if (!globalThis._extraIdxReady && ctx?.waitUntil) ctx.waitUntil(db.ensureExtraIndexes());
   await db.preloadCore(actorUid, needSummary);
-  const walletConfig = await db.getWalletConfig(), platforms = await db.getPlatforms();
+  let walletConfig = await db.getWalletConfig(), platforms = await db.getPlatforms();
   if (ctx?.waitUntil && walletConfig?.otp_inbox_api?.enabled && (walletConfig.otp_inbox_api.apis || []).some((a) => a?.enabled && a?.url) && cbData !== "user_check_otp" && cbData !== "adm_otp_api_poll") {
     if (!globalThis._otpWatchState?.running && Date.now() - Number(globalThis._lastAnyPollMs || 0) >= 8000) {
       ctx.waitUntil(backgroundPiggybackOtpPoll(db, tg, walletConfig, platforms, ctx));
